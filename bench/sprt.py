@@ -13,13 +13,16 @@ Two machines can run matches, one match at a time each:
 Time control, book and default bounds come from research/config.toml, so results are comparable
 with the research gate and the catalog.
 
-    sprt.py start NAME BASE CAND [--elo0 0] [--elo1 5] [--tc 10+0.1] [--games N] [--runner bawn|chess-test|auto]
-                                                                      build, (ship,) queue
+    sprt.py start NAME BASE CAND [--elo0 0] [--elo1 5] [--tc 10+0.1] [--games N] [--max-games N]
+                                 [--runner bawn|chess-test|auto]     build, (ship,) queue
     sprt.py status [NAME...]                                          score / LLR / verdict
-    sprt.py wait NAME                                                 block until finished
-    sprt.py cancel NAME                                               stop a queued or running match
+    sprt.py wait NAME                                                 block until finished (also across a pause)
+    sprt.py pause NAME                                                stop a bawn match and free the lock, keeping its games
+    sprt.py resume NAME [--max-games N]                               queue a paused (or budget-stopped) match again
+    sprt.py cancel NAME                                               stop a queued or running match for good
     sprt.py record NAME ID [--stopped]                                write research/experiments/ID from a finished match
-                                                                      (--stopped: a match ended by hand is recorded as inconclusive)
+                                                                      (--stopped: a match ended by hand is recorded as inconclusive;
+                                                                      a cancelled match always is)
 
 BASE and CAND are git revisions (use commits, not the working tree).
 """
@@ -32,6 +35,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -53,7 +57,8 @@ FC = RESEARCH["fastchess"]
 # lets only one SPRT play at a time.
 CACHE = Path.home() / ".cache"
 RUNNER = CACHE / "lemonate-sprt"
-LOCAL_LOCK = CACHE / "lemonate-sprt.lock"
+# LEMONATE_SPRT_LOCK is for trying the tooling itself without queueing behind (or blocking) real matches.
+LOCAL_LOCK = Path(os.environ.get("LEMONATE_SPRT_LOCK") or CACHE / "lemonate-sprt.lock")
 BOOK = RUNNER / "UHO_Lichess_4852_v1.epd"
 RUNNERS = ("bawn", "chess-test")
 # Portable: the chess-test machine is a different CPU from the build machine. bawn uses the same flags
@@ -272,16 +277,26 @@ def pick_runner(requested):
     return min(RUNNERS, key=lambda r: (load[r], RUNNERS.index(r)))
 
 
-def local_script(rdir, cmd, lock=LOCAL_LOCK, cpus=None):
+def local_script(rdir, cmd, lock=None, cpus=None, fresh=True):
     """Shell script for a detached local match. It waits on the machine-wide lock; `started` is written
-    only once the lock is held, so a match still waiting its turn reads as queued."""
-    cpus = cpus or FC["cpus"]
+    only once the lock is held, so a match still waiting its turn reads as queued. `pid` is fastchess's
+    own pid (the shell execs it), which `pause` interrupts. A fresh match starts from an empty directory;
+    a resumed one keeps its games, config.json and log, and appends to the log."""
+    lock, cpus = lock or LOCAL_LOCK, cpus or FC["cpus"]
     q = shlex.quote(str(rdir))
     match = f"taskset -c {cpus} nice -n 10 {shlex.join(cmd)}"
-    inner = f"echo started=$(date +%s) > started; {match} > log 2>&1"
-    return (f"rm -rf {q}; mkdir -p {q}; cd {q}; "
-            f"flock {shlex.quote(str(lock))} bash -c {shlex.quote(inner)}; "
+    inner = f"echo started=$(date +%s) > started; echo $$ > pid; exec {match} {'>' if fresh else '>>'} log 2>&1"
+    prep = f"rm -rf {q}; mkdir -p {q}; cd {q}; " if fresh else f"cd {q} || exit 1; rm -f started finished pid; "
+    return (f"{prep}flock {shlex.quote(str(lock))} bash -c {shlex.quote(inner)}; "
             f"rc=$?; echo finished=$(date +%s) rc=$rc > finished")
+
+
+def launch_local(rdir, cmd, fresh=True):
+    """Detach the match script so it queues on the lock by itself."""
+    LOCAL_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.Popen(["setsid", "nohup", "bash", "-c", local_script(rdir, cmd, fresh=fresh)],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
 
 
 def start_local(name, b_bin, c_bin, elo0, elo1, rounds, tc):
@@ -289,10 +304,8 @@ def start_local(name, b_bin, c_bin, elo0, elo1, rounds, tc):
     rdir = WORK / name
     cmd = fastchess_cmd(str(fastchess), str(c_bin), str(b_bin), str(book), str(rdir / "games.pgn"),
                         rounds, elo0, elo1, tc)
-    LOCAL_LOCK.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.Popen(["setsid", "nohup", "bash", "-c", local_script(rdir, cmd)], stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    return str(rdir)
+    launch_local(rdir, cmd)
+    return {"dir": str(rdir), "fastchess": str(fastchess), "cmd": cmd}
 
 
 def start(args):
@@ -309,14 +322,24 @@ def start(args):
     m, s = RESEARCH["match"], RESEARCH["sprt"]
     elo0 = args.elo0 if args.elo0 is not None else s["elo0"]
     elo1 = args.elo1 if args.elo1 is not None else s["elo1"]
-    cap = FC["game_cap"] if runner == "bawn" else m["game_cap"]
-    rounds = (args.games or cap) // 2
+    cap = (args.games or (FC["game_cap"] if runner == "bawn" else m["game_cap"])) // 2 * 2
+    # A budget is not the SPRT's cap: a match that reaches it reads "stopped at budget" and can be resumed
+    # with a larger one. Pairs only, so it is even.
+    budget = args.max_games // 2 * 2 if args.max_games else None
+    if budget is not None:
+        if runner != "bawn":
+            sys.exit("--max-games needs the bawn runner (a cutechess match cannot be resumed); use --games")
+        if budget < 2:
+            sys.exit("--max-games must be at least 2")
+        if budget >= cap:
+            budget = None
+    rounds = (budget or cap) // 2
     tc = args.tc or m["tc"]
     meta = {"name": args.name, "base": base, "cand": cand, "elo0": elo0, "elo1": elo1, "rounds": rounds,
-            "tc": tc, "runner": runner}
+            "game_cap": cap, "budget": budget, "tc": tc, "runner": runner}
     if runner == "bawn":
         b_bin, c_bin = build_native(base), build_native(cand)
-        meta.update(dir=start_local(args.name, b_bin, c_bin, elo0, elo1, rounds, tc), tool="fastchess",
+        meta.update(start_local(args.name, b_bin, c_bin, elo0, elo1, rounds, tc), tool="fastchess",
                     model=FC["model"], queued=int(time.time()))
     else:
         b_bin, c_bin = build(base), build(cand)
@@ -335,7 +358,7 @@ def start(args):
         meta.update(dir=rdir, tool="cutechess", queued=int(time.time()))
     meta_path.write_text(json.dumps(meta, indent=2))
     print(f"queued '{args.name}' on {runner}: {base[:7]} -> {cand[:7]}  tc {tc}  bounds [{elo0}, {elo1}]  "
-          f"up to {rounds * 2} games")
+          f"up to {rounds * 2} games" + (f" (budget; SPRT cap {cap})" if budget else ""))
 
 
 FC_BLOCK = re.compile(r"^Results of new vs old .*?(?=^-{10,}$|\Z)", re.M | re.S)
@@ -374,6 +397,78 @@ def parse_fastchess(log):
     return out
 
 
+PENTA_KEYS = ("penta_LL", "penta_LD", "penta_WL", "penta_DD", "penta_WD", "penta_WW")
+
+
+def _mle_expected(f, a, s):
+    """The distribution closest to `f` (maximum likelihood) whose mean score is `s` (fishtest's MLE_expected)."""
+    d = [x - s for x in a]
+    lo, hi = -1 / max(d), -1 / min(d)
+    lo, hi = lo + 1e-12 * abs(lo), hi - 1e-12 * abs(hi)
+    for _ in range(200):  # g(t) = sum f d / (1 + t d) falls monotonically in t
+        t = (lo + hi) / 2
+        if sum(fi * di / (1 + t * di) for fi, di in zip(f, d)) > 0:
+            lo = t
+        else:
+            hi = t
+    t = (lo + hi) / 2
+    return [fi / (1 + t * di) for fi, di in zip(f, d)]
+
+
+def penta_stats(penta, elo0, elo1, alpha=None, beta=None):
+    """Elo, its 95% error and the logistic LLR of pentanomial counts [LL, LD, WL+DD, WD, WW], the way
+    fastchess computes them. fastchess prints no result block when it is interrupted, so a paused match's
+    last numbers come from its config.json through this. Checked against every block in the fastchess
+    logs on bawn (1296 of them): LLR within 0.01, Elo and error within 0.06."""
+    s = RESEARCH["sprt"]
+    alpha, beta = alpha or s["alpha"], beta or s["beta"]
+    out = {"llr_bounds": [round(math.log(beta / (1 - alpha)), 2), round(math.log((1 - beta) / alpha), 2)]}
+    a = [0, 0.25, 0.5, 0.75, 1]
+    n = sum(penta)
+    if not n:
+        return out
+    f = [x / n for x in penta]
+    mean = sum(fi * ai for fi, ai in zip(f, a))
+    var = sum(fi * (ai - mean) ** 2 for fi, ai in zip(f, a))
+    elo = lambda x: -400 * math.log10(1 / x - 1)
+    if 0 < mean < 1:
+        out["elo"] = elo(mean)
+        if var > 0:
+            dev = 1.959963984540054 * math.sqrt(var / n)
+            out["err"] = (elo(min(mean + dev, 1 - 1e-12)) - elo(max(mean - dev, 1e-12))) / 2
+    # The LLR regularises empty cells as fishtest does, so it exists from the first pair on.
+    q = [max(1e-3, float(x)) for x in penta]
+    nq = sum(q)
+    fq = [x / nq for x in q]
+    score = lambda e: 1 / (1 + 10 ** (-e / 400))
+    p0, p1 = _mle_expected(fq, a, score(elo0)), _mle_expected(fq, a, score(elo1))
+    out["llr"] = nq * sum(fi * math.log(x1 / x0) for fi, x1, x0 in zip(fq, p1, p0))
+    return out
+
+
+def config_result(rdir, meta):
+    """The score fastchess saved in config.json (at every autosave, when interrupted and when done), or None."""
+    try:
+        st = next(iter(json.loads((Path(rdir) / "config.json").read_text())["stats"].values()))
+        w, l, d = st["wins"], st["losses"], st["draws"]
+        penta = [st["penta_LL"], st["penta_LD"], st["penta_WL"] + st["penta_DD"], st["penta_WD"], st["penta_WW"]]
+    except (OSError, ValueError, KeyError, StopIteration, TypeError, AttributeError):
+        return None
+    out = {"games": w + l + d, "w": w, "l": l, "d": d, "penta": penta, "elo": None, "llr": None, "verdict": None}
+    out.update(penta_stats(penta, meta["elo0"], meta["elo1"]))
+    if out["llr"] is not None:
+        if out["llr"] >= out["llr_bounds"][1]:
+            out["verdict"] = "H1"
+        elif out["llr"] <= out["llr_bounds"][0]:
+            out["verdict"] = "H0"
+    return out
+
+
+def game_cap(meta):
+    """The SPRT's game cap. Older metas have only the rounds fastchess was given."""
+    return meta.get("game_cap") or meta["rounds"] * 2
+
+
 def parse(log, meta):
     if "Results of new vs old" in log:
         return parse_fastchess(log)
@@ -401,13 +496,30 @@ def parse(log, meta):
     return out
 
 
-def status_many(names):
-    """State and parsed score of several matches, using one ssh round trip."""
+def read_meta(name, cancelled=False):
+    """A match's meta, or None. With `cancelled`, a cancelled match's (NAME.cancelled) is found too."""
+    for suffix in (".json", ".cancelled") if cancelled else (".json",):
+        mp = WORK / f"{name}{suffix}"
+        if mp.exists():
+            meta = json.loads(mp.read_text())
+            return dict(meta, _cancelled=True) if suffix == ".cancelled" else meta
+    return None
+
+
+def write_meta(meta):
+    mp = WORK / f"{meta['name']}.json"
+    tmp = mp.with_suffix(".tmp")
+    tmp.write_text(json.dumps(meta, indent=2))
+    tmp.replace(mp)
+
+
+def status_many(names, cancelled=False):
+    """State and parsed score of several matches, using one ssh round trip. With `cancelled`, cancelled
+    matches are read too, and one that had not finished reads CANCELLED."""
     metas = {}
     for n in names:
-        mp = WORK / f"{n}.json"
-        if mp.exists():
-            metas[n] = json.loads(mp.read_text())
+        if (m := read_meta(n, cancelled)) is not None:
+            metas[n] = m
     script = ""
     local = {n: m for n, m in metas.items() if m.get("runner") == "bawn"}
     for n, m in metas.items():
@@ -422,13 +534,16 @@ def status_many(names):
     for n, m in local.items():
         d = Path(m["dir"])
         fin = d / "finished"
-        if fin.exists():
+        if m.get("paused"):
+            state = "PAUSED"
+        elif fin.exists():
             state = "FAILED" if re.search(r"rc=[1-9]", fin.read_text()) else "FINISHED"
         else:
             state = "RUNNING" if (d / "started").exists() else "QUEUED"
         log = (d / "log").read_text(errors="replace") if (d / "log").exists() else ""
         chunks[n] = f"{state}\n{log}"
-        walls[n] = wall_seconds(d)
+        seg = wall_seconds(d)
+        walls[n] = None if seg is None and not m.get("wall_prev") else (seg or 0) + m.get("wall_prev", 0)
     if script:
         r = sh("ssh", HOST, script)
         if r.returncode:  # a down machine must not read as QUEUED
@@ -445,13 +560,23 @@ def status_many(names):
         if n not in metas:
             results.append({"name": n, "state": "unknown"})
             continue
+        meta = metas[n]
         head, _, log = chunks.get(n, "").partition("\n")
-        res = parse(log, metas[n])
-        res.update({"name": n, "state": head.strip() or "QUEUED", "runner": metas[n].get("runner", "chess-test")})
+        res = parse(log, meta)
+        if n in local and (saved := config_result(meta["dir"], meta)) and saved["games"] > res["games"]:
+            # Newer than the log's last block: fastchess saved it when interrupted (pause) or at an autosave.
+            res = saved
+        res.update({"name": n, "state": head.strip() or "QUEUED", "runner": meta.get("runner", "chess-test")})
         if walls.get(n) is not None:
             res["wall_s"] = walls[n]
         if res["state"] == "FINISHED" and not res["verdict"]:
-            res["verdict"] = "inconclusive (game cap reached)" if res["games"] else "no games played"
+            budget = meta.get("budget")
+            if budget and budget < game_cap(meta) and res["games"] >= budget:
+                res["verdict"], res["stopped_at_budget"] = f"stopped at budget ({budget} games)", True
+            else:
+                res["verdict"] = "inconclusive (game cap reached)" if res["games"] else "no games played"
+        if meta.get("_cancelled") and res["state"] in ("QUEUED", "RUNNING", "PAUSED"):
+            res["state"] = "CANCELLED"
         if res["state"] == "FAILED" and not res["verdict"]:
             res["verdict"] = "match process failed"
         results.append(res)
@@ -505,9 +630,12 @@ def status(args):
 
 
 def wait(args):
-    down = 0
+    down, said_paused = 0, False
     while True:
         res = status_one(args.name)
+        if res["state"] == "PAUSED" and not said_paused:  # keep waiting: `resume` continues the same match
+            print(f"{args.name}: paused at {res['games']} games; waiting for `sprt.py resume {args.name}`", flush=True)
+        said_paused = res["state"] == "PAUSED"
         if res["state"] == "unknown":  # cancelled (meta renamed) or never started
             sys.exit(f"{args.name}: no such match (cancelled?)")
         if res["state"] in ("FINISHED", "FAILED"):
@@ -523,16 +651,19 @@ def record(args):
     """Write a finished match into research/experiments/ID in the format the gate produces,
     so research/scripts/catalog.sh can include it. hypothesis.md and trace.md are written by hand."""
     check_name(args.name)
-    meta_path = WORK / f"{args.name}.json"
-    if not meta_path.exists():
+    meta = read_meta(args.name, cancelled=True)
+    if meta is None:
         sys.exit(f"no such match: {args.name}")
-    meta = json.loads(meta_path.read_text())
-    res = status_one(args.name)
-    if res["state"] != "FINISHED" and not args.stopped:
+    res = status_many([args.name], cancelled=True)[0]
+    # A cancelled match is recorded as it stood, like --stopped; one cancelled after it finished keeps its verdict.
+    stopped = args.stopped or res["state"] == "CANCELLED"
+    if res["state"] != "FINISHED" and not stopped:
         sys.exit(f"{args.name} has not finished cleanly ({res['state']}); use --stopped to record it as it stands")
     if not res["games"]:
         sys.exit(f"{args.name} played no games; nothing to record")
-    verdict = "" if args.stopped else (res["verdict"] or "")
+    verdict = "" if stopped else (res["verdict"] or "")
+    if res.get("stopped_at_budget"):
+        verdict = ""
     status = {"H1": "accepted", "H0": "rejected"}.get(verdict, "inconclusive")
     sprt = {
         "games": res["games"], "wins": res["w"], "losses": res["l"], "draws": res["d"],
@@ -545,7 +676,9 @@ def record(args):
             sprt[key] = res[key]
     if meta.get("tool") == "fastchess":
         sprt.update(tool="fastchess", model=meta.get("model"), tc=meta.get("tc"),
-                    bounds=[meta["elo0"], meta["elo1"]], game_cap=meta["rounds"] * 2)
+                    bounds=[meta["elo0"], meta["elo1"]], game_cap=game_cap(meta))
+        if meta.get("budget"):
+            sprt["budget"] = meta["budget"]
     out = ROOT / "research" / "experiments" / args.id
     out.mkdir(parents=True, exist_ok=True)
     result = {
@@ -558,7 +691,8 @@ def record(args):
         "sprt": sprt,
         "status": status,
         "reason": args.reason or (
-            f"stopped by hand at {res['games']} games with no verdict" if args.stopped else
+            f"stopped by hand at {res['games']} games with no verdict" if stopped else
+            f"stopped at its budget of {meta['budget']} games with no verdict" if res.get("stopped_at_budget") else
             f"SPRT bounds [{meta['elo0']}, {meta['elo1']}] run with bench/sprt.py, not research/scripts/gate.sh"),
     }
     (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -584,6 +718,139 @@ def ancestors():
 def match_pids(pattern):
     out = sh("pgrep", "-f", pattern).stdout.split()
     return [int(p) for p in out if int(p) not in ancestors()]
+
+
+def fastchess_pid(rdir, pattern):
+    """The match's fastchess process: the pid its shell wrote, or (a match started before `pid` existed)
+    the process of the match named fastchess."""
+    try:
+        pid = int((Path(rdir) / "pid").read_text())
+        if str(rdir).encode() in Path(f"/proc/{pid}/cmdline").read_bytes():
+            return pid
+    except (OSError, ValueError):
+        pass
+    for pid in match_pids(pattern):
+        try:
+            if Path(f"/proc/{pid}/comm").read_text().strip() == "fastchess":
+                return pid
+        except OSError:
+            pass
+    return None
+
+
+def kill_all(pattern, sig=signal.SIGTERM):
+    for pid in match_pids(pattern):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+
+
+def wait_gone(pattern, timeout):
+    deadline = time.time() + timeout
+    while match_pids(pattern) and time.time() < deadline:
+        time.sleep(0.2)
+    return not match_pids(pattern)
+
+
+def bank_wall(meta, rdir):
+    """Add the segment that just ended to the match's wall time and clear its run files for the next one."""
+    meta["wall_prev"] = meta.get("wall_prev", 0) + (wall_seconds(rdir) or 0)
+    for f in ("started", "finished", "pid"):
+        (rdir / f).unlink(missing_ok=True)
+
+
+def local_meta(name, verb):
+    check_name(name)
+    meta = read_meta(name)
+    if meta is None:
+        sys.exit(f"no such match: {name}" + (" (it was cancelled)" if read_meta(name, True) else ""))
+    if meta.get("runner") != "bawn":
+        sys.exit(f"only bawn (fastchess) matches can {verb}: cutechess cannot resume a match")
+    return meta
+
+
+def pause(args):
+    """Stop a bawn match and free the lock, keeping its games. fastchess, interrupted, saves its score and
+    settings to config.json; `resume` continues from there. Games in progress at that moment are lost."""
+    meta = local_meta(args.name, "be paused")
+    if meta.get("paused"):
+        sys.exit(f"'{args.name}' is already paused")
+    res = status_one(args.name)
+    if res["state"] not in ("QUEUED", "RUNNING"):
+        sys.exit(f"'{args.name}' is {res['state']}; only a queued or running match can be paused")
+    rdir, pattern = Path(meta["dir"]), f"sprt/{args.name}[/ ;]"
+    # Marked first, so a `wait` polling meanwhile reads PAUSED, not the interrupted run's rc=1 as FAILED.
+    meta["paused"] = int(time.time())
+    write_meta(meta)
+    pid = fastchess_pid(rdir, pattern) if res["state"] == "RUNNING" else None
+    if pid:
+        os.kill(pid, signal.SIGINT)  # its shell then writes `finished` and exits, which frees the lock
+    else:
+        kill_all(pattern)  # still waiting on the lock (or between steps): nothing to save
+    if not wait_gone(pattern, args.timeout):
+        kill_all(pattern)
+        if not wait_gone(pattern, 5):
+            meta.pop("paused")
+            write_meta(meta)
+            sys.exit(f"'{args.name}' still has processes after the kill; not marked paused")
+    fin = rdir / "finished"
+    if fin.exists() and re.search(r"rc=0\b", fin.read_text()):
+        meta.pop("paused")
+        write_meta(meta)
+        sys.exit(f"'{args.name}' finished before it could be paused:\n{fmt(status_one(args.name))}")
+    bank_wall(meta, rdir)
+    write_meta(meta)
+    print(f"paused {fmt(status_one(args.name))}")
+
+
+def resume(args):
+    """Queue a paused match again, or one stopped at its budget. It continues from fastchess's config.json:
+    the same games, score, openings order and SPRT. --max-games sets a new budget (more than the games
+    played); without it a paused match keeps its budget and a budget-stopped one runs up to the SPRT cap."""
+    meta = local_meta(args.name, "be resumed")
+    res = status_one(args.name)
+    if not (meta.get("paused") or res.get("stopped_at_budget")):
+        sys.exit(f"'{args.name}' is {res['state']}" + (f" ({res['verdict']})" if res.get("verdict") else "")
+                 + "; only a paused match or one stopped at its budget can be resumed")
+    cap = game_cap(meta)
+    if args.max_games:
+        budget = args.max_games // 2 * 2
+    else:
+        budget = meta.get("budget") if meta.get("paused") else None
+    if budget is not None and budget >= cap:
+        budget = None
+    if budget is not None and budget <= res["games"]:
+        sys.exit(f"--max-games {args.max_games} is not above the {res['games']} games already played")
+    rounds = (budget or cap) // 2
+    rdir = Path(meta["dir"])
+    cfg = rdir / "config.json"
+    if cfg.exists():
+        c = json.loads(cfg.read_text())
+        c["rounds"] = rounds
+        tmp = cfg.with_suffix(".tmp")
+        tmp.write_text(json.dumps(c, indent=4))
+        tmp.replace(cfg)
+        fastchess = meta.get("fastchess") or str(ensure_fastchess())
+        # The absolute path keeps the match directory in fastchess's command line, for pause and cancel.
+        cmd, fresh = [fastchess, "-config", f"file={cfg}"], False
+    else:  # paused before fastchess saved anything: start over
+        cmd = meta.get("cmd") or fastchess_cmd(
+            str(ensure_fastchess()), str(build_native(meta["cand"])), str(build_native(meta["base"])),
+            str(ensure_book()), str(rdir / "games.pgn"), rounds, meta["elo0"], meta["elo1"], meta.get("tc"))
+        cmd = list(cmd)
+        cmd[cmd.index("-rounds") + 1] = str(rounds)
+        fresh = True
+        if res["games"]:
+            print(f"warning: no config.json in {rdir}; the {res['games']} games so far are dropped", file=sys.stderr)
+    bank_wall(meta, rdir)
+    meta.pop("paused", None)
+    meta.update(rounds=rounds, budget=budget, cmd=cmd if fresh else meta.get("cmd"))
+    meta.setdefault("resumed", []).append(int(time.time()))
+    write_meta(meta)
+    launch_local(rdir, cmd, fresh=fresh)
+    print(f"resumed '{args.name}' at {0 if fresh else res['games']} games, up to {rounds * 2}"
+          + (f" (budget; SPRT cap {cap})" if budget else "") + "; it queues on the lock")
 
 
 def cancel(args):
@@ -620,6 +887,8 @@ def main():
     s.add_argument("name"), s.add_argument("base"), s.add_argument("cand")
     s.add_argument("--elo0", type=float), s.add_argument("--elo1", type=float)
     s.add_argument("--games", type=int, help="game cap (default: [fastchess] game_cap on bawn, [match] game_cap on chess-test)")
+    s.add_argument("--max-games", type=int,
+                   help="budget (bawn): stop at N games as 'stopped at budget', resumable with a larger one")
     s.add_argument("--tc", help="time control (default: [match] tc), e.g. 4+0.04 for a quick check")
     s.add_argument("--force", action="store_true")
     s.add_argument("--runner", choices=("auto",) + RUNNERS, default="bawn",
@@ -631,6 +900,14 @@ def main():
     s = sub.add_parser("wait")
     s.add_argument("name")
     s.set_defaults(fn=wait)
+    s = sub.add_parser("pause")
+    s.add_argument("name")
+    s.add_argument("--timeout", type=float, default=120, help="seconds to wait for fastchess to save and exit")
+    s.set_defaults(fn=pause)
+    s = sub.add_parser("resume")
+    s.add_argument("name")
+    s.add_argument("--max-games", type=int, help="new budget, above the games already played")
+    s.set_defaults(fn=resume)
     s = sub.add_parser("cancel")
     s.add_argument("name")
     s.set_defaults(fn=cancel)

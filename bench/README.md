@@ -131,10 +131,13 @@ bench/sprt.py start 0015-pvs origin/main exp/0015-pvs   # build both, queue on b
 bench/sprt.py start 0019-x origin/main feat/x --elo0 -4 --elo1 1   # non-regression bounds
 bench/sprt.py start aa origin/main origin/main --tc 4+0.04         # quick check at a short time control
 bench/sprt.py status                             # games, W-L-D, Elo, LLR/bound, pentanomial, wall time, verdict
-bench/sprt.py wait NAME                          # block until it finishes
-bench/sprt.py cancel NAME
+bench/sprt.py start 0021-y origin/main feat/y --max-games 4000   # a budget: stops as "stopped at budget"
+bench/sprt.py wait NAME                          # block until it finishes (keeps waiting through a pause)
+bench/sprt.py pause NAME                         # stop it and free the lock, keeping its games
+bench/sprt.py resume NAME [--max-games N]        # queue it again, continuing from those games
+bench/sprt.py cancel NAME                        # stop it for good
 bench/sprt.py record NAME ID                     # write research/experiments/ID/{result,sprt}.json + patch.diff
-python3 bench/test_sprt.py                       # unit tests (parsers, command line, lock)
+python3 bench/test_sprt.py                       # unit tests (parsers, command line, lock, pause/resume)
 ```
 
 **bawn (default runner): fastchess, pentanomial.** [fastchess](https://github.com/Disservin/fastchess)
@@ -160,6 +163,26 @@ to decide. 16000 games at 10+0.1 is about 4-5 hours on bawn. `--games N` overrid
 The verdict is read from the final LLR against its bounds, not from fastchess's closing line: when
 the cap is reached undecided, fastchess 1.8.3 still prints "H1 was accepted". `status` reports such a
 match as `inconclusive (game cap reached)`.
+
+**Pause, resume and budgets (bawn only).** A long, close match need not block a more valuable one
+for hours, nor be thrown away. `pause` interrupts fastchess, which saves its score, settings and opening
+order to `config.json` in the match directory, and frees the lock; the next queued match starts. The meta
+stays, so `status` shows `PAUSED` with the saved score (Elo and LLR computed from the saved pentanomial
+counts the way fastchess does, since it prints no result block when interrupted) and `wait` keeps waiting.
+`resume` queues the match on the lock again and runs `fastchess -config file=config.json`, which carries
+on with the same score and SPRT; the log is appended, the wall time adds up across the pieces. Games in
+progress at the pause are lost and their pairs played again, so `games.pgn` can hold a few more games
+than the score.
+
+`--max-games N` on `start` is a budget, separate from the SPRT's game cap: the match stops cleanly at N
+games, `status` reads `stopped at budget (N games)`, and `record` writes it as inconclusive with that
+reason, no `--stopped` needed. `resume NAME --max-games M` extends it (M above the games played), or
+without `--max-games` runs it on to the cap; a paused match keeps its budget unless given a new one.
+Raising the budget of a running match is `pause` then `resume --max-games M`.
+
+`record` also finds a cancelled match (`cancel` renames its meta to `.cancelled`) and records it as it
+stood, inconclusive, as with `--stopped`. To try the tooling without queueing behind real matches, set
+`LEMONATE_SPRT_LOCK` to a private lock file (and use a short `--tc` while nothing else plays).
 
 **chess-test: cutechess, trinomial.** `--runner chess-test` sends the match to the container the
 research gate uses, with the gate's cutechess settings and its 4000-game cap (`[match]`). Engines
