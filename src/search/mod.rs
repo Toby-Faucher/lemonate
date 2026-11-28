@@ -849,7 +849,7 @@ impl SearchEngine {
             && !in_check
             && depth >= PROBCUT_MIN_DEPTH
             && beta.abs() < MATE_SCORE - MAX_DEPTH as i32
-            && let Some(score) = self.probcut(board, depth, beta, ply)
+            && let Some(score) = self.probcut(board, depth, beta, ply, static_eval)
         {
             return score;
         }
@@ -1325,15 +1325,25 @@ impl SearchEngine {
     }
 
     /// ProbCut: try the captures with a reduced null-window search at `beta + margin`.
-    fn probcut(&mut self, board: &mut Board, depth: i32, beta: i32, ply: u8) -> Option<i32> {
+    fn probcut(
+        &mut self,
+        board: &mut Board,
+        depth: i32,
+        beta: i32,
+        ply: u8,
+        static_eval: i32,
+    ) -> Option<i32> {
         let pc_beta = beta + PROBCUT_MARGIN;
+        // A capture can only reach `pc_beta` if what it wins (by SEE) covers the gap from the
+        // static eval; the others are skipped without a search (Stockfish's ProbCut filter).
+        let see_threshold = pc_beta - static_eval;
         let hash = board.position_hash();
         // Walk this ply's move buffer by index: the searches below use deeper plies' buffers
         // only, so it stays intact, and copying each move out keeps `self` free to borrow.
         let n = self.move_buffers[ply as usize].len();
         for i in 0..n {
             let mv = self.move_buffers[ply as usize][i];
-            if mv.captured.is_none() {
+            if mv.captured.is_none() || see(board, &mv) < see_threshold {
                 continue;
             }
             let undo = board.do_move(mv);
