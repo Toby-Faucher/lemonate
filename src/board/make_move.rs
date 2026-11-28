@@ -572,6 +572,68 @@ mod tests {
         *state
     }
 
+    /// The incrementally updated hash must always equal the hash computed from scratch, through
+    /// random sequences of make_move/unmake_move, do_move/undo_move and null moves.
+    #[test]
+    fn incremental_hash_matches_hash_from_scratch() {
+        let starts = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+        ];
+        for (si, fen) in starts.iter().enumerate() {
+            let mut rng = 0x2545f4914f6cdd1du64 ^ (si as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
+            for game in 0..20 {
+                let mut board = Board::from_fen(fen).unwrap();
+                board.enable_history();
+                let mut undo: Vec<(super::Move, BoardState)> = Vec::new();
+                let ctx = |board: &Board, ply: usize| format!("{fen} game {game} ply {ply}: {board:?}");
+                assert_eq!(board.position_hash, board.hash_from_scratch(), "{}", ctx(&board, 0));
+                for ply in 1..=120 {
+                    let moves = board.generate_legal_moves();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    let mv = moves[(walk_next(&mut rng) as usize) % moves.len()];
+                    match walk_next(&mut rng) % 8 {
+                        // Search-style do/undo, kept on a stack and unwound later.
+                        0..=2 => undo.push((mv, board.do_move(mv))),
+                        // A null move and back, when legal for the search (not in check).
+                        3 if !board.is_in_check() => {
+                            board.make_null_move();
+                            assert_eq!(board.position_hash, board.hash_from_scratch(), "null {}", ctx(&board, ply));
+                            board.unmake_null_move();
+                            continue;
+                        }
+                        // Game-style make; sometimes take it straight back.
+                        _ => {
+                            if !undo.is_empty() {
+                                // make_move/unmake_move must not interleave with a do_move stack.
+                                while let Some((m, st)) = undo.pop() {
+                                    board.undo_move(m, st);
+                                    assert_eq!(board.position_hash, board.hash_from_scratch(), "undo {}", ctx(&board, ply));
+                                }
+                                continue;
+                            }
+                            assert!(board.make_move(mv));
+                            if walk_next(&mut rng) % 4 == 0 {
+                                assert_eq!(board.position_hash, board.hash_from_scratch(), "make {}", ctx(&board, ply));
+                                assert!(board.unmake_move());
+                            }
+                        }
+                    }
+                    assert_eq!(board.position_hash, board.hash_from_scratch(), "{}", ctx(&board, ply));
+                }
+                while let Some((m, st)) = undo.pop() {
+                    board.undo_move(m, st);
+                    assert_eq!(board.position_hash, board.hash_from_scratch(), "unwind {}", ctx(&board, 0));
+                }
+            }
+        }
+    }
+
     /// Deep random walks (both colors, all move types incl. Black castles,
     /// EP captures and promotions): full-state equality after EVERY undo.
     /// Catches sequence-dependent corruption single roundtrips miss.

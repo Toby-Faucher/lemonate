@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn test_castled_king_with_shield() {
         // White king on g1 with pawns on f2, g2, h2.
-        let board = Board::from_fen("8/8/8/8/8/8/5PPP/6K1 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/8/8/5PPP/6K1 w - - 0 1").unwrap();
         let eval = KingSafetyEval::new();
         let (mg, eg) = eval.evaluate_king(&board, Color::White);
 
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn test_open_file_penalty() {
         // White king on e1, no pawns on e-file.
-        let board = Board::from_fen("8/8/8/8/8/8/PPP2PPP/4K3 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/8/8/PPP2PPP/4K3 w - - 0 1").unwrap();
         let eval = KingSafetyEval::new();
         let (mg, _) = eval.evaluate_king(&board, Color::White);
 
@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn test_symmetric_position() {
-        let board = Board::from_fen("r3k2r/ppp2ppp/8/8/8/8/PPP2PPP/R3K2R w KQkq - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("r3k2r/ppp2ppp/8/8/8/8/PPP2PPP/R3K2R w KQkq - 0 1").unwrap();
         let eval = KingSafetyEval::new();
         let score = eval.evaluate(&board);
 
@@ -209,7 +209,7 @@ mod tests {
     fn weighted_default_matches_unweighted() {
         use crate::eval::EvalWeights;
 
-        let board = Board::from_fen("8/8/8/8/8/8/5PPP/6K1 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/8/8/5PPP/6K1 w - - 0 1").unwrap();
         let eval = KingSafetyEval::new();
 
         let default = eval.evaluate_king(&board, Color::White);
@@ -233,7 +233,7 @@ mod tests {
         ];
         let eval = KingSafetyEval::new();
         for (fen, expected) in cases {
-            let board = Board::from_fen(fen).unwrap();
+            let board = Board::from_fen_unchecked(fen).unwrap();
             assert_eq!(eval.evaluate(&board), expected, "mismatch for {}", fen);
         }
     }

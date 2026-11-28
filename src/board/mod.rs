@@ -92,6 +92,25 @@ impl Board {
         self.position_hash
     }
 
+    /// The Zobrist hash computed from scratch from the board state. Make/unmake keep
+    /// [`Board::position_hash`] up to date incrementally; tests compare the two.
+    pub fn hash_from_scratch(&self) -> u64 {
+        let mut hash = 0;
+        for (index, piece) in self.mailbox.iter().enumerate() {
+            if let Some(piece) = piece {
+                hash ^= zobrist_piece_hash(Square::from_index(index), *piece);
+            }
+        }
+        if self.side_to_move == Color::Black {
+            hash ^= zobrist::zobrist_side_to_move_hash();
+        }
+        hash ^= self.castling_rights_hash();
+        if let Some(ep) = self.en_passant_square {
+            hash ^= zobrist::zobrist_en_passant_hash(Some(ep.file()));
+        }
+        hash
+    }
+
     pub fn side_to_move(&self) -> Color {
         self.side_to_move
     }
@@ -146,4 +165,10 @@ pub enum FenError {
     InvalidPiece,
     InvalidHalfMove,
     InvalidFullMove,
+    /// Each side must have exactly one king.
+    InvalidKingCount,
+    /// A pawn on the first or last rank.
+    InvalidPawnRank,
+    /// The side not to move is in check, so its king could be captured.
+    OpponentInCheck,
 }

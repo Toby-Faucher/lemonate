@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn test_endgame_position_low_phase() {
         // King vs King (no other pieces)
-        let board = Board::from_fen("8/8/8/8/8/5k2/8/5K2 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/8/5k2/8/5K2 w - - 0 1").unwrap();
         let phase = GamePhase::new();
         let calculated_phase = phase.calculate(&board);
 
@@ -127,7 +127,7 @@ mod tests {
 
         // After both queens are removed
         let board_after =
-            Board::from_fen("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 1").unwrap();
+            Board::from_fen_unchecked("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 1").unwrap();
         let phase_after = phase.calculate(&board_after);
 
         // Phase should decrease (2 queens gone = -8)
@@ -158,7 +158,7 @@ mod tests {
     fn test_phase_capped_at_max() {
         // Even with promotions, phase shouldn't exceed MAX_PHASE
         let board =
-            Board::from_fen("QQQQQQQQ/QQQQQQQQ/8/8/8/8/qqqqqqqq/qqqqqqqq w - - 0 1").unwrap();
+            Board::from_fen_unchecked("QQQQQQQQ/QQQQQQQQ/8/8/8/8/qqqqqqqq/qqqqqqqq w - - 0 1").unwrap();
         let phase = GamePhase::new();
         let calculated_phase = phase.calculate(&board);
 
@@ -212,17 +212,17 @@ mod tests {
         let phase = GamePhase::new();
 
         // King vs King + Knight
-        let board = Board::from_fen("8/8/8/8/8/5k2/8/5KN1 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/8/5k2/8/5KN1 w - - 0 1").unwrap();
         let calculated_phase = phase.calculate(&board);
         assert_eq!(calculated_phase, 1); // 1 knight = 1 phase
 
         // King vs King + Rook
-        let board = Board::from_fen("8/8/8/8/8/5k2/8/5KR1 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/8/5k2/8/5KR1 w - - 0 1").unwrap();
         let calculated_phase = phase.calculate(&board);
         assert_eq!(calculated_phase, 2); // 1 rook = 2 phase
 
         // King vs King + Queen
-        let board = Board::from_fen("8/8/8/8/8/5k2/8/5KQ1 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/8/5k2/8/5KQ1 w - - 0 1").unwrap();
         let calculated_phase = phase.calculate(&board);
         assert_eq!(calculated_phase, 4); // 1 queen = 4 phase
     }

@@ -143,6 +143,24 @@ fn invalid_fen_keeps_previous_position_and_reports() {
 }
 
 #[test]
+fn kingless_fen_is_rejected_and_previous_position_kept() {
+    // Used to be accepted and answered with `bestmove 0000`.
+    for fen in ["8/8/8/8/8/8/8/8 w - - 0 1", "4k3/8/8/8/8/8/8/K3K3 w - - 0 1"] {
+        let out = run(&format!("position startpos moves e2e4\nposition fen {fen}\ngo depth 2\n"), 1);
+        assert!(out.iter().any(|l| l.starts_with("info string error")), "{fen}: {out:?}");
+        let from_rank = bestmove(&out).expect("bestmove").as_bytes()[1];
+        assert!(from_rank == b'7' || from_rank == b'8', "{fen}: {out:?}");
+    }
+}
+
+#[test]
+fn five_field_fen_is_accepted() {
+    let out = run("position fen 4k3/8/8/8/8/8/4P3/4K3 w - - 0\ngo depth 2\n", 1);
+    assert!(!out.iter().any(|l| l.starts_with("info string error")), "{out:?}");
+    assert_ne!(bestmove(&out).expect("bestmove"), "0000");
+}
+
+#[test]
 fn stalemated_root_reports_no_move() {
     let out = run("position fen 7k/5Q2/6K1/8/8/8/8/8 b - - 0 1\ngo depth 3\n", 1);
     assert_eq!(bestmove(&out), Some("0000"));
