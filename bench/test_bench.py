@@ -1,5 +1,12 @@
+import contextlib
+import io
+import json
+import subprocess
 import sys
+import tempfile
 import unittest
+from argparse import Namespace
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -203,6 +210,110 @@ class Sts(unittest.TestCase):
         self.assertTrue(all(p["points"][p["best"]] == 10 for p in ps))
         ci = bench.sts_select(ps, "ci")
         self.assertEqual([sum(p["theme"] == t for p in ci) for t in range(1, 16)], [10] * 15)
+
+
+class Notes(unittest.TestCase):
+    CHECK = {"cand": "c" * 40, "base": "b" * 40, "cand_srchash": "x", "base_srchash": "y", "verdict": "PASS",
+             "tol_pct": 1.0, "est_pct": 0.1, "lo_pct": -0.2, "hi_pct": 0.4, "cand_ms": 4270.0, "pairs": 16,
+             "measured": 1795000000}
+    STS = {"commit": "c" * 40, "subset": "full", "nodes": 100000, "solved": 596, "positions": 1500,
+           "points": 7838, "max_points": 15000}
+
+    def test_rows_of_another_schema_are_skipped(self):
+        text = "\n".join([json.dumps(self.CHECK), json.dumps(self.STS), "not json", "5", json.dumps({"verdict": "PASS"})])
+        self.assertEqual(bench.parse_note_rows(text, bench.CHECK_FIELDS), [self.CHECK])
+        self.assertEqual(bench.parse_note_rows(text, bench.STS_FIELDS), [self.STS])
+
+    def test_checks_lists_check_and_sts_rows_and_skips_the_rest(self):
+        with tempfile.TemporaryDirectory() as d:
+            def g(*a):
+                subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            g("init", "-q")
+            g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "subject one")
+            # The crash: a non-check row in refs/notes/bench (here an STS row and junk) next to a check row.
+            for row in (json.dumps(self.CHECK), json.dumps(self.STS), "junk"):
+                g("-c", "user.name=t", "-c", "user.email=t@t", "notes", "--ref", "refs/notes/bench", "append", "-m", row)
+            g("-c", "user.name=t", "-c", "user.email=t@t", "notes", "--ref", "refs/notes/sts", "append", "-m", json.dumps(self.STS))
+            out = io.StringIO()
+            with mock.patch.object(bench, "ROOT", Path(d)), contextlib.redirect_stdout(out):
+                bench.cmd_checks(Namespace(rev="HEAD", limit=10, no_sts=False))
+                lines = out.getvalue().splitlines()
+                self.assertEqual(len(lines), 2, lines)
+                self.assertIn("PASS", lines[0])
+                self.assertIn("STS full", lines[1])
+                self.assertIn("596/1500", lines[1])
+                out.truncate(0)
+                out.seek(0)
+                bench.cmd_checks(Namespace(rev="HEAD", limit=10, no_sts=True))
+                self.assertEqual(len(out.getvalue().splitlines()), 1)
+                self.assertEqual(bench.previous_check("WORKTREE")["verdict"], "PASS")
+
+
+class Series(unittest.TestCase):
+    def test_the_podman_series_keeps_its_hash_and_native_builds_start_their_own(self):
+        cfgs = {r["cfg"] for r in bench.read_history() if r.get("env", {}).get("image") == bench.CONFIG["image"]}
+        self.assertEqual(cfgs, {bench.suite_hash(bench.CONFIG["image"])})
+        self.assertNotEqual(bench.suite_hash("native rustc 1.99.1"), bench.suite_hash(bench.CONFIG["image"]))
+        self.assertNotEqual(bench.suite_hash("native rustc 1.99.1"), bench.suite_hash("native rustc 1.100.0"))
+
+    def test_list_and_report_show_only_the_newest_series(self):
+        rows = [{"cfg": "a", "n": 1}, {"cfg": "b", "n": 2}, {"cfg": "a", "n": 3}, {"cfg": "b", "n": 4}]
+        self.assertEqual([r["n"] for r in bench.series_rows(rows)], [2, 4])
+        self.assertEqual(bench.series_rows([]), [])
+
+    def test_native_binaries_are_cached_per_toolchain(self):
+        self.assertNotEqual(bench.native_bin_dir("rustc 1.99.1"), bench.native_bin_dir("rustc 1.98.1"))
+
+
+def fake_builder(tmp, kind="native", cfg="s1"):
+    b = object.__new__(bench.Builder)
+    b.kind, b.cfg, b.ident, b.env = kind, cfg, "native rustc test", {}
+    b.bindir, b.anchor_file = Path(tmp) / "bin", Path(tmp) / "anchor-native.json"
+    b.bindir.mkdir(exist_ok=True)
+    return b
+
+
+class Builders(unittest.TestCase):
+    def test_podman_without_podman_exits_with_a_hint(self):
+        with mock.patch.object(bench.shutil, "which", return_value=None):
+            with self.assertRaises(SystemExit) as cm:
+                bench.Builder("podman")
+        self.assertIn("--builder native", str(cm.exception))
+
+    def test_native_build_skips_cached_and_failed_and_pins_one_core_each(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = fake_builder(d)
+            (b.bindir / "cached").write_text("")
+            (b.bindir / "broken.fail").write_text("")
+            with mock.patch.object(bench, "native_build_many") as nbm, contextlib.redirect_stdout(io.StringIO()):
+                b.build([("cached", "c1", None), ("broken", "c2", None), ("new", "c3" * 20, None)])
+            sides = nbm.call_args.args[0]
+            self.assertEqual([s["srchash"] for s in sides], ["new"])
+            self.assertEqual(nbm.call_args.kwargs["cpus"], bench.CONFIG["build_cpus"])
+            self.assertEqual(nbm.call_args.kwargs["jobs"], 1)
+
+    def test_anchor_belongs_to_its_series_and_must_be_a_commit(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = fake_builder(d)
+            m = {"status": "ok", "ttd_ms": 1000.0, "nps": 5}
+            bench.set_anchor(b, {"commit": "WORKTREE", "srchash": "wip-1"}, m)
+            self.assertIsNone(b.anchor())
+            bench.set_anchor(b, {"commit": "abc", "srchash": "h1"}, m)
+            self.assertEqual((b.anchor()["srchash"], b.anchor()["commit"]), ("h1", "abc"))
+            bench.set_anchor(b, {"commit": "def", "srchash": "h2"}, m)  # the first one stays
+            self.assertEqual(b.anchor()["srchash"], "h1")
+            other = fake_builder(d, cfg="s2")  # a new toolchain: new series, new anchor
+            self.assertIsNone(other.anchor())
+
+    def test_a_missing_anchor_binary_is_rebuilt_from_its_commit(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = fake_builder(d)
+            b.anchor_file.write_text(json.dumps({"srchash": "h1", "commit": "abc", "cfg": "s1", "ttd_ms": 1000.0}))
+            built = []
+            b.build = lambda jobs: built.extend(jobs)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(bench.measure_anchor(b), 1.0)  # still missing after the fake build
+            self.assertEqual(built, [("h1", "abc", None)])
 
 
 if __name__ == "__main__":

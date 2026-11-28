@@ -1,4 +1,6 @@
 {
+  "builder": "native",
+  "native_toolchain": "1.99.1",
   "image": "docker.io/library/rust:1.98.1-slim",
   "rustflags": "-C target-cpu=native -C target-feature=+bmi2,+popcnt",
   "depth": 12,

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Lemonate benchmark tracker.
 
-Builds every src-changing commit in a pinned Rust container, times each binary on a
-pinned CPU core with a fixed search suite over UCI, and stores one row per commit in
+Builds every src-changing commit with a pinned Rust toolchain (native cargo; the podman image
+with --builder podman), times each binary on a pinned CPU core with a fixed search suite over UCI, and stores one row per commit in
 bench/history.jsonl. `report` turns that into an HTML "world record progression" page.
 
-    bench.py doctor                 check podman, image, CPU pinning, noise
+    bench.py doctor                 check the toolchain (or podman), CPU pinning, noise
     bench.py history [--limit N]    build + measure every commit that is not measured yet
     bench.py run REV [REV...]       measure specific revisions (use WORKTREE for the checkout)
     bench.py compare A B            interleaved A/B with a bootstrap confidence interval
@@ -41,7 +41,8 @@ BENCH = Path(__file__).resolve().parent
 ROOT = BENCH.parent
 WORK = BENCH / ".work"
 HISTORY = BENCH / "history.jsonl"
-ANCHOR = BENCH / "anchor.json"
+ANCHOR = BENCH / "anchor.json"  # the podman series
+ANCHOR_NATIVE = BENCH / "anchor-native.json"
 SUITE = BENCH / "suite.epd"
 ELO_FILE = BENCH / "elo.jsonl"
 CONFIG = json.loads((BENCH / "config.json").read_text())
@@ -117,26 +118,69 @@ def resolve(rev):
 # ----------------------------------------------------------------------------- build
 
 
-def ensure_dirs():
-    for d in ("bin", "src", "logs"):
-        (WORK / d).mkdir(parents=True, exist_ok=True)
-    # Binaries are cached by source hash only, so a changed image or rustflags would silently reuse
-    # binaries built the old way and mix two build settings in one history.
-    stamp = WORK / "bin" / ".buildenv"
-    env = hashlib.sha1(f"{CONFIG['image']}\n{CONFIG['rustflags']}".encode()).hexdigest()
-    if not stamp.exists():
-        stamp.write_text(env)
-    elif stamp.read_text() != env:
-        sys.exit(f"build image or rustflags changed since {WORK / 'bin'} was filled; "
-                 f"delete that folder (and bench/anchor.json) to rebuild with the new settings")
+class Builder:
+    """Where `history`, `run` and `compare` get their binaries.
 
+    native (the default): the local cargo, pinned through rustup to `native_toolchain` in config.json so a
+    long series is not split by a rust-toolchain.toml bump; one build per `build_cpus` core, `-j 1`,
+    pinned with taskset. podman: the original setup, the pinned image in `image`. Each is its own series
+    in history.jsonl (the build identity is part of the `cfg` hash), with its own anchor, because their
+    absolute times are not comparable.
+    """
 
-def bin_path(sh):
-    return WORK / "bin" / sh
+    def __init__(self, kind=None):
+        self.kind = kind or CONFIG.get("builder", "native")
+        if self.kind == "podman":
+            if not shutil.which("podman"):
+                sys.exit("podman not found; build natively instead (--builder native, the default)")
+            self.ident, self.env, self.bindir = CONFIG["image"], None, WORK / "bin"
+        else:
+            self.env, rustc = rust_env(CONFIG.get("native_toolchain"))
+            self.ident, self.bindir = f"native {rustc}", native_bin_dir(rustc)
+        self.cfg = suite_hash(self.ident)
+        self.anchor_file = ANCHOR if self.kind == "podman" else ANCHOR_NATIVE
+        for d in (self.bindir, WORK / "src", WORK / "logs"):
+            d.mkdir(parents=True, exist_ok=True)
+        if self.kind == "podman":
+            # Binaries are cached by source hash only, so a changed image or rustflags would silently reuse
+            # binaries built the old way and mix two build settings in one history.
+            stamp = self.bindir / ".buildenv"
+            env = hashlib.sha1(f"{CONFIG['image']}\n{CONFIG['rustflags']}".encode()).hexdigest()
+            if not stamp.exists():
+                stamp.write_text(env)
+            elif stamp.read_text() != env:
+                sys.exit(f"build image or rustflags changed since {self.bindir} was filled; "
+                         f"delete that folder (and bench/anchor.json) to rebuild with the new settings")
 
+    def bin(self, sh):
+        return self.bindir / sh
 
-def fail_path(sh):
-    return WORK / "bin" / (sh + ".fail")
+    def failed(self, sh):
+        return (self.bindir / (sh + ".fail")).exists()
+
+    def forget_failure(self, sh):
+        (self.bindir / (sh + ".fail")).unlink(missing_ok=True)
+
+    def build(self, jobs):
+        """jobs: list of (srchash, commit_or_None, prepared_dir_or_None). Builds what is not cached and has
+        not failed before, one per core in `build_cpus`."""
+        todo = [j for j in jobs if not self.bin(j[0]).exists() and not self.failed(j[0])]
+        if not todo:
+            return
+        print(f"building {len(todo)} binaries ({self.ident}) on {len(CONFIG['build_cpus'])} cores", flush=True)
+        if self.kind == "podman":
+            podman_build_many(todo, self)
+            return
+        sides = [{"rev": (c or sh)[:7], "short": (c or sh)[:11], "srchash": sh, "commit": c, "dir": d}
+                 for sh, c, d in todo]
+        native_build_many(sides, self.env, self.bindir, cpus=CONFIG["build_cpus"], jobs=1, slot_prefix="h")
+
+    def anchor(self):
+        """The drift reference of this series, or None. A native anchor from another toolchain is ignored."""
+        if not self.anchor_file.exists():
+            return None
+        a = json.loads(self.anchor_file.read_text())
+        return a if self.kind == "podman" or a.get("cfg") == self.cfg else None
 
 
 def extract_commit(commit, dest):
@@ -168,9 +212,9 @@ def snapshot_worktree():
     return sh, dest
 
 
-def podman_build(sh, srcdir, cpu, slot):
+def podman_build(sh, srcdir, cpu, slot, bindir):
     """Build in the pinned image on one CPU. Returns True on success."""
-    out = bin_path(sh)
+    out = bindir / sh
     if out.exists():
         return True
     log = WORK / "logs" / f"{sh}.log"
@@ -188,24 +232,20 @@ def podman_build(sh, srcdir, cpu, slot):
         "-e", "CARGO_HOME=/cargo", "-e", "CARGO_TARGET_DIR=/target", "-e", "CARGO_INCREMENTAL=0",
         "-e", "CARGO_TERM_COLOR=never", "-e", f"RUSTFLAGS={CONFIG['rustflags']}",
         "-v", "lemonate-bench-cargo:/cargo", "-v", f"lemonate-bench-target-{slot}:/target",
-        "-v", f"{srcdir}:/src", "-v", f"{WORK / 'bin'}:/out", "-w", "/src",
+        "-v", f"{srcdir}:/src", "-v", f"{bindir}:/out", "-w", "/src",
         CONFIG["image"], "sh", "-c", script,
     ]
     with open(log, "wb") as lf:
         r = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT)
     if r.returncode != 0 or not out.exists():
-        fail_path(sh).write_text(f"build failed, see {log}\n")
+        (bindir / (sh + ".fail")).write_text(f"build failed, see {log}\n")
         return False
     out.chmod(0o755)
     return True
 
 
-def build_many(jobs):
-    """jobs: list of (srchash, commit_or_None, prepared_dir_or_None). Parallel builds."""
-    ensure_dirs()
-    todo = [j for j in jobs if not bin_path(j[0]).exists() and not fail_path(j[0]).exists()]
-    if not todo:
-        return
+def podman_build_many(todo, builder):
+    """Parallel container builds, one per core in `build_cpus`."""
     cpus = CONFIG["build_cpus"]
     slots = queue.Queue()
     for i, c in enumerate(cpus):
@@ -227,7 +267,7 @@ def build_many(jobs):
             else:
                 d = prepared
             t0 = time.time()
-            ok = podman_build(sh, d, cpu, slot)
+            ok = podman_build(sh, d, cpu, slot, builder.bindir)
             shutil.rmtree(d, ignore_errors=True)
             with lock:
                 done[0] += 1
@@ -236,7 +276,6 @@ def build_many(jobs):
         finally:
             slots.put((slot, cpu))
 
-    print(f"building {len(todo)} binaries on {len(cpus)} cores", flush=True)
     with ThreadPoolExecutor(max_workers=len(cpus)) as ex:
         list(ex.map(work, todo))
 
@@ -380,10 +419,12 @@ def load_suite():
     return positions
 
 
-def suite_hash():
-    blob = SUITE.read_bytes() + json.dumps(
-        {k: CONFIG[k] for k in ("depth", "movetime_ms", "passes", "nps_passes", "rustflags", "image")},
-        sort_keys=True).encode()
+def suite_hash(build=None):
+    """The series a history row belongs to: suite, settings and build identity (`build`: the podman image,
+    or "native <rustc --version>"). Defaults to the image, which keeps the podman rows' hash."""
+    cfg = {k: CONFIG[k] for k in ("depth", "movetime_ms", "passes", "nps_passes", "rustflags")}
+    cfg["image"] = build or CONFIG["image"]
+    blob = SUITE.read_bytes() + json.dumps(cfg, sort_keys=True).encode()
     return hashlib.sha1(blob).hexdigest()[:10]
 
 
@@ -498,7 +539,7 @@ def append_history(row):
         f.write(json.dumps(row, separators=(",", ":")) + "\n")
 
 
-def env_info():
+def env_info(builder=None):
     cpu = "?"
     try:
         for l in open("/proc/cpuinfo"):
@@ -514,12 +555,28 @@ def env_info():
         pass
     return {
         "host": platform.node(), "cpu": cpu, "governor": gov, "kernel": platform.release(),
-        "image": CONFIG["image"], "load1": round(os.getloadavg()[0], 2), "pinned_cpu": CONFIG["measure_cpu"],
+        "image": builder.ident if builder else CONFIG["image"], "builder": builder.kind if builder else None,
+        "load1": round(os.getloadavg()[0], 2), "pinned_cpu": CONFIG["measure_cpu"],
     }
 
 
-def anchor_load():
-    return json.loads(ANCHOR.read_text()) if ANCHOR.exists() else None
+def series_rows(rows):
+    """The rows of one series (same `cfg`): the one the newest row belongs to. Rows from another build
+    setup or suite are not comparable, so `list` and `report` never mix them."""
+    if not rows:
+        return []
+    cfg = rows[-1].get("cfg")
+    return [r for r in rows if r.get("cfg") == cfg]
+
+
+def anchor_for(cfg):
+    """The anchor of a series, for the report."""
+    for f in (ANCHOR_NATIVE, ANCHOR):
+        if f.exists():
+            a = json.loads(f.read_text())
+            if f == ANCHOR or a.get("cfg") == cfg:
+                return a
+    return None
 
 
 def normalise(m, drift):
@@ -532,12 +589,14 @@ def normalise(m, drift):
     m["nps_norm"] = round(m["nps"] / drift)
 
 
-def measure_anchor(sh):
+def measure_anchor(builder):
     """Re-time the anchor binary to correct for machine drift between sessions."""
-    a = anchor_load()
+    a = builder.anchor()
     if a is None:
         return 1.0
-    p = bin_path(a["srchash"])
+    p = builder.bin(a["srchash"])
+    if not p.exists() and a.get("commit"):  # a native anchor names its commit, so it can be rebuilt
+        builder.build([(a["srchash"], a["commit"], None)])
     if not p.exists():
         print(f"warning: anchor binary {a['srchash']} is missing; rows are not drift-corrected", file=sys.stderr)
         return 1.0
@@ -548,18 +607,21 @@ def measure_anchor(sh):
     return a["ttd_ms"] / m["ttd_ms"]  # >1 means the machine is currently faster than at calibration
 
 
-def set_anchor(sh, m):
-    if not ANCHOR.exists() and m.get("status") == "ok" and m.get("ttd_ms"):
-        ANCHOR.write_text(json.dumps({"srchash": sh, "ttd_ms": m["ttd_ms"], "nps": m["nps"],
-                                      "set": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=2))
+def set_anchor(builder, entry, m):
+    """The first good measurement of a series becomes its anchor. Only a commit can be one: its binary
+    must be rebuildable."""
+    if builder.anchor() is None and entry["commit"] != "WORKTREE" and m.get("status") == "ok" and m.get("ttd_ms"):
+        builder.anchor_file.write_text(json.dumps({
+            "srchash": entry["srchash"], "commit": entry["commit"], "cfg": builder.cfg, "build": builder.ident,
+            "ttd_ms": m["ttd_ms"], "nps": m["nps"], "set": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=2) + "\n")
 
 
-def measure_rows(entries, anchor_every=8):
+def measure_rows(entries, builder, anchor_every=8):
     """entries: list of dicts with commit meta + srchash. Appends rows to history."""
-    cfg = suite_hash()
+    cfg = builder.cfg
     done_by_sh = {r["srchash"]: r for r in read_history() if r.get("cfg") == cfg and not stale(r)}
-    env = env_info()
-    drift = measure_anchor(None)
+    env = env_info(builder)
+    drift = measure_anchor(builder)
     since_anchor = 0
     for i, e in enumerate(entries, 1):
         sh = e["srchash"]
@@ -571,18 +633,18 @@ def measure_rows(entries, anchor_every=8):
             append_history(row)
             print(f"  [{i}/{len(entries)}] {e['short']} same source as {row['dup_of']}", flush=True)
             continue
-        if fail_path(sh).exists() or not bin_path(sh).exists():
+        if builder.failed(sh) or not builder.bin(sh).exists():
             row = {**base, "status": "build-failed", "env": env}
             append_history(row)
             done_by_sh[sh] = row
             print(f"  [{i}/{len(entries)}] {e['short']} build failed", flush=True)
             continue
         if since_anchor >= anchor_every:
-            drift = measure_anchor(None)
+            drift = measure_anchor(builder)
             since_anchor = 0
-        m = measure_binary(bin_path(sh))
+        m = measure_binary(builder.bin(sh))
         since_anchor += 1
-        set_anchor(sh, m)
+        set_anchor(builder, e, m)
         if m["status"] == "ok":
             normalise(m, drift)
         row = {**base, **m, "env": {**env, "drift": round(drift, 4)}}
@@ -597,13 +659,13 @@ def measure_rows(entries, anchor_every=8):
 
 
 def cmd_history(args):
-    ensure_dirs()
+    builder = Builder(args.builder)
     commits = list_commits(args.rev or CONFIG["branch"])
     if args.since:
         commits = [c for c in commits if c["ts"] >= int(time.mktime(time.strptime(args.since, "%Y-%m-%d")))]
     for c in commits:
         c["srchash"] = src_hash(c["commit"])
-    cfg = suite_hash()
+    cfg = builder.cfg
     have = {r["commit"] for r in read_history() if r.get("cfg") == cfg and not stale(r)}
     todo = [c for c in commits if c["commit"] not in have]
     if args.limit:
@@ -615,13 +677,13 @@ def cmd_history(args):
             seen.add(c["srchash"])
             jobs.append((c["srchash"], c["commit"], None))
     print(f"{len(todo)} commits to record, {len(jobs)} distinct source states")
-    build_many(jobs)
+    builder.build(jobs)
     print("measuring (pinned to cpu %d)" % CONFIG["measure_cpu"])
-    measure_rows(todo)
+    measure_rows(todo, builder)
 
 
 def cmd_run(args):
-    ensure_dirs()
+    builder = Builder(args.builder)
     entries, jobs = [], []
     for rev in args.revs:
         if rev == "WORKTREE":
@@ -635,11 +697,11 @@ def cmd_run(args):
             e = {"commit": c, "short": c[:7], "ts": int(line[0]), "author": line[1], "subject": line[2],
                  "srchash": src_hash(c), "force": args.force}
             if args.force:  # --force also retries a build that failed before
-                fail_path(e["srchash"]).unlink(missing_ok=True)
+                builder.forget_failure(e["srchash"])
             jobs.append((e["srchash"], c, None))
         entries.append(e)
-    build_many(jobs)
-    measure_rows(entries)
+    builder.build(jobs)
+    measure_rows(entries, builder)
 
 
 # ----------------------------------------------------------------------------- compare
@@ -658,7 +720,7 @@ def bootstrap_ratio(a, b, n=4000, seed=1):
 
 
 def cmd_compare(args):
-    ensure_dirs()
+    builder = Builder(args.builder)
     sides = []
     jobs = []
     for rev in (args.a, args.b):
@@ -671,13 +733,14 @@ def cmd_compare(args):
             sh = src_hash(c)
             jobs.append((sh, c, None))
             sides.append((rev, sh))
-    build_many(jobs)
+    builder.build(jobs)
     for _, sh in sides:
-        if not bin_path(sh).exists():
-            sys.exit(f"build failed for {sh}; see {WORK / 'logs' / (sh + '.log')}")
+        if not builder.bin(sh).exists():
+            sys.exit(f"build failed for {sh}; see the log in {WORK / 'logs'} or {NATIVE / 'logs'}"
+                     f"{' (delete ' + str(builder.bin(sh)) + '.fail to retry)' if builder.failed(sh) else ''}")
     positions = load_suite()
     cpu, cap = CONFIG["measure_cpu"], CONFIG["cap_s"]
-    engines = [Engine(bin_path(sh), cpu) for _, sh in sides]
+    engines = [Engine(builder.bin(sh), cpu) for _, sh in sides]
     for e in engines:
         if not e.handshake():
             sys.exit("engine did not complete the UCI handshake")
@@ -744,34 +807,47 @@ def check_lock():
     return f
 
 
-def rust_env():
-    """Environment for cargo. With rustup and no default toolchain, use the newest installed one."""
+def rust_env(pin=None):
+    """Environment for cargo. `pin` (a rustup toolchain such as "1.99.1") is forced through RUSTUP_TOOLCHAIN,
+    which beats each commit's rust-toolchain.toml. Without a pin, with rustup and no default toolchain, use
+    the newest installed one. A cargo without rustup (the nix one) ignores the pin; the version is recorded."""
     env = dict(os.environ, CARGO_TERM_COLOR="never", CARGO_INCREMENTAL="0", RUSTFLAGS=CONFIG["rustflags"])
-    if subprocess.run(["rustc", "--version"], capture_output=True, env=env).returncode != 0 and shutil.which("rustup"):
+    if pin and shutil.which("rustup"):
+        env["RUSTUP_TOOLCHAIN"] = pin
+    elif subprocess.run(["rustc", "--version"], capture_output=True, env=env).returncode != 0 and shutil.which("rustup"):
         tcs = subprocess.run(["rustup", "toolchain", "list"], capture_output=True, text=True).stdout.split()
         tcs = [t for t in tcs if t[:1].isdigit() or t.startswith(("stable", "nightly", "beta"))]
         if tcs:
             env["RUSTUP_TOOLCHAIN"] = sorted(tcs)[-1]
     r = subprocess.run(["rustc", "--version"], capture_output=True, text=True, env=env)
     if r.returncode != 0:
+        if "RUSTUP_TOOLCHAIN" in env and pin:
+            sys.exit(f"toolchain {pin} (native_toolchain in bench/config.json) is not usable: rustup toolchain install {pin}")
         sys.exit("no working rustc (set RUSTUP_TOOLCHAIN or install one)")
     return env, r.stdout.strip()
 
 
-def native_build(sh, srcdir, slot, env, jobs):
-    """cargo build --release in its own target dir. Binaries are cached per source hash and toolchain."""
-    out = NATIVE / "bin" / sh
+def native_bin_dir(rustc):
+    """Native binaries are cached per source hash under one folder per toolchain and rustflags, so `check`
+    (the checkout's toolchain) and `history` (the pinned one) never evict each other's builds."""
+    return NATIVE / "bin" / hashlib.sha1(f"{rustc}\n{CONFIG['rustflags']}".encode()).hexdigest()[:10]
+
+
+def native_build(sh, srcdir, slot, env, jobs, bindir, cpu=None):
+    """cargo build --release in its own target dir, optionally pinned to one CPU. Returns True on success."""
+    out = bindir / sh
     if out.exists():
         return True
     log = NATIVE / "logs" / f"{sh}.log"
     target = NATIVE / f"target-{slot}"
+    pin = ["taskset", "-c", str(cpu)] if cpu is not None else []
     with open(log, "wb") as lf:
         # Clean first: `git archive` mtimes can make cargo reuse the previous commit's artifacts (harness v3).
-        subprocess.run(["cargo", "clean", "-p", "lemonate", "--release", "--target-dir", str(target)],
+        subprocess.run([*pin, "cargo", "clean", "-p", "lemonate", "--release", "--target-dir", str(target)],
                        cwd=srcdir, env=env, stdout=lf, stderr=subprocess.STDOUT)
         built = target / "release" / "lemonate"
         built.unlink(missing_ok=True)
-        r = subprocess.run(["cargo", "build", "--release", "--bin", "lemonate", "-j", str(jobs),
+        r = subprocess.run([*pin, "cargo", "build", "--release", "--bin", "lemonate", "-j", str(jobs),
                             "--target-dir", str(target)], cwd=srcdir, env=env, stdout=lf, stderr=subprocess.STDOUT)
     if r.returncode != 0 or not built.exists():
         return False
@@ -789,39 +865,56 @@ def native_prepare(rev):
     return {"rev": rev, "commit": c, "short": c[:7], "srchash": src_hash(c), "dir": None}
 
 
-def native_build_sides(sides, env, rustc):
-    for d in ("bin", "logs", "src"):
-        (NATIVE / d).mkdir(parents=True, exist_ok=True)
-    stamp = NATIVE / "bin" / ".buildenv"
-    benv = f"{rustc}\n{CONFIG['rustflags']}\n"
-    if stamp.exists() and stamp.read_text() != benv:
-        shutil.rmtree(NATIVE / "bin")
-        (NATIVE / "bin").mkdir()
-    stamp.write_text(benv)
-    jobs = max(1, (os.cpu_count() or 2) // len(sides))
+def native_build_many(sides, env, bindir, cpus=None, jobs=None, slot_prefix=""):
+    """Build sides natively in parallel and return one ok flag per side. With `cpus`, one build per CPU,
+    pinned there with taskset; without, all sides at once sharing the machine. A failed build leaves
+    `<srchash>.fail` next to the binaries (history records it instead of retrying every run)."""
+    for d in (bindir, NATIVE / "logs", NATIVE / "src"):
+        d.mkdir(parents=True, exist_ok=True)
+    n = len(cpus) if cpus else len(sides)
+    jobs = jobs or max(1, (os.cpu_count() or 2) // len(sides))
+    slots = queue.Queue()
+    for i in range(n):
+        slots.put((f"{slot_prefix}{i}", cpus[i] if cpus else None))
+    done = [0]
+    lock = threading.Lock()
 
-    def one(ix):
-        s = sides[ix]
-        if (NATIVE / "bin" / s["srchash"]).exists():
+    def one(s):
+        if (bindir / s["srchash"]).exists():
             return True
-        d = s["dir"]
-        if d is None:
-            d = NATIVE / "src" / s["srchash"]
+        slot, cpu = slots.get()
+        try:
+            d = s["dir"]
+            if d is None:
+                d = NATIVE / "src" / s["srchash"]
+                shutil.rmtree(d, ignore_errors=True)
+                extract_commit(s["commit"], d)
+                if needs_uci_overlay(s["commit"]):
+                    (d / "src" / "main.rs").write_text(UCI_MAIN)
+            t0 = time.time()
+            ok = native_build(s["srchash"], d, slot, env, jobs, bindir, cpu)
             shutil.rmtree(d, ignore_errors=True)
-            extract_commit(s["commit"], d)
-            if needs_uci_overlay(s["commit"]):
-                (d / "src" / "main.rs").write_text(UCI_MAIN)
-        t0 = time.time()
-        ok = native_build(s["srchash"], d, ix, env, jobs)
-        shutil.rmtree(d, ignore_errors=True)
-        print(f"  built {s['rev']} ({s['short']}) {'ok' if ok else 'FAILED'} in {time.time() - t0:.0f}s", flush=True)
-        return ok
+            if not ok:
+                (bindir / (s["srchash"] + ".fail")).write_text(f"build failed, see {NATIVE / 'logs' / (s['srchash'] + '.log')}\n")
+            with lock:
+                done[0] += 1
+                print(f"  built [{done[0]}/{len(sides)}] {s['rev']} ({s['short']}) {'ok' if ok else 'FAILED'} "
+                      f"in {time.time() - t0:.0f}s", flush=True)
+            return ok
+        finally:
+            slots.put((slot, cpu))
 
-    with ThreadPoolExecutor(max_workers=len(sides)) as ex:
-        oks = list(ex.map(one, range(len(sides))))
-    for s, ok in zip(sides, oks):
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        return list(ex.map(one, sides))
+
+
+def native_build_sides(sides, env, rustc):
+    """Build every side or exit; returns the folder holding the binaries."""
+    bindir = native_bin_dir(rustc)
+    for s, ok in zip(sides, native_build_many(sides, env, bindir)):
         if not ok:
             sys.exit(f"build failed for {s['rev']}; see {NATIVE / 'logs' / (s['srchash'] + '.log')}")
+    return bindir
 
 
 def t_quantile(df, z=1.959964):
@@ -865,23 +958,39 @@ def default_base(cand):
     sys.exit("cannot find main; pass --base")
 
 
-def read_notes(commit):
-    out = git("notes", "--ref", NOTES_REF, "show", commit, check=False)
+# The fields `checks`, the trend line and the hook's reuse lookup read. Rows without them (another tool's
+# results, a hand-written note, a future format) are skipped, not fatal.
+CHECK_FIELDS = ("cand", "base", "cand_srchash", "base_srchash", "verdict", "tol_pct", "est_pct", "lo_pct",
+                "hi_pct", "cand_ms", "pairs", "measured")
+STS_FIELDS = ("subset", "nodes", "solved", "positions", "points", "max_points")
+
+
+def parse_note_rows(text, fields):
+    """JSON object lines of a note that carry all of `fields`; anything else is ignored."""
     rows = []
-    for line in out.splitlines():
+    for line in text.splitlines():
         try:
-            rows.append(json.loads(line))
+            row = json.loads(line)
         except ValueError:
-            pass
+            continue
+        if isinstance(row, dict) and all(k in row for k in fields):
+            rows.append(row)
     return rows
+
+
+def read_notes(commit):
+    """The `check` rows stored on a commit."""
+    return parse_note_rows(git("notes", "--ref", NOTES_REF, "show", commit, check=False), CHECK_FIELDS)
+
+
+def noted_commits(ref):
+    return {l.split()[1] for l in git("notes", "--ref", ref, "list", check=False).splitlines() if len(l.split()) == 2}
 
 
 def all_notes():
     rows = []
-    for line in git("notes", "--ref", NOTES_REF, "list", check=False).splitlines():
-        parts = line.split()
-        if len(parts) == 2:
-            rows += read_notes(parts[1])
+    for c in noted_commits(NOTES_REF):
+        rows += read_notes(c)
     return rows
 
 
@@ -896,7 +1005,7 @@ def previous_check(cand_commit, limit=200):
     else:
         cand_commit += "^"
     revs = git("rev-list", "--first-parent", f"--max-count={limit}", cand_commit, check=False).split()
-    noted = {l.split()[1] for l in git("notes", "--ref", NOTES_REF, "list", check=False).splitlines() if len(l.split()) == 2}
+    noted = noted_commits(NOTES_REF)
     for r in revs:
         if r in noted:
             rows = read_notes(r)
@@ -924,7 +1033,7 @@ def cmd_check(args):
     env, rustc = rust_env()
     lock = check_lock()  # noqa: F841 (held until the process exits)
     t0 = time.time()
-    native_build_sides([base, cand], env, rustc)
+    bindir = native_build_sides([base, cand], env, rustc)
     t_build = time.time() - t0
     cores = args.cores or CONFIG["check_cores"]
     load = os.getloadavg()[0]
@@ -938,7 +1047,7 @@ def cmd_check(args):
         es = {}
         for side, s in enumerate((base, cand)):
             for slot, cpu in enumerate(core):
-                e = Engine(NATIVE / "bin" / s["srchash"], cpu)
+                e = Engine(bindir / s["srchash"], cpu)
                 if not e.handshake():
                     sys.exit(f"{s['rev']} did not complete the UCI handshake")
                 for fen, _ in positions[:3]:
@@ -1033,17 +1142,21 @@ def cmd_check(args):
 
 
 def cmd_checks(args):
-    """Stored checks along the first-parent history of REV, newest first."""
+    """Stored checks along the first-parent history of REV, newest first, each commit's STS scores under them."""
     revs = git("rev-list", "--first-parent", f"--max-count={args.limit}", args.rev).split()
-    noted = {l.split()[1] for l in git("notes", "--ref", NOTES_REF, "list", check=False).splitlines() if len(l.split()) == 2}
+    noted = noted_commits(NOTES_REF)
+    sts = set() if args.no_sts else noted_commits(STS_NOTES_REF)
     for r in revs:
-        if r not in noted:
+        if r not in noted and r not in sts:
             continue
         subj = git("log", "-1", "--format=%s", r).strip()
-        for row in read_notes(r):
+        for row in read_notes(r) if r in noted else []:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["measured"]))
             print(f"{r[:7]} vs {row['base'][:7]}  {row['verdict']:<7} {row['est_pct']:+6.2f}% "
                   f"[{row['lo_pct']:+.2f}, {row['hi_pct']:+.2f}]  {row['cand_ms']:>7.0f} ms  {row['pairs']:>3} pairs  {when}  {subj[:50]}")
+        for row in sts_notes(r) if r in sts else []:
+            print(f"{r[:7]} STS {row['subset']:<4} {row['nodes']:>8} nodes  solved {row['solved']:>4}/{row['positions']}  "
+                  f"points {row['points']:>5}/{row['max_points']}  {subj[:50]}")
 
 
 
@@ -1139,14 +1252,7 @@ def sts_run(binary, positions, nodes, jobs, cpus):
 
 
 def sts_notes(commit):
-    out = git("notes", "--ref", STS_NOTES_REF, "show", commit, check=False)
-    rows = []
-    for line in out.splitlines():
-        try:
-            rows.append(json.loads(line))
-        except ValueError:
-            pass
-    return rows
+    return parse_note_rows(git("notes", "--ref", STS_NOTES_REF, "show", commit, check=False), STS_FIELDS)
 
 
 def cmd_sts(args):
@@ -1174,10 +1280,10 @@ def cmd_sts(args):
     if not todo:
         return 0
     env, rustc = rust_env()
-    native_build_sides(list({s["srchash"]: s for s, _ in todo}.values()), env, rustc)
+    bindir = native_build_sides(list({s["srchash"]: s for s, _ in todo}.values()), env, rustc)
     for s, n in todo:
         t0 = time.time()
-        moves = sts_run(NATIVE / "bin" / s["srchash"], positions, n, jobs, args.cpus or f"0-{(os.cpu_count() or 1) - 1}")
+        moves = sts_run(bindir / s["srchash"], positions, n, jobs, args.cpus or f"0-{(os.cpu_count() or 1) - 1}")
         row = {"commit": s["commit"], "srchash": s["srchash"], "suite": suite, "subset": args.subset,
                "positions": len(positions), "nodes": n, **sts_score(positions, moves), "hash_mb": STS_HASH_MB,
                "wall_s": round(time.time() - t0, 1), "jobs": jobs, "rustc": rustc, "measured": int(time.time())}
@@ -1191,8 +1297,7 @@ def cmd_sts(args):
 
 
 def sts_noted():
-    return [l.split()[1] for l in git("notes", "--ref", STS_NOTES_REF, "list", check=False).splitlines()
-            if len(l.split()) == 2]
+    return sorted(noted_commits(STS_NOTES_REF))
 
 
 def write_sts_note(commit, row):
@@ -1279,7 +1384,8 @@ def read_sprt():
         t = d.get("sprt") or {}
         if not t.get("games"):
             continue
-        out.append({"name": f.parent.name, "candidate": d["candidate_commit"][:7], "baseline": d["baseline_commit"][:7],
+        out.append({"name": f.parent.name, "candidate": (d.get("candidate_commit") or "?")[:7],
+                    "baseline": (d.get("baseline_commit") or "?")[:7],
                     "games": t["games"], "elo": t.get("elo"), "elo_err": t.get("elo_err"),
                     "verdict": t.get("verdict", "?"), "status": d.get("status", "")})
     return out
@@ -1292,7 +1398,10 @@ def read_elo_rows():
 
 
 def cmd_list(args):
-    rows = read_history() + read_elo_rows()
+    hist = series_rows(read_history())
+    if hist:
+        print(f"series {hist[-1].get('cfg')}: {(hist[-1].get('env') or {}).get('image', '?')}, {len(hist)} rows")
+    rows = hist + read_elo_rows()
     for metric, (label, unit, lower) in METRICS.items():
         recs = records(points(rows, metric), lower, metric)
         print(f"\n== {label} ({'lower' if lower else 'higher'} is better) ==")
@@ -1318,10 +1427,23 @@ def cmd_doctor(args):
         ok &= bool(good)
         print(f"  [{'ok' if good else '!!'}] {name} {detail}")
 
-    check("podman", shutil.which("podman"))
+    kind = args.builder or CONFIG.get("builder", "native")
     check("taskset", shutil.which("taskset"))
-    r = subprocess.run(["podman", "image", "exists", CONFIG["image"]])
-    check("rust image present", r.returncode == 0, CONFIG["image"] + ("" if r.returncode == 0 else "  (podman pull it)"))
+    build = CONFIG["image"]
+    if kind == "podman":
+        check("podman", shutil.which("podman"))
+        r = subprocess.run(["podman", "image", "exists", CONFIG["image"]]) if shutil.which("podman") else None
+        check("rust image present", r and r.returncode == 0,
+              CONFIG["image"] + ("" if r and r.returncode == 0 else "  (podman pull it)"))
+    else:
+        check("cargo", shutil.which("cargo"))
+        pin = CONFIG.get("native_toolchain")
+        try:
+            _env, rustc = rust_env(pin)
+            build = f"native {rustc}"
+            check("rustc", True, rustc + (f" (pinned to {pin} through rustup)" if pin and shutil.which("rustup") else ""))
+        except SystemExit as e:
+            check("rustc", False, str(e))
     env = env_info()
     check("governor", env["governor"] in ("performance",), f"{env['governor']} (performance is steadier; changing it needs root)")
     check("load", env["load1"] < 2.0, f"load1={env['load1']}")
@@ -1332,7 +1454,7 @@ def cmd_doctor(args):
     except OSError:
         pass
     print(f"  measuring on cpu {cpu} (siblings: {sib}); keep the sibling idle for best results")
-    print(f"  suite hash {suite_hash()}, depth {CONFIG['depth']}, {len(load_suite())} positions")
+    print(f"  builder {kind}, series {suite_hash(build)}, depth {CONFIG['depth']}, {len(load_suite())} positions")
     sys.exit(0 if ok else 1)
 
 
@@ -1342,7 +1464,7 @@ def cmd_doctor(args):
 def cmd_report(args):
     import report as rpt  # sibling module
 
-    rows = read_history()
+    rows = series_rows(read_history())
     out = Path(args.output)
     # Elo ratings come from elo.py, one row per rated version; they join the speed rows as extra points.
     elo_rows = []
@@ -1351,9 +1473,14 @@ def cmd_report(args):
             if line.strip():
                 r = json.loads(line)
                 elo_rows.append({**r, "status": "ok"})
-    rpt.write(rows, out, METRICS, points, records, anchor_load(), CONFIG, fragment=args.fragment,
+    rpt.write(rows, out, METRICS, points, records, anchor_for(rows[-1]["cfg"] if rows else None), CONFIG, fragment=args.fragment,
               extra_rows=elo_rows, sprt=read_sprt())
     print(f"wrote {out}")
+
+
+def builder_arg(p):
+    p.add_argument("--builder", choices=["native", "podman"],
+                   help="how to build: native cargo (default, see config.json) or the podman image")
 
 
 def main():
@@ -1364,15 +1491,18 @@ def main():
     s.add_argument("--limit", type=int)
     s.add_argument("--since", help="YYYY-MM-DD")
     s.set_defaults(fn=cmd_history)
+    builder_arg(s)
     s = sub.add_parser("run")
     s.add_argument("revs", nargs="+")
     s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_run)
+    builder_arg(s)
     s = sub.add_parser("compare")
     s.add_argument("a")
     s.add_argument("b")
     s.add_argument("--runs", type=int, default=8)
     s.set_defaults(fn=cmd_compare)
+    builder_arg(s)
     s = sub.add_parser("check", help="pre-push gate: is REV slower than its main base?")
     s.add_argument("rev", nargs="?", default="HEAD", help="commit to check, or WORKTREE (default HEAD)")
     s.add_argument("--base", help="baseline revision (default: merge-base with origin/main)")
@@ -1384,9 +1514,10 @@ def main():
     s.add_argument("--no-record", action="store_true", help="do not write the result to git notes")
     s.add_argument("--hook", action="store_true", help="reuse an earlier PASS for the same source pair")
     s.set_defaults(fn=cmd_check)
-    s = sub.add_parser("checks", help="stored check results along the history")
+    s = sub.add_parser("checks", help="stored check results (and STS scores) along the history")
     s.add_argument("rev", nargs="?", default="HEAD")
     s.add_argument("--limit", type=int, default=100)
+    s.add_argument("--no-sts", action="store_true", help="leave out the STS scores (refs/notes/sts)")
     s.set_defaults(fn=cmd_checks)
     s = sub.add_parser("sts", help="Strategic Test Suite score at a fixed node budget, stored in git notes")
     s.add_argument("revs", nargs="*", default=["HEAD"], help="commits, or WORKTREE (default HEAD)")
@@ -1403,7 +1534,9 @@ def main():
     s.add_argument("--limit", type=int, default=100)
     s.set_defaults(fn=cmd_sts_log)
     sub.add_parser("list").set_defaults(fn=cmd_list)
-    sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
+    s = sub.add_parser("doctor")
+    s.set_defaults(fn=cmd_doctor)
+    builder_arg(s)
     s = sub.add_parser("report")
     s.add_argument("-o", "--output", default=str(BENCH / "report.html"))
     s.add_argument("--fragment", action="store_true",
