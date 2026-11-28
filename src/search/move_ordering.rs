@@ -12,19 +12,15 @@
 
 use crate::bitboard::Bitboard;
 use crate::board::{Move, MoveType};
-use crate::magic::AttackTable;
+use crate::magic::ATTACK_TABLE;
 use crate::types::{Color, PieceType, Square};
 use crate::Board;
-use std::sync::LazyLock;
 
 use super::history::HistoryTable;
 use super::killer_moves::KILLERS_PER_PLY;
 
 /// Maximum moves in any legal position (fixed buffer size).
 pub const MAX_MOVES: usize = 256;
-
-/// Lazy-initialized attack table for SEE calculations.
-static ATTACK_TABLE: LazyLock<AttackTable> = LazyLock::new(AttackTable::new);
 
 /// Score constants for move ordering.
 pub mod scores {

@@ -1,13 +1,9 @@
 use crate::bitboard::Bitboard;
-use crate::magic::AttackTable;
+use crate::magic::ATTACK_TABLE;
 use crate::types::{Color, PieceType};
 use crate::Board;
-use std::sync::LazyLock;
 
 use super::phase::GamePhase;
-
-// Global attack table for mobility calculation.
-static ATTACK_TABLE: LazyLock<AttackTable> = LazyLock::new(AttackTable::new);
 
 // Mobility bonuses per square attacked (centipawns).
 // Index corresponds to number of attacked squares.
