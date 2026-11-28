@@ -41,7 +41,8 @@ pub use time_manager::{InfoSink, SearchLimits, TimeControl, TimeManager};
 pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTable};
 
 use crate::board::{Move, MoveType};
-use crate::eval::{Evaluator, PawnTable};
+use crate::board::BoardState;
+use crate::nnue::NnueStack;
 use crate::types::PieceType;
 use crate::Board;
 use std::sync::Arc;
@@ -231,10 +232,8 @@ pub struct SearchEngine {
     killers: KillerMoveTable,
     /// History heuristic table.
     history: HistoryTable,
-    /// Position evaluator.
-    evaluator: Evaluator,
-    /// Pawn-structure cache for `evaluator` (exact, so it never changes a score).
-    pawn_table: PawnTable,
+    /// NNUE accumulators along the line being searched.
+    nnue: NnueStack,
     /// Time manager.
     time_manager: TimeManager,
     /// Search statistics.
@@ -266,8 +265,7 @@ impl SearchEngine {
             shared: None,
             killers: KillerMoveTable::new(),
             history: HistoryTable::new(),
-            evaluator: Evaluator::new(),
-            pawn_table: PawnTable::new(),
+            nnue: NnueStack::new(MAX_DEPTH as usize + 2),
             time_manager: TimeManager::default(),
             stats: SearchStats::default(),
             pv: [[Move::NONE; PV_SIZE]; PV_SIZE],
@@ -467,6 +465,7 @@ impl SearchEngine {
         let mut board = board.clone();
         board.enable_history();
         self.seed_path(&board);
+        self.nnue.reset(&board);
 
         let max_depth = max_depth.unwrap_or(MAX_DEPTH).max(1);
         // Helpers with a stagger above the cap still search the cap.
@@ -689,7 +688,7 @@ impl SearchEngine {
 
         // Check for maximum ply.
         if ply >= MAX_DEPTH {
-            return self.evaluator.evaluate(board);
+            return self.static_eval(board);
         }
 
         let hash = board.position_hash();
@@ -766,7 +765,7 @@ impl SearchEngine {
         } else {
             hash_entry
                 .and_then(|e| e.static_eval())
-                .unwrap_or_else(|| self.evaluator.evaluate_cached(board, &mut self.pawn_table))
+                .unwrap_or_else(|| self.static_eval(board))
         };
         // Stored with this node's TT entry so the next visit can skip the evaluation.
         let tt_eval = (!in_check).then_some(static_eval);
@@ -933,13 +932,13 @@ impl SearchEngine {
 
             // Make the move (unchecked: it comes from this position's
             // legal set, already validated during generation).
-            let undo = board.do_move(mv);
+            let undo = self.make(board, mv);
 
             // Futility pruning - skip quiet moves that can't raise alpha.
             // Never prune moves that give check: they are tactical even
             // though is_tactical() can't see that before the move is made.
             if can_futility_prune && move_count > 1 && !is_tactical && !board.is_in_check() {
-                board.undo_move(mv, undo);
+                self.unmake(board, mv, undo);
                 continue;
             }
 
@@ -954,7 +953,7 @@ impl SearchEngine {
                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
                 && !board.is_in_check()
             {
-                board.undo_move(mv, undo);
+                self.unmake(board, mv, undo);
                 continue;
             }
 
@@ -1001,7 +1000,7 @@ impl SearchEngine {
 
             // Unmake the move.
             self.path.pop();
-            board.undo_move(mv, undo);
+            self.unmake(board, mv, undo);
 
             // Check for time out.
             if self.should_stop() {
@@ -1127,7 +1126,7 @@ impl SearchEngine {
 
         // Prevent ply overflow and limit quiescence depth.
         if ply >= MAX_DEPTH {
-            return self.evaluator.evaluate(board);
+            return self.static_eval(board);
         }
 
         // Check for time limit periodically.
@@ -1155,7 +1154,7 @@ impl SearchEngine {
         } else {
             tt_entry
                 .and_then(|e| e.static_eval())
-                .unwrap_or_else(|| self.evaluator.evaluate_cached(board, &mut self.pawn_table))
+                .unwrap_or_else(|| self.static_eval(board))
         };
         let tt_eval = (!in_check).then_some(stand_pat);
 
@@ -1254,9 +1253,9 @@ impl SearchEngine {
             }
 
             // Make the move (unchecked: from this position's legal set).
-            let undo = board.do_move(mv);
+            let undo = self.make(board, mv);
             let score = -self.quiescence(board, -beta, -alpha, ply + 1);
-            board.undo_move(mv, undo);
+            self.unmake(board, mv, undo);
 
             if score >= beta {
                 self.tt_store_qs(hash, beta, EntryType::LowerBound, tt_eval);
@@ -1336,7 +1335,7 @@ impl SearchEngine {
             .copied()
             .collect();
         for mv in captures {
-            let undo = board.do_move(mv);
+            let undo = self.make(board, mv);
             self.path.push(hash);
             let score = -self.negamax(
                 board,
@@ -1347,7 +1346,7 @@ impl SearchEngine {
                 None,
             );
             self.path.pop();
-            board.undo_move(mv, undo);
+            self.unmake(board, mv, undo);
             if self.should_stop() {
                 return None;
             }
@@ -1459,6 +1458,30 @@ impl SearchEngine {
         }
 
         pv
+    }
+
+    /// Make `mv` (from this position's legal set) on the searched line.
+    #[inline]
+    fn make(&mut self, board: &mut Board, mv: Move) -> BoardState {
+        self.nnue.push(mv);
+        board.do_move(mv)
+    }
+
+    /// Take back a move made with [`make`](Self::make).
+    #[inline]
+    fn unmake(&mut self, board: &mut Board, mv: Move, undo: BoardState) {
+        board.undo_move(mv, undo);
+        self.nnue.pop();
+    }
+
+    /// Static evaluation of `board`, the current position of the searched line, for the side
+    /// to move. Material that cannot force mate is a draw whatever the net says.
+    #[inline]
+    fn static_eval(&mut self, board: &Board) -> i32 {
+        if board.is_drawn_material() {
+            return 0;
+        }
+        self.nnue.evaluate(board)
     }
 
     /// Seed the repetition path with the game history since the last irreversible move.
