@@ -71,6 +71,8 @@ cargo bench --bench perft       # move generation, evaluation and fixed-depth se
   `slow-tests` feature so the main test run stays fast (CI runs them in their own job):
   `cargo test --release --features slow-tests --test perft`, about 10 s on bawn.
 - `tests/differential/run.sh` compares perft with Stockfish on thousands of book positions.
+- `tests/sts.rs` plays 150 positions of the Strategic Test Suite at 30 000 nodes each (about
+  3 s) and fails if the score drops below a floor set from main; see `bench/sts/README.md`.
 - `tests/uci.rs` starts the real binary and checks protocol behaviour: bad input, tiny clocks,
   negative times, illegal moves in `position`.
 - Some book tests look for `bins/Perfect2021.bin`, which is not in the repository; they skip
@@ -78,13 +80,14 @@ cargo bench --bench perft       # move generation, evaluation and fixed-depth se
 
 ## Measuring changes
 
-Three tools live beside the engine; each answers a different question.
+The tools beside the engine each answer a different question.
 
 | Question | Tool | How |
 |---|---|---|
 | Did a change make the engine stronger? | `research/` | An SPRT match against the baseline on a test machine decides; see `research/README.md` |
 | How fast is each version? | `bench/` | Replays the git history in containers and plots a record progression; see `bench/README.md` |
 | Is a change faster, with the same search? | `bench/bench.py compare A B` | Interleaved runs with a confidence interval; reports whether the node counts match |
+| Did a change break the engine's judgement? | `bench/bench.py sts` | Strategic Test Suite at a fixed node budget, seconds; a smoke signal before the SPRT |
 | Did this commit make the engine slower? | `bench/bench.py check` | Runs before every push on bawn (below); about 20 s, pass or regress |
 
 ### Before you push (Toby and agents)

@@ -61,6 +61,38 @@ on its exact commit without adding commits or merge conflicts. Every worktree on
 once, and the hook merges and pushes the ref so they reach GitHub. Read one with
 `git notes --ref bench show <commit>`, or use `git log --notes=bench`.
 
+## Quick strength signal: STS at fixed nodes
+
+```bash
+bench/bench.py sts                     # HEAD: full STS (1500 positions) at the budgets in config.json
+bench/bench.py sts origin/main feat/x  # several commits; each is built once and stored
+bench/bench.py sts WORKTREE --nodes 30000 --subset ci --moves   # the CI subset, move by move
+bench/bench.py sts-log                 # stored scores along HEAD's history, newest first
+```
+
+Before spending an SPRT, `sts` scores a build on the Strategic Test Suite (`sts/`, source and
+licence in `sts/README.md`): each position is searched with `go nodes N` after `ucinewgame`, with a
+16 MB hash, and the move earns its STS points (10 for the best move, partial credit for the
+listed alternatives). It prints positions solved and points. Because the budget is in nodes, not
+time, the same binary plays the same moves under any load and on any CPU, so the positions run on
+all cores at once (at `nice 10`) and two runs never disagree. It says nothing about time
+use or speed, and a small point change is not an Elo change: a change that loses points can
+still win games. Read it as "did this break or clearly help the engine's judgement", then run the SPRT.
+
+On main at 6d062aa (bawn, load ~20, 18 engines): 596/1500 solved, 7838/15000 points at 100 000 nodes
+in 26 s; 703/1500 solved, 8871 points at 1 000 000 nodes in 259 s. The default in `config.json` is
+100 000 only, to keep a per-commit run under a minute; pass `--nodes 1000000` for the finer reading.
+`tests/sts.rs` runs every 10th position (150) at 30 000 nodes in CI, 48/150 solved and 686 points on that main, in about 3 s on 4 engines, and fails below
+its floor (43 solved, 620 points).
+
+Results are git notes on the commit under `refs/notes/sts`, one JSON line per budget (solved,
+points, points per theme, suite hash, source hash, wall time). It is a sibling of `refs/notes/bench`
+rather than more lines in it: the check rows there are read by `checks` and by the hook's reuse
+lookup, which expect the check fields, and the two answer different questions on different
+schedules. A stored result is reused for any commit with the same source hash, since fixed nodes
+make it exact. The pre-push hook merges and pushes `refs/notes/sts` along with the bench notes;
+without the hook, `git push origin refs/notes/sts`.
+
 ## Strength: SPRT matches on chess-test
 
 `bench/sprt.py` queues cutechess matches with the same settings as the research gate (they are

@@ -482,6 +482,15 @@ core, and reports **time to depth 12**, **nodes per second**, and **nodes to dep
 - `bench.py check` is the quick gate before a push: your commit against its `main` base, side by
   side on 8 cores, pass or regress in about 20 seconds (see `bench/README.md`).
 
+### A quick look before the SPRT: STS at fixed nodes
+
+`bench/bench.py sts` plays the 1500 positions of the Strategic Test Suite, each with a fixed node
+budget, and adds up the points the chosen moves earn (10 for the best move, less for the listed
+alternatives). A node budget instead of a time budget makes it exact: the same binary scores the
+same on any machine, so it runs on all cores in under a minute. A big drop means something is
+broken; a small change in either direction means little, because positions are not games. CI
+runs 150 of them (`tests/sts.rs`) with a floor.
+
 ### Is a change stronger? SPRT matches
 
 Playing games is the only honest test of strength, and it is noisy: one game says almost

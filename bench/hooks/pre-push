@@ -35,11 +35,15 @@ if [ $blocked = 1 ]; then
   exit 1
 fi
 # Share the results: merge the remote's notes, then push ours. Best effort, never blocks.
-if [ $recorded = 1 ] && git rev-parse -q --verify refs/notes/bench >/dev/null; then
-  if git fetch -q "$remote" +refs/notes/bench:refs/notes/bench-remote 2>/dev/null; then
-    git notes --ref bench merge -q -s cat_sort_uniq refs/notes/bench-remote >/dev/null 2>&1
+# refs/notes/sts holds `bench.py sts` scores, which are recorded outside the hook.
+share() {
+  git rev-parse -q --verify "refs/notes/$1" >/dev/null || return 0
+  if git fetch -q "$remote" "+refs/notes/$1:refs/notes/$1-remote" 2>/dev/null; then
+    git notes --ref "$1" merge -q -s cat_sort_uniq "refs/notes/$1-remote" >/dev/null 2>&1
   fi
-  git push -q --no-verify "$remote" refs/notes/bench 2>/dev/null ||
-    echo "bench check: could not push refs/notes/bench (results stay local)" >&2
-fi
+  git push -q --no-verify "$remote" "refs/notes/$1" 2>/dev/null ||
+    echo "bench check: could not push refs/notes/$1 (results stay local)" >&2
+}
+[ $recorded = 1 ] && share bench
+share sts
 exit 0

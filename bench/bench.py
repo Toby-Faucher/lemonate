@@ -11,6 +11,8 @@ bench/history.jsonl. `report` turns that into an HTML "world record progression"
     bench.py compare A B            interleaved A/B with a bootstrap confidence interval
     bench.py check [REV]            pre-push gate: REV vs its main base on many cores, pass/regress
     bench.py checks [REV]           stored check results (git notes) along the history
+    bench.py sts [REV...]           STS score at fixed nodes (git notes, refs/notes/sts)
+    bench.py sts-log [REV]          stored STS scores along the history
     bench.py list                   print the record progression in the terminal
     bench.py report                 write bench/report.html
 
@@ -1045,6 +1047,177 @@ def cmd_checks(args):
 
 
 
+# ----------------------------------------------------------------------------- sts
+# Strategic Test Suite (bench/sts/sts.epd) at a fixed node budget: a quick strength signal before an
+# SPRT. A fixed node count makes the result independent of machine load and CPU speed, so every
+# position can run in parallel and the same binary scores the same on any machine. tests/sts.rs runs
+# the CI subset with the same rules and holds a floor.
+
+STS_FILE = BENCH / "sts" / "sts.epd"
+STS_NOTES_REF = "refs/notes/sts"
+STS_HASH_MB = 16       # same as tests/sts.rs; ucinewgame clears it before every position
+STS_CI_EVERY = 10      # the CI subset is every 10th position (10 per theme), as in tests/sts.rs
+
+
+def parse_sts(text):
+    """[{fen, id, theme, points: {uci: pts}, best}] from STS EPD lines with c8 (points) and c9 (UCI moves)."""
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        fields = line.split()
+        fen = " ".join(fields[:4])
+        ops = {}
+        for op in " ".join(fields[4:]).split(";"):
+            op = op.strip()
+            if op:
+                k, _, v = op.partition(" ")
+                ops[k] = v.strip().strip('"')
+        moves, pts = ops["c9"].split(), [int(p) for p in ops["c8"].split()]
+        if len(moves) != len(pts):
+            raise ValueError(f"c8/c9 length mismatch in {ops.get('id')}")
+        points = dict(zip(moves, pts))
+        theme = ops["id"].split(")")[0].split("(v")[1].split(".")[0]  # 'STS(v12.0) Center Control.003' -> '12'
+        out.append({"fen": fen, "id": ops["id"], "theme": int(theme), "points": points,
+                    "best": max(points, key=points.get)})
+    return out
+
+
+def sts_select(positions, subset):
+    return positions[::STS_CI_EVERY] if subset == "ci" else positions
+
+
+def sts_score(positions, moves):
+    """Solved count (the 10-point move), STS points, and points per theme, for the engine's moves."""
+    solved = sum(m == p["best"] for p, m in zip(positions, moves))
+    by_theme = {}
+    for p, m in zip(positions, moves):
+        by_theme[p["theme"]] = by_theme.get(p["theme"], 0) + p["points"].get(m, 0)
+    return {"solved": solved, "points": sum(by_theme.values()),
+            "max_points": sum(max(p["points"].values()) for p in positions),
+            "by_theme": [by_theme[t] for t in sorted(by_theme)]}
+
+
+def sts_suite_hash(positions):
+    """Changes when the positions, their points or the hash size change; results then start a new series."""
+    blob = json.dumps([STS_HASH_MB, [[p["fen"], p["points"]] for p in positions]])
+    return hashlib.sha1(blob.encode()).hexdigest()[:12]
+
+
+def sts_run(binary, positions, nodes, jobs, cpus):
+    """Best move per position at `nodes` nodes, one fresh game each, over `jobs` engines in parallel."""
+    todo = queue.Queue()
+    for i, p in enumerate(positions):
+        todo.put((i, p["fen"]))
+    moves = [None] * len(positions)
+
+    def worker(_):
+        e = Engine(binary, cpus)
+        try:
+            if not e.handshake():
+                raise RuntimeError("engine did not complete the UCI handshake")
+            e.send(f"setoption name Hash value {STS_HASH_MB}")
+            while True:
+                try:
+                    i, fen = todo.get_nowait()
+                except queue.Empty:
+                    return
+                if not e.prepare(fen):
+                    raise RuntimeError(f"engine stopped responding at {positions[i]['id']}")
+                e.go(f"go nodes {nodes}")
+                r = e.finish(max(60, nodes / 20_000))
+                if r is None:
+                    raise RuntimeError(f"no bestmove for {positions[i]['id']}")
+                moves[i] = r["bestmove"]
+        finally:
+            e.close()
+
+    with ThreadPoolExecutor(max_workers=jobs) as ex:
+        list(ex.map(worker, range(jobs)))
+    return moves
+
+
+def sts_notes(commit):
+    out = git("notes", "--ref", STS_NOTES_REF, "show", commit, check=False)
+    rows = []
+    for line in out.splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            pass
+    return rows
+
+
+def cmd_sts(args):
+    os.nice(10)  # fixed nodes: priority changes only the wall time, so stay out of the way of matches
+    positions = sts_select(parse_sts(STS_FILE.read_text()), args.subset)
+    suite = sts_suite_hash(positions)
+    budgets = args.nodes or CONFIG["sts_nodes"]
+    jobs = args.jobs or max(1, (os.cpu_count() or 2) - 2)
+    sides = [native_prepare(r) for r in args.revs]
+    todo = []
+    for s in sides:
+        for n in budgets:
+            old = [] if s["commit"] == "WORKTREE" or args.force else \
+                [r for r in sts_notes(s["commit"]) if (r.get("suite"), r.get("nodes")) == (suite, n)]
+            # Fixed nodes: same binary, same score. Reuse a result for the same source on any commit.
+            if not old and not args.force:
+                old = [r for c in sts_noted() for r in sts_notes(c)
+                       if (r.get("srchash"), r.get("suite"), r.get("nodes")) == (s["srchash"], suite, n)]
+                if old and s["commit"] != "WORKTREE" and not args.no_record:
+                    write_sts_note(s["commit"], {**old[-1], "commit": s["commit"], "reused_from": old[-1]["commit"]})
+            if old:
+                sts_print(s, old[-1], "stored")
+            else:
+                todo.append((s, n))
+    if not todo:
+        return 0
+    env, rustc = rust_env()
+    native_build_sides(list({s["srchash"]: s for s, _ in todo}.values()), env, rustc)
+    for s, n in todo:
+        t0 = time.time()
+        moves = sts_run(NATIVE / "bin" / s["srchash"], positions, n, jobs, args.cpus or f"0-{(os.cpu_count() or 1) - 1}")
+        row = {"commit": s["commit"], "srchash": s["srchash"], "suite": suite, "subset": args.subset,
+               "positions": len(positions), "nodes": n, **sts_score(positions, moves), "hash_mb": STS_HASH_MB,
+               "wall_s": round(time.time() - t0, 1), "jobs": jobs, "rustc": rustc, "measured": int(time.time())}
+        sts_print(s, row, f"{row['wall_s']:.0f}s on {jobs} engines")
+        if args.moves:
+            for p, m in zip(positions, moves):
+                print(f"  {p['id']:<60} {m:<6} best {p['best']:<6} {p['points'].get(m, 0):>2}")
+        if s["commit"] != "WORKTREE" and not args.no_record:
+            write_sts_note(s["commit"], row)
+    return 0
+
+
+def sts_noted():
+    return [l.split()[1] for l in git("notes", "--ref", STS_NOTES_REF, "list", check=False).splitlines()
+            if len(l.split()) == 2]
+
+
+def write_sts_note(commit, row):
+    git("notes", "--ref", STS_NOTES_REF, "append", "-m", json.dumps(row, separators=(",", ":")), commit)
+
+
+def sts_print(side, row, how):
+    print(f"{side['short']} {row['subset']:<4} {row['nodes']:>8} nodes: solved {row['solved']:>4}/{row['positions']}, "
+          f"points {row['points']:>5}/{row['max_points']} ({row['points'] / row['max_points'] * 100:.1f}%)  [{how}]",
+          flush=True)
+
+
+def cmd_sts_log(args):
+    """Stored STS results along the first-parent history of REV, newest first."""
+    noted = set(sts_noted())
+    for r in git("rev-list", "--first-parent", f"--max-count={args.limit}", args.rev).split():
+        if r not in noted:
+            continue
+        subj = git("log", "-1", "--format=%s", r).strip()
+        for row in sts_notes(r):
+            print(f"{r[:7]} {row['subset']:<4} {row['nodes']:>8} nodes  solved {row['solved']:>4}/{row['positions']}  "
+                  f"points {row['points']:>5}/{row['max_points']}  {subj[:50]}")
+
+
+
 # ----------------------------------------------------------------------------- records
 
 
@@ -1215,6 +1388,20 @@ def main():
     s.add_argument("rev", nargs="?", default="HEAD")
     s.add_argument("--limit", type=int, default=100)
     s.set_defaults(fn=cmd_checks)
+    s = sub.add_parser("sts", help="Strategic Test Suite score at a fixed node budget, stored in git notes")
+    s.add_argument("revs", nargs="*", default=["HEAD"], help="commits, or WORKTREE (default HEAD)")
+    s.add_argument("--nodes", type=int, action="append", help="node budget; repeat for several (default from config.json)")
+    s.add_argument("--subset", choices=["full", "ci"], default="full", help="ci: the 150 positions tests/sts.rs runs")
+    s.add_argument("--jobs", type=int, help="engines in parallel (default: CPUs - 2)")
+    s.add_argument("--cpus", help="taskset CPU list for the engines (default: all)")
+    s.add_argument("--moves", action="store_true", help="print each position's move and points")
+    s.add_argument("--force", action="store_true", help="run even if a result for the same source is stored")
+    s.add_argument("--no-record", action="store_true", help="do not write the result to git notes")
+    s.set_defaults(fn=cmd_sts)
+    s = sub.add_parser("sts-log", help="stored STS results along the history")
+    s.add_argument("rev", nargs="?", default="HEAD")
+    s.add_argument("--limit", type=int, default=100)
+    s.set_defaults(fn=cmd_sts_log)
     sub.add_parser("list").set_defaults(fn=cmd_list)
     sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
     s = sub.add_parser("report")
