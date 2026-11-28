@@ -1,1 +1,3 @@
 {"commit":"d74e0d87667015a976a173d74cddb54ad1afa27b","srchash":"28acea458af735c8","suite":"311cce93c8f5","subset":"full","positions":1500,"nodes":100000,"solved":596,"points":7838,"max_points":15000,"by_theme":[571,530,518,439,701,742,504,341,309,744,432,510,479,611,407],"hash_mb":16,"wall_s":22.5,"jobs":18,"rustc":"rustc 1.99.1 (58cf8f9c3 2026-10-13)","measured":1795861760}
+
+{"commit":"d74e0d87667015a976a173d74cddb54ad1afa27b","srchash":"28acea458af735c8","suite":"311cce93c8f5","subset":"full","positions":1500,"nodes":1000000,"solved":703,"points":8871,"max_points":15000,"by_theme":[638,633,608,535,701,745,647,387,358,818,568,584,511,656,482],"hash_mb":16,"wall_s":195.2,"jobs":18,"rustc":"rustc 1.99.1 (58cf8f9c3 2026-10-13)","measured":1795862048}
