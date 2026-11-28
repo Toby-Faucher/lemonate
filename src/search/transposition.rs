@@ -666,7 +666,7 @@ impl SharedTT {
 
     /// Probe the table for `board`'s position (`hash` is its position hash), returning an owned
     /// copy of the entry on a full hash match. Never returns torn data.
-    #[inline]
+    #[inline(never)]
     pub fn probe(&self, hash: u64, board: &Board) -> Option<TranspositionEntry> {
         let slot = self.entries[self.index(hash)].load();
         (slot.hash == hash && !slot.is_empty()).then(|| slot.unpack(board))
@@ -674,6 +674,7 @@ impl SharedTT {
 
     /// Store a new entry, using the same depth-preferred replacement
     /// with age consideration as [`TranspositionTable::store`].
+    #[inline(never)]
     pub fn store(
         &self,
         hash: u64,
@@ -704,6 +705,7 @@ impl SharedTT {
     }
 
     /// Quiescence counterpart of [`TranspositionTable::store_qs`].
+    #[inline(never)]
     pub fn store_qs(&self, hash: u64, score: i32, entry_type: EntryType, eval: Option<i32>) {
         let slot = &self.entries[self.index(hash)];
         let current_age = self.age.load(Ordering::Relaxed);
