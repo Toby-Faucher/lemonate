@@ -1740,16 +1740,20 @@ mod tests {
         // White pawn starts on e6, so no promotion exists at the root.
         // At depth 2 (1.e7 <black reply>) quiescence runs with White to
         // move and only quiescence can play the quiet promotion e8=Q.
-        // Stand pat there would be a few hundred centipawns at most;
-        // seeing the promotion gives ~1000.
+        // The score must beat standing pat with the pawn on e7 and come near the
+        // evaluation with the new queen: above the midpoint of the two.
+        let net = crate::nnue::Network::embedded();
+        let stand_pat = net.evaluate(&Board::from_fen("8/1k2P3/8/8/8/8/8/4K3 w - - 1 2").unwrap());
+        let queened = -net.evaluate(&Board::from_fen("4Q3/1k6/8/8/8/8/8/4K3 b - - 0 2").unwrap());
+        assert!(queened > stand_pat + 100, "the net should value the queen: {stand_pat} vs {queened}");
         let board = Board::from_fen("k7/8/4P3/8/8/8/8/4K3 w - - 0 1").unwrap();
         let mut engine = SearchEngine::new();
 
         let result = engine.search(&board, SearchLimits::depth(2));
 
         assert!(
-            result.score > 800,
-            "Quiescence must see the quiet promotion, got {}",
+            result.score > (stand_pat + queened) / 2,
+            "Quiescence must see the quiet promotion, got {} (stand pat {stand_pat}, queen {queened})",
             result.score
         );
     }
