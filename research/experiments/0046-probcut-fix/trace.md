@@ -53,3 +53,9 @@ All numbers on bawn, base d74e0d8 (main). STS is the full suite (1500 positions)
 ## Surprises
 - STS at 100k and 1M disagree in sign on step 3: one budget is not enough to judge a pruning change.
 - The SEE filter keeps STS points at 100k identical to main but changes 3 solved positions.
+
+## Result
+SPRT [0, 5], 10+0.1, fastchess pentanomial on bawn, d09c854 -> 88f3c74: stopped by hand at the
+4000-game budget set for tonight's queue (as 0049), with no verdict. 4064 games, 1294-1253-1517,
+ptnml [165, 459, 745, 496, 167], Elo +3.5 ± 8.0, LLR 0.30 (bounds ±2.94), 2h06m. No gain shown;
+not merged. The speed change alone (step 1) is the same tree and could be merged on its own.
