@@ -181,5 +181,29 @@ class Check(unittest.TestCase):
         self.assertEqual(bench.final_verdict({"verdict": "PASS"}, 1.0), ("PASS", False))
 
 
+class Sts(unittest.TestCase):
+    LINE = ('1kr5/3n4/q3p2p/p2n2p1/PppB1P2/5BP1/1P2Q2P/3R2K1 w - - bm f5; id "STS(v12.0) Center Control.001"; '
+            'c0 "f5=10, Be5+=2"; c7 "f5 Be5+"; c8 "10 2"; c9 "f4f5 d4e5";')
+
+    def test_parse_reads_fen_theme_and_uci_points(self):
+        [p] = bench.parse_sts(self.LINE + "\n\n")
+        self.assertEqual(p["fen"], "1kr5/3n4/q3p2p/p2n2p1/PppB1P2/5BP1/1P2Q2P/3R2K1 w - -")
+        self.assertEqual(p["theme"], 12)
+        self.assertEqual(p["points"], {"f4f5": 10, "d4e5": 2})
+        self.assertEqual(p["best"], "f4f5")
+
+    def test_score_counts_solutions_and_partial_points(self):
+        ps = bench.parse_sts("\n".join([self.LINE] * 3))
+        sc = bench.sts_score(ps, ["f4f5", "d4e5", "a1a2"])
+        self.assertEqual((sc["solved"], sc["points"], sc["max_points"], sc["by_theme"]), (1, 12, 30, [12]))
+
+    def test_the_suite_file_parses_and_the_ci_subset_is_ten_per_theme(self):
+        ps = bench.parse_sts(bench.STS_FILE.read_text())
+        self.assertEqual(len(ps), 1500)
+        self.assertTrue(all(p["points"][p["best"]] == 10 for p in ps))
+        ci = bench.sts_select(ps, "ci")
+        self.assertEqual([sum(p["theme"] == t for p in ci) for t in range(1, 16)], [10] * 15)
+
+
 if __name__ == "__main__":
     unittest.main()
