@@ -23,3 +23,15 @@ lock = "/root/research.lock"
 build_cmd = "RUSTFLAGS='-C target-cpu=native -C target-feature=+bmi2,+popcnt' cargo build --release"
 test_cmd = "cargo test --release --lib --bins"
 perft_cmd = "cargo test --release --test perft"
+
+# bench/sprt.py on bawn: fastchess (pinned in bench/fastchess.nix), pentanomial SPRT.
+# Same tc, book and bounds as [match]/[sprt], so Elo stays comparable with the catalog; the cap is
+# higher because pentanomial pairs are cheaper per unit of information and +9..+14 Elo changes
+# needed ~4-6k games to decide (four of them stopped at the old 4000 cap with LLR 2.2-2.6).
+[fastchess]
+model = "logistic"
+game_cap = 16000
+concurrency = 16
+cpus = "0-15"
+book_sha256 = "7a7f6470615a69c6cf23d565417701d38732876f480af90d67b42abade35644a"
+book_url = "https://github.com/official-stockfish/books/raw/master/UHO_Lichess_4852_v1.epd.zip"

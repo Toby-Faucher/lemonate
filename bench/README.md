@@ -93,33 +93,56 @@ schedules. A stored result is reused for any commit with the same source hash, s
 make it exact. The pre-push hook merges and pushes `refs/notes/sts` along with the bench notes;
 without the hook, `git push origin refs/notes/sts`.
 
-## Strength: SPRT matches on chess-test
+## Strength: SPRT matches
 
-`bench/sprt.py` queues cutechess matches with the same settings as the research gate (they are
-read from `research/config.toml`), but lets several run back to back and be watched:
+`bench/sprt.py` queues SPRT matches with the research gate's time control, book and bounds (read
+from `research/config.toml`), lets several wait their turn, and lets them be watched:
 
 ```bash
-bench/sprt.py start 0015-pvs main exp/0015-pvs   # build both here, ship, queue (bounds from the config)
-bench/sprt.py start 0019-x main feat/x --elo0 -4 --elo1 1   # non-regression bounds
-bench/sprt.py status                             # one line per match: games, score, Elo, LLR, verdict
+bench/sprt.py start 0015-pvs origin/main exp/0015-pvs   # build both, queue on bawn (bounds from the config)
+bench/sprt.py start 0019-x origin/main feat/x --elo0 -4 --elo1 1   # non-regression bounds
+bench/sprt.py start aa origin/main origin/main --tc 4+0.04         # quick check at a short time control
+bench/sprt.py status                             # games, W-L-D, Elo, LLR/bound, pentanomial, wall time, verdict
 bench/sprt.py wait NAME                          # block until it finishes
 bench/sprt.py cancel NAME
 bench/sprt.py record NAME ID                     # write research/experiments/ID/{result,sprt}.json + patch.diff
+python3 bench/test_sprt.py                       # unit tests (parsers, command line, lock)
 ```
 
-Two machines can play matches, one match at a time each: `chess-test` (the container the gate uses)
-and the local machine, where cutechess runs in a small Debian container on the 16 performance-core threads (16 games at a time) at low
-priority. Do not run `bench.py` while a local match plays: it pins to cpu 14, one of those threads. `--runner auto`, the default,
-sends a match to whichever has fewer matches waiting or running; `--runner bawn|chess-test` forces
-one. The first local match fetches the cutechess binary and the opening book from `chess-test` and
-builds the runner image. Each result is fair on its own because both engines play on the same
-machine, but the two machines are different CPUs, so compare Elo between matches, not nps.
+**bawn (default runner): fastchess, pentanomial.** [fastchess](https://github.com/Disservin/fastchess)
+is pinned to a release tag and hash in `bench/fastchess.nix`; the first match builds it with
+`nix-build` (about 2 minutes) into `~/.cache/lemonate-sprt/fastchess`, a GC root. The opening book is
+fetched once from the Stockfish books repository and checked against `[fastchess] book_sha256`.
+Engines are built with the local cargo (`x86-64-v3` flags, cached per commit and toolchain). Games
+are played in pairs on one opening with colours swapped, and the SPRT scores the pairs
+(pentanomial: LL, LD, WL+DD, WD, WW), which removes the opening's bias from the variance and needs
+fewer games than per-game (trinomial) scoring for the same error rates. The model is `logistic`, so
+the bounds and the Elo are the same scale as every earlier result in the catalog.
 
-Engines are built in the pinned container with a portable target (`x86-64-v3`) and, for
-`chess-test`, copied over, so nothing compiles on the match machine while a game is running.
-Remote matches queue on the same lock the gate uses. `record` leaves `hypothesis.md` and `trace.md` to be written by
-hand; then `research/scripts/catalog.sh` regenerates `CATALOG.md`. Unlike `gate.sh`, this does not
-check the diff against the protected paths or run the local test stages, so run the tests yourself.
+Every match waits on `~/.cache/lemonate-sprt.lock` (`flock`), shared by all worktrees and agents on
+the machine: one SPRT plays at a time, 16 games at once on the 16 performance-core threads, at
+`nice 10`. `bench.py check` still runs during a match; it measures a ratio of CPU times and was built
+for a loaded machine. Do not run `bench.py history` or `run` while a match plays: they time on cpu 14.
+
+The cap is `[fastchess] game_cap` (16000 games). The old 4000-game cap left changes worth +9 to +14 Elo
+undecided (0001, 0012, 0023, 0025, 0040 stopped at LLR 2.2-2.6): with bounds [0, 5] such a change
+needs roughly 4000-6000 games, and a change near +2.5 Elo (halfway between the bounds) is the slowest
+to decide. 16000 games at 10+0.1 is about 4-5 hours on bawn. `--games N` overrides it per match.
+
+The verdict is read from the final LLR against its bounds, not from fastchess's closing line: when
+the cap is reached undecided, fastchess 1.8.3 still prints "H1 was accepted". `status` reports such a
+match as `inconclusive (game cap reached)`.
+
+**chess-test: cutechess, trinomial.** `--runner chess-test` sends the match to the container the
+research gate uses, with the gate's cutechess settings and its 4000-game cap (`[match]`). Engines
+are built in the pinned Rust container (needs `podman`) and copied over. Remote matches queue on the
+gate's lock. `--runner auto` picks the machine with fewer matches waiting.
+
+`record` leaves `hypothesis.md` and `trace.md` to be written by hand; then
+`research/scripts/catalog.sh` regenerates `CATALOG.md`. A fastchess result also records the
+pentanomial counts, tool, model, time control, bounds, cap and wall time in `sprt.json`. Unlike
+`gate.sh`, `sprt.py` does not check the diff against the protected paths or run the local test
+stages, so run the tests yourself.
 
 ## Absolute strength: Elo against Stockfish
 

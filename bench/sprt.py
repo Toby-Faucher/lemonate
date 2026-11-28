@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Queue and watch SPRT matches on the chess-test container.
+"""Queue and watch SPRT matches.
 
-Match settings (time control, book, concurrency, game cap, default bounds) come from
-research/config.toml, so results are comparable with the research gate. Two machines can run
-matches, one match at a time each: chess-test (the container the gate uses) and this machine
-(cutechess in a container, on spare cores, at low priority). `--runner auto` picks the shorter queue. Engines are built
-here in the pinned Rust container with a portable target (x86-64-v3) and copied over, so
-nothing compiles on the match machine while a match is running. Matches queue on the same
-remote lock the gate uses, one at a time.
+Two machines can run matches, one match at a time each:
 
-    sprt.py start NAME BASE CAND [--elo0 0] [--elo1 5] [--rounds N] [--runner auto|bawn|chess-test]
-                                                                      build, ship, queue
+- bawn (this machine, the default): fastchess, pinned in bench/fastchess.nix and built with nix,
+  pentanomial SPRT (game pairs on the same opening), up to [fastchess] game_cap games. Engines are
+  built here with the local cargo. Every match waits on ~/.cache/lemonate-sprt.lock, shared by all
+  worktrees and agents, so only one SPRT plays at a time.
+- chess-test: cutechess-cli in the container the research gate uses, trinomial SPRT, capped at
+  [match] game_cap. Engines are built in the pinned Rust container and copied over.
+
+Time control, book and default bounds come from research/config.toml, so results are comparable
+with the research gate and the catalog.
+
+    sprt.py start NAME BASE CAND [--elo0 0] [--elo1 5] [--tc 10+0.1] [--games N] [--runner bawn|chess-test|auto]
+                                                                      build, (ship,) queue
     sprt.py status [NAME...]                                          score / LLR / verdict
     sprt.py wait NAME                                                 block until finished
     sprt.py cancel NAME                                               stop a queued or running match
@@ -20,11 +24,14 @@ remote lock the gate uses, one at a time.
 BASE and CAND are git revisions (use commits, not the working tree).
 """
 import argparse
+import hashlib
 import io
 import json
 import math
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -39,16 +46,18 @@ RESEARCH = tomllib.loads((ROOT / "research" / "config.toml").read_text())
 BENCH_CFG = json.loads((BENCH / "config.json").read_text())
 HOST = RESEARCH["remote"]["host"]
 LOCK = RESEARCH["remote"]["lock"]
-# The local runner: cutechess-cli in a small Debian container on the 16 performance-core threads (the
-# efficiency cores are left alone so both engines of a game run on equal cores) at low priority, because
-# this machine also hosts services. Do not run bench.py while a local match plays: it pins to cpu 14.
-RUNNER = WORK.parent / "runner"
-LOCAL_IMAGE = "lemonate-cutechess"
-LOCAL_LOCK = "/tmp/lemonate-sprt-local.lock"
-LOCAL_CPUS = "0-15"
-LOCAL_CONCURRENCY = 16
-RUNNERS = ("chess-test", "bawn")
-# Portable: the match machine is a different CPU from the build machine.
+# The local runner: fastchess on the 16 performance-core threads (the efficiency cores are left alone so
+# both engines of a game run on equal cores) at low priority, because this machine also hosts other work.
+FC = RESEARCH["fastchess"]
+# Shared by every worktree and agent on the machine: the fastchess build, the book, and the lock that
+# lets only one SPRT play at a time.
+CACHE = Path.home() / ".cache"
+RUNNER = CACHE / "lemonate-sprt"
+LOCAL_LOCK = CACHE / "lemonate-sprt.lock"
+BOOK = RUNNER / "UHO_Lichess_4852_v1.epd"
+RUNNERS = ("bawn", "chess-test")
+# Portable: the chess-test machine is a different CPU from the build machine. bawn uses the same flags
+# so a binary means the same thing on both.
 RUSTFLAGS = "-C target-cpu=x86-64-v3 -C target-feature=+bmi2,+popcnt"
 
 
@@ -73,14 +82,8 @@ def resolve(rev):
     return r.stdout.strip()
 
 
-def build(commit):
-    """Portable release build of `commit` in the pinned container. Returns the binary path."""
-    out_dir = WORK / "bin"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    name = f"lemonate-{commit[:12]}"
-    out = out_dir / name
-    if out.exists():
-        return out
+def checkout(commit):
+    """A fresh copy of `commit`'s tree under WORK/src."""
     src = WORK / "src" / commit[:12]
     if src.exists():
         subprocess.run(["rm", "-rf", str(src)])
@@ -88,6 +91,63 @@ def build(commit):
     data = subprocess.run(["git", "-C", str(ROOT), "archive", commit], capture_output=True, check=True).stdout
     with tarfile.open(fileobj=io.BytesIO(data)) as tf:
         tf.extractall(src, filter="data")
+    return src
+
+
+def rust_env():
+    """Environment for the local cargo. With rustup and no default toolchain, the newest installed one."""
+    env = dict(os.environ, CARGO_TERM_COLOR="never", CARGO_INCREMENTAL="0", RUSTFLAGS=RUSTFLAGS)
+    if sh("rustc", "--version", env=env).returncode and shutil.which("rustup"):
+        tcs = [t for t in sh("rustup", "toolchain", "list").stdout.split()
+               if t[:1].isdigit() or t.startswith(("stable", "nightly", "beta"))]
+        if tcs:
+            env["RUSTUP_TOOLCHAIN"] = sorted(tcs)[-1]
+    r = sh("rustc", "--version", env=env)
+    if r.returncode:
+        sys.exit("no working rustc (set RUSTUP_TOOLCHAIN or install one)")
+    return env, r.stdout.strip()
+
+
+def build_native(commit):
+    """Release build of `commit` with the local cargo, for the bawn runner. Binaries are cached per
+    commit and toolchain, so both sides of a match always come from the same compiler."""
+    env, rustc = rust_env()
+    tag = hashlib.sha256(f"{rustc}\n{RUSTFLAGS}".encode()).hexdigest()[:8]
+    out_dir = WORK / "bin-native"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"lemonate-{commit[:12]}-{tag}"
+    if out.exists():
+        return out
+    src = checkout(commit)
+    target = WORK / "target-native"
+    log = WORK / f"build-{commit[:12]}.log"
+    with open(log, "wb") as lf:
+        # Clean first: `git archive` mtimes can make cargo reuse the previous commit's artifacts.
+        subprocess.run(["cargo", "clean", "-p", "lemonate", "--release", "--target-dir", str(target)],
+                       cwd=src, env=env, stdout=lf, stderr=subprocess.STDOUT)
+        built = target / "release" / "lemonate"
+        built.unlink(missing_ok=True)
+        r = subprocess.run(["nice", "-n", "10", "cargo", "build", "--release", "--bin", "lemonate", "-j", "8",
+                            "--target-dir", str(target)], cwd=src, env=env, stdout=lf, stderr=subprocess.STDOUT)
+    subprocess.run(["rm", "-rf", str(src)])
+    if r.returncode or not built.exists():
+        sys.exit(f"build of {commit[:12]} failed, see {log}")
+    if "uciok" not in sh("timeout", "10", str(built), input="uci\nquit\n").stdout:
+        sys.exit(f"{commit[:12]} built but did not answer 'uci'")
+    shutil.copy2(built, out.with_suffix(".tmp"))
+    out.with_suffix(".tmp").rename(out)
+    return out
+
+
+def build(commit):
+    """Portable release build of `commit` in the pinned container, for chess-test. Returns the binary path."""
+    out_dir = WORK / "bin"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name = f"lemonate-{commit[:12]}"
+    out = out_dir / name
+    if out.exists():
+        return out
+    src = checkout(commit)
     script = (
         "set -e; T='taskset -c 0-11'; $T cargo clean -p lemonate --release 2>&1 || true; "
         "rm -f /target/release/lemonate; $T cargo build --release --bin lemonate 2>&1; "
@@ -122,36 +182,75 @@ def ship(binary):
     return remote
 
 
-def cutechess_cmd(cand_path, base_path, book, pgn, concurrency, rounds, elo0, elo1):
+def cutechess_cmd(cand_path, base_path, book, pgn, concurrency, rounds, elo0, elo1, tc=None):
     m, s = RESEARCH["match"], RESEARCH["sprt"]
     return (
         f"cutechess-cli "
         f"-engine name=new cmd={cand_path} proto=uci -engine name=old cmd={base_path} proto=uci "
-        f"-each tc={m['tc']} -games 2 -repeat -rounds {rounds} -concurrency {concurrency} "
+        f"-each tc={tc or m['tc']} -games 2 -repeat -rounds {rounds} -concurrency {concurrency} "
         f"-openings file={book} format=epd order=random "
         f"-resign movecount=3 score=400 -draw movenumber=40 movecount=8 score=10 "
         f"-sprt elo0={elo0} elo1={elo1} alpha={s['alpha']} beta={s['beta']} -pgnout {pgn}"
     )
 
 
-def ensure_local_runner():
-    """The local runner needs the cutechess binary, the opening book and a small image."""
-    missing = [f for f in ("cutechess-cli", "UHO_Lichess_4852_v1.epd") if not (RUNNER / f).exists()]
-    if missing:
-        RUNNER.mkdir(parents=True, exist_ok=True)
-        for f, src in (("cutechess-cli", "/usr/local/bin/cutechess-cli"), ("UHO_Lichess_4852_v1.epd", RESEARCH["match"]["book"])):
-            if f in missing:
-                r = sh("scp", "-q", f"{HOST}:{src}", str(RUNNER / f))
-                if r.returncode:
-                    sys.exit(f"cannot fetch {f} from {HOST}: {r.stderr}")
-    if sh("podman", "image", "exists", LOCAL_IMAGE).returncode:
-        containerfile = ("FROM docker.io/library/debian:13-slim\n"
-                         "RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends "
-                         "libqt6core6t64 libstdc++6 util-linux >/dev/null 2>&1 && rm -rf /var/lib/apt/lists/*\n")
-        r = subprocess.run(["podman", "build", "-q", "-t", LOCAL_IMAGE, "-f", "-", str(RUNNER)],
-                           input=containerfile, capture_output=True, text=True)
+def fastchess_cmd(fastchess, cand_path, base_path, book, pgn, rounds, elo0, elo1, tc=None):
+    """The bawn match: same openings, adjudication and bounds as the cutechess one. Games are played in
+    pairs on one opening with colours swapped (-games 2 -repeat), so fastchess scores pairs (pentanomial)."""
+    m, s = RESEARCH["match"], RESEARCH["sprt"]
+    return [
+        fastchess,
+        "-engine", "name=new", f"cmd={cand_path}", "-engine", "name=old", f"cmd={base_path}",
+        "-each", "proto=uci", f"tc={tc or m['tc']}",
+        "-games", "2", "-repeat", "-rounds", str(rounds), "-concurrency", str(FC["concurrency"]),
+        "-openings", f"file={book}", "format=epd", "order=random",
+        "-resign", "movecount=3", "score=400", "-draw", "movenumber=40", "movecount=8", "score=10",
+        "-sprt", f"elo0={elo0}", f"elo1={elo1}", f"alpha={s['alpha']}", f"beta={s['beta']}", f"model={FC['model']}",
+        "-report", "penta=true", "-ratinginterval", "10", "-pgnout", f"file={pgn}",
+    ]
+
+
+def ensure_fastchess():
+    """Build (or reuse) the fastchess pinned in bench/fastchess.nix. The out-link is a GC root."""
+    link = RUNNER / "fastchess"
+    RUNNER.mkdir(parents=True, exist_ok=True)
+    r = sh("nix-build", str(BENCH / "fastchess.nix"), "-o", str(link))
+    if r.returncode:
+        sys.exit(f"cannot build fastchess: {r.stderr.strip()[-500:]}")
+    exe = Path(r.stdout.strip().splitlines()[-1]) / "bin" / "fastchess"
+    if not exe.exists():
+        sys.exit(f"fastchess build has no {exe}")
+    return exe
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_book():
+    """The research book (UHO_Lichess_4852_v1), fetched once and checked against its sha256."""
+    if BOOK.exists() and sha256_file(BOOK) == FC["book_sha256"]:
+        return BOOK
+    import tempfile
+    import zipfile
+    RUNNER.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=RUNNER) as t:
+        z = Path(t) / "book.zip"
+        r = sh("curl", "-sSLfo", str(z), FC["book_url"])
         if r.returncode:
-            sys.exit(f"cannot build the runner image: {r.stderr}")
+            sys.exit(f"cannot fetch the book: {r.stderr.strip()}")
+        with zipfile.ZipFile(z) as zf:
+            data = zf.read(BOOK.name)
+        tmp = Path(t) / BOOK.name
+        tmp.write_bytes(data)
+        if sha256_file(tmp) != FC["book_sha256"]:
+            sys.exit("the downloaded book does not match [fastchess] book_sha256")
+        tmp.replace(BOOK)
+    return BOOK
 
 
 def pick_runner(requested):
@@ -167,22 +266,25 @@ def pick_runner(requested):
     return min(RUNNERS, key=lambda r: (load[r], RUNNERS.index(r)))
 
 
-def start_local(args, name, base, cand, elo0, elo1, rounds):
-    ensure_local_runner()
+def local_script(rdir, cmd, lock=LOCAL_LOCK, cpus=None):
+    """Shell script for a detached local match. It waits on the machine-wide lock; `started` is written
+    only once the lock is held, so a match still waiting its turn reads as queued."""
+    cpus = cpus or FC["cpus"]
+    q = shlex.quote(str(rdir))
+    match = f"taskset -c {cpus} nice -n 10 {shlex.join(cmd)}"
+    inner = f"echo started=$(date +%s) > started; {match} > log 2>&1"
+    return (f"rm -rf {q}; mkdir -p {q}; cd {q}; "
+            f"flock {shlex.quote(str(lock))} bash -c {shlex.quote(inner)}; "
+            f"rc=$?; echo finished=$(date +%s) rc=$rc > finished")
+
+
+def start_local(name, b_bin, c_bin, elo0, elo1, rounds, tc):
+    fastchess, book = ensure_fastchess(), ensure_book()
     rdir = WORK / name
-    b_name, c_name = f"lemonate-{base[:12]}", f"lemonate-{cand[:12]}"
-    inner = cutechess_cmd(f"/engines/{c_name}", f"/engines/{b_name}", "/book.epd", "/out/games.pgn",
-                          LOCAL_CONCURRENCY, rounds, elo0, elo1)
-    podman = (
-        f"podman run --rm --name sprt-{name} -e LANG=C.UTF-8 "
-        f"-v {WORK / 'bin'}:/engines:ro -v {RUNNER / 'UHO_Lichess_4852_v1.epd'}:/book.epd:ro "
-        f"-v {RUNNER / 'cutechess-cli'}:/usr/local/bin/cutechess-cli:ro -v {rdir}:/out "
-        f"{LOCAL_IMAGE} taskset -c {LOCAL_CPUS} nice -n 10 {inner}"
-    )
-    script = (f"rm -rf {shlex.quote(str(rdir))}; mkdir -p {shlex.quote(str(rdir))}; cd {shlex.quote(str(rdir))}; "
-              f"flock {LOCAL_LOCK} bash -c {shlex.quote(f'echo started=$(date +%s) > started; {podman} > log 2>&1')}; "
-              f"rc=$?; echo finished=$(date +%s) rc=$rc > finished")
-    subprocess.Popen(["setsid", "nohup", "bash", "-c", script], stdin=subprocess.DEVNULL,
+    cmd = fastchess_cmd(str(fastchess), str(c_bin), str(b_bin), str(book), str(rdir / "games.pgn"),
+                        rounds, elo0, elo1, tc)
+    LOCAL_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.Popen(["setsid", "nohup", "bash", "-c", local_script(rdir, cmd)], stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     return str(rdir)
 
@@ -198,39 +300,77 @@ def start(args):
     base, cand = resolve(args.base), resolve(args.cand)
     runner = pick_runner(args.runner)
     print(f"building base {base[:12]} and candidate {cand[:12]} ... (runner: {runner})", flush=True)
-    b_bin, c_bin = build(base), build(cand)
     m, s = RESEARCH["match"], RESEARCH["sprt"]
     elo0 = args.elo0 if args.elo0 is not None else s["elo0"]
     elo1 = args.elo1 if args.elo1 is not None else s["elo1"]
-    rounds = args.rounds or m["game_cap"] // 2
-    if runner == "bawn":
-        rdir = start_local(args, args.name, base, cand, elo0, elo1, rounds)
-        meta = {"name": args.name, "base": base, "cand": cand, "elo0": elo0, "elo1": elo1, "rounds": rounds,
-                "queued": int(time.time()), "dir": rdir, "runner": "bawn"}
-        meta_path.write_text(json.dumps(meta, indent=2))
-        print(f"queued '{args.name}' on {runner}: {base[:7]} -> {cand[:7]}  bounds [{elo0}, {elo1}]  up to {rounds * 2} games")
-        return
-    b_remote, c_remote = ship(b_bin), ship(c_bin)
-    rdir = f"/root/sprt/{args.name}"
-    match = f"flock {LOCK} " + cutechess_cmd(c_remote, b_remote, m["book"], f"{rdir}/games.pgn",
-                                             m["concurrency"], rounds, elo0, elo1)
-    # `started` is written only once the lock is held, so a match still waiting its turn reads as queued.
-    inner = match.replace(f"flock {LOCK} ", "", 1)
-    # Start from an empty directory: a stale `started`/`finished` from an earlier run of the same
-    # name would make a queued match look like it is running or done.
-    q = shlex.quote(rdir)
-    script = (f"rm -rf {q}; mkdir -p {q}; cd {q}; "
-              f"flock {LOCK} bash -c 'echo started=$(date +%s) > started; {inner} > log 2>&1'; "
-              f"rc=$?; echo finished=$(date +%s) rc=$rc > finished")
-    # Detach fully so ssh returns at once; the match queues on the lock by itself.
-    subprocess.run(["ssh", HOST, f"setsid nohup bash -c {shlex.quote(script)} >/dev/null 2>&1 < /dev/null &"], check=True)
+    cap = FC["game_cap"] if runner == "bawn" else m["game_cap"]
+    rounds = (args.games or cap) // 2
+    tc = args.tc or m["tc"]
     meta = {"name": args.name, "base": base, "cand": cand, "elo0": elo0, "elo1": elo1, "rounds": rounds,
-            "queued": int(time.time()), "dir": rdir, "runner": "chess-test"}
+            "tc": tc, "runner": runner}
+    if runner == "bawn":
+        b_bin, c_bin = build_native(base), build_native(cand)
+        meta.update(dir=start_local(args.name, b_bin, c_bin, elo0, elo1, rounds, tc), tool="fastchess",
+                    model=FC["model"], queued=int(time.time()))
+    else:
+        b_bin, c_bin = build(base), build(cand)
+        b_remote, c_remote = ship(b_bin), ship(c_bin)
+        rdir = f"/root/sprt/{args.name}"
+        inner = cutechess_cmd(c_remote, b_remote, m["book"], f"{rdir}/games.pgn", m["concurrency"], rounds,
+                              elo0, elo1, tc)
+        # Start from an empty directory: a stale `started`/`finished` from an earlier run of the same
+        # name would make a queued match look like it is running or done.
+        q = shlex.quote(rdir)
+        script = (f"rm -rf {q}; mkdir -p {q}; cd {q}; "
+                  f"flock {LOCK} bash -c 'echo started=$(date +%s) > started; {inner} > log 2>&1'; "
+                  f"rc=$?; echo finished=$(date +%s) rc=$rc > finished")
+        # Detach fully so ssh returns at once; the match queues on the lock by itself.
+        subprocess.run(["ssh", HOST, f"setsid nohup bash -c {shlex.quote(script)} >/dev/null 2>&1 < /dev/null &"], check=True)
+        meta.update(dir=rdir, tool="cutechess", queued=int(time.time()))
     meta_path.write_text(json.dumps(meta, indent=2))
-    print(f"queued '{args.name}' on {runner}: {base[:7]} -> {cand[:7]}  bounds [{elo0}, {elo1}]  up to {rounds * 2} games")
+    print(f"queued '{args.name}' on {runner}: {base[:7]} -> {cand[:7]}  tc {tc}  bounds [{elo0}, {elo1}]  "
+          f"up to {rounds * 2} games")
+
+
+FC_BLOCK = re.compile(r"^Results of new vs old .*?(?=^-{10,}$|\Z)", re.M | re.S)
+
+
+def parse_fastchess(log):
+    """fastchess prints a block every few rounds and one at the end; the last block is the current state.
+    The verdict comes from the LLR and its bounds, never from fastchess's closing line: when the game cap
+    is reached without a decision, fastchess 1.8.3 still prints "SPRT ... completed - H1 was accepted"."""
+    out = {"games": 0, "w": 0, "l": 0, "d": 0, "elo": None, "llr": None, "verdict": None}
+    blocks = FC_BLOCK.findall(log)
+    if not blocks:
+        return out
+    b = blocks[-1]
+    if g := re.search(r"Games: (\d+), Wins: (\d+), Losses: (\d+), Draws: (\d+)", b):
+        out["games"], out["w"], out["l"], out["d"] = map(int, g.groups())
+    if e := re.search(r"Elo: ([-\d.]+|inf|-inf|nan) \+/- ([-\d.]+|inf|nan)", b):
+        try:
+            out["elo"], out["err"] = float(e.group(1)), float(e.group(2))
+        except ValueError:
+            pass
+    if e := re.search(r"nElo: ([-\d.]+) \+/- ([-\d.]+)", b):
+        out["nelo"], out["nelo_err"] = float(e.group(1)), float(e.group(2))
+    if pt := re.search(r"Ptnml\(0-2\): \[([\d, ]+)\]", b):
+        out["penta"] = [int(x) for x in pt.group(1).split(",")]
+    if lr := re.search(r"LLR: ([-\d.]+) \([^)]*\) \(([-\d.]+), ([-\d.]+)\)", b):
+        llr, lo, hi = map(float, lr.groups())
+        out["llr"], out["llr_bounds"] = llr, [lo, hi]
+        if llr >= hi:
+            out["verdict"] = "H1"
+        elif llr <= lo:
+            out["verdict"] = "H0"
+    if t := re.search(r"Total Time: (\d+):(\d\d):(\d\d)", log):
+        h, m, sec = map(int, t.groups())
+        out["wall_s"] = h * 3600 + m * 60 + sec
+    return out
 
 
 def parse(log, meta):
+    if "Results of new vs old" in log:
+        return parse_fastchess(log)
     out = {"games": 0, "w": 0, "l": 0, "d": 0, "elo": None, "llr": None, "verdict": None}
     scores = re.findall(r"Score of new vs old: (\d+) - (\d+) - (\d+)", log)
     if scores:
@@ -272,7 +412,7 @@ def status_many(names):
         script += (f"echo '@@{n}'; cd {shlex.quote(d)} 2>/dev/null && (test -f finished && "
                    f"(grep -q 'rc=[1-9]' finished && echo FAILED || echo FINISHED) || "
                    f"(test -f started && echo RUNNING || echo QUEUED)); cat {shlex.quote(d)}/log 2>/dev/null; ")
-    chunks = {}
+    chunks, walls = {}, {}
     for n, m in local.items():
         d = Path(m["dir"])
         fin = d / "finished"
@@ -282,6 +422,7 @@ def status_many(names):
             state = "RUNNING" if (d / "started").exists() else "QUEUED"
         log = (d / "log").read_text(errors="replace") if (d / "log").exists() else ""
         chunks[n] = f"{state}\n{log}"
+        walls[n] = wall_seconds(d)
     if script:
         r = sh("ssh", HOST, script)
         if r.returncode:  # a down machine must not read as QUEUED
@@ -301,12 +442,27 @@ def status_many(names):
         head, _, log = chunks.get(n, "").partition("\n")
         res = parse(log, metas[n])
         res.update({"name": n, "state": head.strip() or "QUEUED", "runner": metas[n].get("runner", "chess-test")})
+        if walls.get(n) is not None:
+            res["wall_s"] = walls[n]
         if res["state"] == "FINISHED" and not res["verdict"]:
             res["verdict"] = "inconclusive (game cap reached)" if res["games"] else "no games played"
         if res["state"] == "FAILED" and not res["verdict"]:
             res["verdict"] = "match process failed"
         results.append(res)
     return results
+
+
+def wall_seconds(d):
+    """Seconds from holding the lock to finishing (or to now, while it plays); None while queued."""
+    try:
+        started = int(re.search(r"started=(\d+)", (d / "started").read_text()).group(1))
+    except (OSError, AttributeError):
+        return None
+    try:
+        finished = int(re.search(r"finished=(\d+)", (d / "finished").read_text()).group(1))
+    except (OSError, AttributeError):
+        finished = int(time.time())
+    return finished - started
 
 
 def status_one(name):
@@ -323,8 +479,14 @@ def fmt(res):
         line += f"  Elo~{res['elo_est']:+.0f}"
     if res.get("llr") is not None:
         line += f"  LLR {res['llr']:.2f}"
+        if res.get("llr_bounds"):
+            line += f"/{res['llr_bounds'][1]:.2f}"
     elif res.get("llr_est") is not None:
         line += f"  LLR~{res['llr_est']:.2f}/2.94"
+    if res.get("penta"):
+        line += f"  ptnml {res['penta']}"
+    if res.get("wall_s") is not None:
+        line += f"  {res['wall_s'] // 3600}h{res['wall_s'] % 3600 // 60:02d}m"
     if res["verdict"]:
         line += f"  => {res['verdict']}"
     return line
@@ -369,6 +531,13 @@ def record(args):
         "elo": res.get("elo"), "elo_err": res.get("err"), "llr": res.get("llr"),
         "verdict": verdict if verdict in ("H0", "H1") else "inconclusive",
     }
+    # Only the fastchess runner reports these; old records keep their old shape.
+    for key in ("penta", "nelo", "nelo_err", "wall_s"):
+        if res.get(key) is not None:
+            sprt[key] = res[key]
+    if meta.get("tool") == "fastchess":
+        sprt.update(tool="fastchess", model=meta.get("model"), tc=meta.get("tc"),
+                    bounds=[meta["elo0"], meta["elo1"]], game_cap=meta["rounds"] * 2)
     out = ROOT / "research" / "experiments" / args.id
     out.mkdir(parents=True, exist_ok=True)
     result = {
@@ -397,12 +566,11 @@ def cancel(args):
     meta_path = WORK / f"{args.name}.json"
     if not meta_path.exists():
         sys.exit(f"no such match: {args.name}")
-    # Every process of the match (waiting shell, flock, cutechess) carries its directory name.
+    # Every process of the match (waiting shell, flock, fastchess or cutechess) carries its directory name.
     meta = json.loads(meta_path.read_text())
     pattern = f"sprt/{args.name}[/ ;]"
     if meta.get("runner") == "bawn":
         sh("pkill", "-f", pattern)
-        sh("podman", "kill", f"sprt-{args.name}")
         time.sleep(1)
         left = sh("pgrep", "-fc", pattern).stdout.strip() or "0"
     else:
@@ -422,10 +590,11 @@ def main():
     s = sub.add_parser("start")
     s.add_argument("name"), s.add_argument("base"), s.add_argument("cand")
     s.add_argument("--elo0", type=float), s.add_argument("--elo1", type=float)
-    s.add_argument("--rounds", type=int, help="game pairs (default: game_cap / 2)")
+    s.add_argument("--games", type=int, help="game cap (default: [fastchess] game_cap on bawn, [match] game_cap on chess-test)")
+    s.add_argument("--tc", help="time control (default: [match] tc), e.g. 4+0.04 for a quick check")
     s.add_argument("--force", action="store_true")
-    s.add_argument("--runner", choices=("auto",) + RUNNERS, default="auto",
-                   help="which machine plays the match (auto: the one with the shorter queue)")
+    s.add_argument("--runner", choices=("auto",) + RUNNERS, default="bawn",
+                   help="which machine plays the match (default bawn; auto: the one with the shorter queue)")
     s.set_defaults(fn=start)
     s = sub.add_parser("status")
     s.add_argument("names", nargs="*")

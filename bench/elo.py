@@ -103,9 +103,38 @@ def load_metas():
     return {p.stem: json.loads(p.read_text()) for p in sorted(WORK.glob("*.json"))}
 
 
+# The local gauntlet still uses cutechess in a small Debian container (sprt.py's bawn runner moved to
+# fastchess). It waits on the same machine-wide lock as the SPRT matches.
+RUNNER = sprt.WORK.parent / "runner"
+LOCAL_IMAGE = "lemonate-cutechess"
+LOCAL_CPUS = "0-15"
+LOCAL_CONCURRENCY = 16
+
+
+def ensure_local_runner():
+    """The local gauntlet needs the cutechess binary, the opening book and a small image."""
+    missing = [f for f in ("cutechess-cli", "UHO_Lichess_4852_v1.epd") if not (RUNNER / f).exists()]
+    if missing:
+        RUNNER.mkdir(parents=True, exist_ok=True)
+        for f, src in (("cutechess-cli", "/usr/local/bin/cutechess-cli"),
+                       ("UHO_Lichess_4852_v1.epd", sprt.RESEARCH["match"]["book"])):
+            if f in missing:
+                r = sprt.sh("scp", "-q", f"{sprt.HOST}:{src}", str(RUNNER / f))
+                if r.returncode:
+                    sys.exit(f"cannot fetch {f} from {sprt.HOST}: {r.stderr}")
+    if sprt.sh("podman", "image", "exists", LOCAL_IMAGE).returncode:
+        containerfile = ("FROM docker.io/library/debian:13-slim\n"
+                         "RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends "
+                         "libqt6core6t64 libstdc++6 util-linux >/dev/null 2>&1 && rm -rf /var/lib/apt/lists/*\n")
+        r = subprocess.run(["podman", "build", "-q", "-t", LOCAL_IMAGE, "-f", "-", str(RUNNER)],
+                           input=containerfile, capture_output=True, text=True)
+        if r.returncode:
+            sys.exit(f"cannot build the runner image: {r.stderr}")
+
+
 def ensure_local_stockfish():
-    sprt.ensure_local_runner()
-    target = sprt.RUNNER / "stockfish"
+    ensure_local_runner()
+    target = RUNNER / "stockfish"
     if not target.exists():
         r = sprt.sh("scp", "-q", f"{sprt.HOST}:{STOCKFISH}", str(target))
         if r.returncode:
@@ -139,13 +168,13 @@ def launch(label, commit, runner):
         ensure_local_stockfish()
         rdir = WORK / label
         inner = gauntlet_cmd(f"/engines/{binary.name}", "/usr/games/stockfish", "/book.epd", "/out/games.pgn",
-                             sprt.LOCAL_CONCURRENCY)
+                             LOCAL_CONCURRENCY)
         podman = (
             f"podman run --rm --name elo-{label} -e LANG=C.UTF-8 "
-            f"-v {sprt.WORK / 'bin'}:/engines:ro -v {sprt.RUNNER / 'UHO_Lichess_4852_v1.epd'}:/book.epd:ro "
-            f"-v {sprt.RUNNER / 'cutechess-cli'}:/usr/local/bin/cutechess-cli:ro "
-            f"-v {sprt.RUNNER / 'stockfish'}:/usr/games/stockfish:ro -v {rdir}:/out "
-            f"{sprt.LOCAL_IMAGE} taskset -c {sprt.LOCAL_CPUS} nice -n 10 {inner}"
+            f"-v {sprt.WORK / 'bin'}:/engines:ro -v {RUNNER / 'UHO_Lichess_4852_v1.epd'}:/book.epd:ro "
+            f"-v {RUNNER / 'cutechess-cli'}:/usr/local/bin/cutechess-cli:ro "
+            f"-v {RUNNER / 'stockfish'}:/usr/games/stockfish:ro -v {rdir}:/out "
+            f"{LOCAL_IMAGE} taskset -c {LOCAL_CPUS} nice -n 10 {inner}"
         )
         script = (f"rm -rf {rdir}; mkdir -p {rdir}; cd {rdir}; "
                   f"flock {sprt.LOCAL_LOCK} bash -c {shlex.quote(f'echo started=$(date +%s) > started; {podman} > log 2>&1')}; "
