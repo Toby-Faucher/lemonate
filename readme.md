@@ -55,10 +55,11 @@ prints the node count and nodes per second; the node count changes only when the
 |---|---|---|
 | Board, move generation | `src/board`, `src/magic`, `src/bitboard` | Magic bitboards, Zobrist hashing, FEN, make/unmake |
 | Search | `src/search` | Iterative deepening, aspiration windows, principal variation search, transposition table (also in quiescence), null move, ProbCut, reverse futility and futility pruning, late move pruning, late move reductions, the improving heuristic, singular extensions, internal iterative reduction, killers and history, quiescence with SEE, draw detection (repetition, 50-move, dead material), time management that adapts to best-move stability, Lazy SMP |
-| Evaluation | `src/eval` | Tapered material and piece-square tables, pawn structure (cached in a pawn table), king safety (pawn shield, open files and a king attack score), mobility, bishop pair, rooks on open files and the 7th rank, side-to-move tempo; drawn material scores 0 |
+| Evaluation | `src/nnue`, `nets/` | NNUE: a `(768 -> 256) x 2 -> 1` SCReLU net, i16, embedded from `nets/`, updated incrementally along the search line, AVX2 when the build enables it; drawn material scores 0. Trained by `src/bin/nnue-trainer` on self-play data from `src/bin/datagen`; see `research/nnue/README.md` |
+| Hand-crafted evaluation | `src/eval` | Tapered material and piece-square tables, pawn structure, king safety (pawn shield, open files, king attack), mobility, bishop pair, rooks; no longer used by the search, kept for the tuner and as the first data generator's evaluation |
 | UCI | `src/uci` | Search runs on a worker thread so `stop` works at any time |
 | Opening book | `src/book` | Polyglot reader and hashing, used when `OwnBook` is on and `BookFile` is set |
-| Tuner | `src/bin/tuner` | Texel tuning of the evaluation weights from a labelled EPD file |
+| Tuner | `src/bin/tuner` | Texel tuning of the hand-crafted evaluation weights from a labelled EPD file |
 
 ## Tests
 
@@ -111,7 +112,8 @@ tests, clippy, tooling tests, caltrop); benchmarks never run there.
 ## Repository layout
 
 ```text
-src/            engine library, the `lemonate` binary and the `tuner` binary
+src/            engine library, the `lemonate` binary, and the `tuner`, `datagen` and `nnue-trainer` binaries
+nets/           the embedded NNUE net
 tests/          perft and end-to-end UCI tests
 benches/        criterion benchmarks
 bench/          speed history, A/B compare, SPRT queue (Python, stdlib only)

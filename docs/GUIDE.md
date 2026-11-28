@@ -397,6 +397,20 @@ king at +390.
 and run the unit tests that compare known evaluations. Think about how you
 would know whether your new value is *better*. That question is part 8.
 
+### The neural-net evaluation (NNUE)
+
+The search no longer calls the hand-written terms above: it asks a small neural network
+(`src/nnue/mod.rs`). The input is 768 yes/no features (colour x piece type x square); each side has
+256 hidden sums (an *accumulator*) of the weights of the features that are on, seen from that
+side; the output adds up `clamp(sum)^2 x weight` over both sides' accumulators. The trick that makes
+it fast ("efficiently updatable") is that a move turns on and off only two to four features, so the
+search updates the accumulators by adding and subtracting a few weight rows instead of starting over
+(`NnueStack`). The hand-written evaluation still matters: it scored the self-play games the first
+net learned from. How the net was made, measured and tested is in `research/nnue/README.md`.
+
+**Try it:** `cargo run --release --example nnue_eval -- "<fen>"` prints the net's score for a
+position; compare a position with and without a piece.
+
 ---
 
 ## 8. Tuning the evaluation

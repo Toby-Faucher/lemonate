@@ -99,5 +99,69 @@ The evaluation is integer arithmetic and the search stops on a node count, so th
 not change the games: games 0-1 from the musl binary are byte-identical to the start of batch 1's
 chunk 0, written by bawn's native build.
 
-Seed 1 is split by chunk range (500 games per chunk, `--games 1000000`): bawn's batch 1 is chunks
-0..280, and the pool hosts take ranges above 280.
+In the end each pool host ran with its own seed instead (the lab's batch pool, ADR 0028: seeds
+1001-1004 for the first job, 2001-2004 for the second), which avoids overlap just as well and keeps
+each host's files in its own folder.
+
+## Phase 3: trainer, inference, net #1
+
+**Trainer** (`src/bin/nnue-trainer`, std only): f32 weights, Adam, batch 16384, mean squared error
+between `sigmoid(out)` and `0.75 * sigmoid(score / 400) + 0.25 * result`; the learning rate drops
+x0.3 at 50%, 75% and 90% of the epochs; weights are clipped to +-1.98 so the i16 quantisation
+cannot overflow. Records are decoded on the fly from the 32-byte format, so 20M positions take
+640 MB of memory. A unit test compares the gradient with a central finite difference in every
+parameter block.
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo build --release --bin nnue-trainer
+nice -n 19 target/release/nnue-trainer --data DIR [--data DIR ...] --out net.nnue --epochs 20 --threads 4
+```
+
+Measured on bawn: **1.1M positions per second** on 4 threads at `nice 19` while an SPRT used the
+P-cores, four times the plan's estimate. 8.5M positions x 20 epochs took 158 s.
+
+**Inference** (`src/nnue/mod.rs`): the net is embedded with `include_bytes!` from
+`nets/lemonate-1.nnue` (394,754 bytes; a compile-time assert checks the size). The search keeps a
+stack of accumulators (`NnueStack`): making a move only records it, and evaluating brings the
+stack up to date from the last fresh entry, so the moves that futility pruning and late move
+pruning make and take back at once cost nothing. The output layer's SCReLU dot product has an
+AVX2 path (`_mm256_madd_epi16` on `clamp(x) * w` and `clamp(x)`), used when the build enables
+AVX2 (the SPRT builds and `target-cpu=native` on bawn), and a scalar path otherwise (CI); a test
+checks that they agree. The accumulator updates are plain loops the compiler vectorises. Dead-drawn
+material still scores 0 before the net is asked.
+
+Correctness checks:
+
+- `incremental_matches_refresh`: random games from four positions with captures, castling, en
+  passant and promotions, moves taken back, evaluations at random plies: the stack always equals a
+  refresh.
+- In debug builds every evaluation in the search compares the stack with a refresh; the whole
+  debug test suite (257 tests) ran without a mismatch.
+- `evaluation_is_colour_symmetric`: a position and its colour mirror evaluate the same.
+
+One search test assumed the hand-crafted queen value (`test_quiescence_finds_quiet_promotion`
+wanted more than 800). The net scores king and queen against king at +823 but already likes a
+pawn on the 7th at +549, so the test now asks for more than the midpoint of the net's own stand pat
+and queen scores, which is what it meant.
+
+### Pilot net
+
+Trained on 8.5M positions (bawn batch 1 so far, 3.0M, and the pool's first hour, 5.5M), 20
+epochs, validation loss 0.00459.
+
+| Check | main | pilot net |
+|---|---|---|
+| STS, 100 000 nodes | 600/1500 solved, 7895 points (c0115c6) | 666/1500, 8494 points |
+| CPU time per node (`bench.py check`) | | -5.1% (95% CI -6.5 .. -3.7) |
+| time to depth (`bench.py check`) | | -13.2% |
+| SPRT vs main d212a22 (with the king attack term, +94) | | **+234.2 ± 38.1 Elo, H1 in 468 games** (0050) |
+
+The resign adjudication in these matches is one-sided, so a scale difference between the two
+evaluations could decide games. The trace checks it: in 443 of 448 adjudicated games the winner's
+own score was also +4.00 or more.
+
+### Next
+
+Net #2 on more data: bawn batch 2 and batch-pool job nnue2 are generating with main's datagen,
+which now includes the king attack term. Then: more epochs, and a check of the WDL share (0.25).
+After that, the net scores its own self-play data.
