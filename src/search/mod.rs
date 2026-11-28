@@ -41,7 +41,7 @@ pub use time_manager::{InfoSink, SearchLimits, TimeControl, TimeManager};
 pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTable};
 
 use crate::board::{Move, MoveType};
-use crate::eval::Evaluator;
+use crate::eval::{Evaluator, PawnTable};
 use crate::types::PieceType;
 use crate::Board;
 use std::sync::Arc;
@@ -227,6 +227,8 @@ pub struct SearchEngine {
     history: HistoryTable,
     /// Position evaluator.
     evaluator: Evaluator,
+    /// Pawn-structure cache for `evaluator` (exact, so it never changes a score).
+    pawn_table: PawnTable,
     /// Time manager.
     time_manager: TimeManager,
     /// Search statistics.
@@ -259,6 +261,7 @@ impl SearchEngine {
             killers: KillerMoveTable::new(),
             history: HistoryTable::new(),
             evaluator: Evaluator::new(),
+            pawn_table: PawnTable::new(),
             time_manager: TimeManager::default(),
             stats: SearchStats::default(),
             pv: [[Move::NONE; PV_SIZE]; PV_SIZE],
@@ -751,7 +754,7 @@ impl SearchEngine {
         } else {
             hash_entry
                 .and_then(|e| e.static_eval())
-                .unwrap_or_else(|| self.evaluator.evaluate(board))
+                .unwrap_or_else(|| self.evaluator.evaluate_cached(board, &mut self.pawn_table))
         };
         // Stored with this node's TT entry so the next visit can skip the evaluation.
         let tt_eval = (!in_check).then_some(static_eval);
@@ -1128,7 +1131,7 @@ impl SearchEngine {
         } else {
             tt_entry
                 .and_then(|e| e.static_eval())
-                .unwrap_or_else(|| self.evaluator.evaluate(board))
+                .unwrap_or_else(|| self.evaluator.evaluate_cached(board, &mut self.pawn_table))
         };
         let tt_eval = (!in_check).then_some(stand_pat);
 

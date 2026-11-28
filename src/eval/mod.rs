@@ -13,7 +13,7 @@ mod weights;
 pub use king_safety::KingSafetyEval;
 pub use material::MaterialEvaluator;
 pub use mobility::MobilityEval;
-pub use pawn_structure::PawnStructureEval;
+pub use pawn_structure::{PawnStructureEval, PawnTable};
 pub use phase::GamePhase;
 pub use pst::PieceSquareTableEval;
 pub use weights::EvalWeights;
@@ -38,13 +38,24 @@ impl Evaluator {
     }
 
     pub fn evaluate(&self, board: &Board) -> i32 {
+        self.evaluate_inner(board, None)
+    }
+
+    /// [`Evaluator::evaluate`] with the pawn-structure terms looked up in `pawns`. Same score,
+    /// faster when the table hits.
+    pub fn evaluate_cached(&self, board: &Board, pawns: &mut PawnTable) -> i32 {
+        self.evaluate_inner(board, Some(pawns))
+    }
+
+    fn evaluate_inner(&self, board: &Board, pawns: Option<&mut PawnTable>) -> i32 {
         // Material that cannot force mate is a draw whatever the piece-square tables say.
         // (Only here, not in static_eval_white_pov, so the tuner's training scores are
         // untouched.)
         if board.is_drawn_material() {
             return 0;
         }
-        let score = self.static_eval_white_pov(board, &EvalWeights::DEFAULT);
+        // The pawn table holds default-weight terms, so it is only used here.
+        let score = self.white_pov(board, &EvalWeights::DEFAULT, pawns);
 
         // Return score from side-to-move's perspective for negamax
         let pov = if board.side_to_move() == Color::White {
@@ -60,11 +71,21 @@ impl Evaluator {
     /// Used by the tuner to score training positions consistently
     /// regardless of which side is to move.
     pub fn static_eval_white_pov(&self, board: &Board, weights: &EvalWeights) -> i32 {
+        self.white_pov(board, weights, None)
+    }
+
+    /// `pawns`, when given, must only ever have been filled with `weights`.
+    fn white_pov(&self, board: &Board, weights: &EvalWeights, pawns: Option<&mut PawnTable>) -> i32 {
         let phase = self.phase.calculate(board);
+        let white_pawns = board.piece_bitboard(Color::White, crate::PieceType::Pawn);
+        let black_pawns = board.piece_bitboard(Color::Black, crate::PieceType::Pawn);
+        let compute = || self.pawn_structure.terms(white_pawns, black_pawns, weights);
+        let (pawn_mg, pawn_eg) = match pawns {
+            Some(table) => table.terms(white_pawns, black_pawns, compute),
+            None => compute(),
+        };
         self.pst.evaluate_with_phase_and_weights(board, phase, weights)
-            + self
-                .pawn_structure
-                .evaluate_with_phase_and_weights(board, phase, weights)
+            + self.pawn_structure.taper(pawn_mg, pawn_eg, phase)
             + self
                 .king_safety
                 .evaluate_with_phase_and_weights(board, phase, weights)
