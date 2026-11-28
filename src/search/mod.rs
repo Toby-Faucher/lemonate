@@ -1337,6 +1337,7 @@ impl SearchEngine {
         // A capture can only reach `pc_beta` if what it wins (by SEE) covers the gap from the
         // static eval; the others are skipped without a search (Stockfish's ProbCut filter).
         let see_threshold = pc_beta - static_eval;
+        let pc_depth = depth - 1 - PROBCUT_REDUCTION;
         let hash = board.position_hash();
         // Walk this ply's move buffer by index: the searches below use deeper plies' buffers
         // only, so it stays intact, and copying each move out keeps `self` free to borrow.
@@ -1348,20 +1349,23 @@ impl SearchEngine {
             }
             let undo = board.do_move(mv);
             self.path.push(hash);
-            let score = -self.negamax(
-                board,
-                depth - 1 - PROBCUT_REDUCTION,
-                -pc_beta,
-                -pc_beta + 1,
-                ply + 1,
-                None,
-            );
+            let score = -self.negamax(board, pc_depth, -pc_beta, -pc_beta + 1, ply + 1, None);
             self.path.pop();
             board.undo_move(mv, undo);
             if self.should_stop() {
                 return None;
             }
             if score >= pc_beta && !is_mate_score(score) {
+                // Keep the result: a lower bound worth the depth the capture was searched to,
+                // plus the ply it took, with the capture as the move to try first next time.
+                self.tt_store(
+                    hash,
+                    TranspositionTable::adjust_score_for_storage(score, ply),
+                    (pc_depth + 1) as u8,
+                    EntryType::LowerBound,
+                    Some(mv),
+                    Some(static_eval),
+                );
                 return Some(score);
             }
         }
