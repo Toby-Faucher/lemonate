@@ -471,7 +471,7 @@ Exact. Count leaves, compare with known numbers or with Stockfish. Any mismatch 
 
 ### Is a change faster? `bench/`
 
-`bench/bench.py` builds every commit in a clean container, times a fixed search suite on one pinned
+`bench/bench.py` builds every commit with one pinned Rust toolchain, times a fixed search suite on one pinned
 core, and reports **time to depth 12**, **nodes per second**, and **nodes to depth**.
 
 - *Time to depth* is the number that matters for a pure speed-up.

@@ -5,7 +5,7 @@ every commit that changes the compiled binary is built, timed, and plotted again
 best result so far.
 
 ```bash
-bench/bench.py doctor             # podman, image, CPU pinning, noise
+bench/bench.py doctor             # toolchain, CPU pinning, noise
 bench/bench.py history            # build + measure every unmeasured commit on main (resumable)
 bench/bench.py run HEAD WORKTREE  # measure specific revisions; WORKTREE = your uncommitted checkout
 bench/bench.py compare main WORKTREE   # interleaved A/B with a 95% confidence interval
@@ -14,7 +14,30 @@ bench/bench.py report             # writes bench/report.html (open it, hit Repla
 python3 bench/test_bench.py       # unit tests for the record logic
 ```
 
-Python 3 stdlib only. Needs `podman` and `taskset`.
+Python 3 stdlib only. Needs `cargo` (with rustup, for the pinned toolchain) and `taskset`; `podman` only
+with `--builder podman`.
+
+## Builders: native by default, podman as an option
+
+`history`, `run` and `compare` build with the local cargo, the same way `check` and `sts` do; nothing
+needs podman. `builder` in `config.json` picks the default and `--builder native|podman` overrides it
+(also on `doctor`).
+
+- **native** (default): `RUSTUP_TOOLCHAIN` is set to `native_toolchain` (1.99.1), which beats each
+  commit's own `rust-toolchain.toml`, so every commit in a series is built by the same rustc. One build
+  per core in `build_cpus`, pinned with `taskset`, `cargo -j 1`, under `.work/native/` (binaries in one
+  folder per toolchain and rustflags, so `check` and `history` never evict each other). A cargo without
+  rustup ignores the pin; the version it reports is recorded either way.
+- **podman**: the original setup, the pinned image in `image` (`rust:1.98.1-slim`). Kept for a machine
+  that has podman; bawn's agent user does not.
+
+The build identity (the image, or `native` plus `rustc --version`) is part of each row's `cfg` hash, so
+each builder and each toolchain is its own series: `history` measures every commit again under a new
+one, and `list` and `report` show only the series of the newest row, never a mix. The 146 rows in
+`history.jsonl` up to now are the podman series (`f685fac04e`); they stay as they are, and the report
+keeps showing them until a native `history` run writes its first row. Each series has its own anchor:
+`anchor.json` for podman, `anchor-native.json` for native, which names its commit so its binary is
+rebuilt when missing (a new toolchain replaces it).
 
 ## Before a push: `check`
 
@@ -22,7 +45,7 @@ Python 3 stdlib only. Needs `podman` and `taskset`.
 bench/bench.py check              # HEAD against the main commit it branches from
 bench/bench.py check WORKTREE     # uncommitted changes (not recorded)
 bench/bench.py check feat/x --base main~3 --tolerance 2
-bench/bench.py checks             # stored results along HEAD's history, newest first
+bench/bench.py checks             # stored results (and STS scores) along HEAD's history, newest first
 git config core.hooksPath bench/hooks   # run it on every push (once per clone)
 ```
 
@@ -34,9 +57,9 @@ build each side (cached by source hash), 10-40 s to measure.
 
 How it keeps a busy dev box from deciding the verdict:
 
-- **No container, one session.** Both sides are built with the local cargo into `.work/native/` and
+- **One session.** Both sides are built with the local cargo into `.work/native/` and
   measured together, so only their ratio matters. Absolute numbers are not comparable with
-  `history.jsonl`, which uses the pinned container.
+  `history.jsonl`, which times one binary at a time on one idle core.
 - **Same core, same moment.** Each of the 8 P-cores in `check_cores` runs base and candidate at
   the same time on its two hyperthreads, position by position; which side gets which hyperthread
   and which starts first are drawn at random. Clock speed and neighbours' load hit both sides.
@@ -87,9 +110,10 @@ its floor (43 solved, 620 points).
 
 Results are git notes on the commit under `refs/notes/sts`, one JSON line per budget (solved,
 points, points per theme, suite hash, source hash, wall time). It is a sibling of `refs/notes/bench`
-rather than more lines in it: the check rows there are read by `checks` and by the hook's reuse
-lookup, which expect the check fields, and the two answer different questions on different
-schedules. A stored result is reused for any commit with the same source hash, since fixed nodes
+rather than more lines in it: the two answer different questions on different schedules, and the
+hook's reuse lookup reads only check rows. `checks` lists each commit's STS scores under its check
+results (`--no-sts` leaves them out); it and the reuse lookup skip any note row without the check
+fields, so a stray row in `refs/notes/bench` no longer crashes them. A stored result is reused for any commit with the same source hash, since fixed nodes
 make it exact. The pre-push hook merges and pushes `refs/notes/sts` along with the bench notes;
 without the hook, `git push origin refs/notes/sts`.
 
@@ -166,8 +190,8 @@ gate in `research/`; this tool says how fast, not how good.
 
 ## How noise is controlled
 
-- Builds run in the pinned image from `config.json` (`rust:1.98.1-slim`), one core each, in
-  parallel. Measurements run afterwards, never during builds.
+- Builds use one pinned toolchain (see Builders), one core each, in parallel. Measurements run
+  afterwards, never during builds.
 - Timing runs are pinned with `taskset` to one P-core (`measure_cpu`); keep its hyper-thread
   sibling idle. The suite is warmed up, each pass uses a fresh `ucinewgame`, and per-position
   results are the best of N passes.
@@ -175,15 +199,16 @@ gate in `research/`; this tool says how fast, not how good.
   Results are scaled by the anchor drift so a slow hour on the machine does not look like a
   regression. Raw values are stored too (`ttd_ms`), normalised ones are `*_norm_*`.
 - Rows whose source tree is identical (docs-only commits) reuse the measurement (`dup_of`).
-- Rootless podman has no `cpuset` cgroup controller here, so builds are pinned with `taskset`
-  inside the container instead of `--cpuset-cpus`.
+- With `--builder podman`: rootless podman has no `cpuset` cgroup controller, so builds are pinned
+  with `taskset` inside the container instead of `--cpuset-cpus`.
 
 Results are only comparable on the same machine, toolchain and suite: changing `suite.epd`,
-the depths, `movetime_ms`, `passes`, `rustflags` or `image` changes the suite hash and starts a
-new series (old rows are ignored, not deleted).
+the depths, `movetime_ms`, `passes`, `rustflags` or the build (builder, image, toolchain) changes the
+suite hash and starts a new series (old rows are ignored, not deleted).
 
 ## Files
 
 - `bench.py`: CLI. `report.py`: HTML generator. `suite.epd`, `config.json`: the benchmark definition.
-- `history.jsonl`: one row per commit (committed). `anchor.json`: drift reference (committed).
+- `history.jsonl`: one row per commit (committed). `anchor.json` (podman series) and
+  `anchor-native.json` (native series): drift references (committed).
 - `.work/`: binaries, build logs, sources. Git-ignored.

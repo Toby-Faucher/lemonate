@@ -47,7 +47,7 @@ def build_payload(rows, metrics, points, records, anchor, config, extra_rows=(),
             "depth_light": config["depth_light"],
             "movetime_ms": config["movetime_ms"],
             "passes": config["passes"],
-            "image": config["image"],
+            "image": env.get("image") or config["image"],
         },
     }
 
