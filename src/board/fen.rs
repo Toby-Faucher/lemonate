@@ -187,9 +187,18 @@ mod tests {
         let five = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 7").unwrap();
         assert_eq!(five.halfmove_clock(), 7);
         assert_eq!(five.fullmove_number, 1);
-        assert!(Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - x").is_err());
-        assert!(Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1 9").is_err());
-        assert!(Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w").is_err());
+        assert!(matches!(
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - x"),
+            Err(FenError::InvalidHalfMove)
+        ));
+        assert!(matches!(
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1 9"),
+            Err(FenError::InvalidFormat)
+        ));
+        assert!(matches!(
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w"),
+            Err(FenError::InvalidFormat)
+        ));
     }
 
     #[test]
@@ -228,7 +237,8 @@ mod tests {
             Err(FenError::OpponentInCheck)
         ));
         // The same board with black to move is an ordinary check.
-        assert!(Board::from_fen("4k3/8/8/8/8/8/8/4RK2 b - - 0 1").is_ok());
+        let board = Board::from_fen("4k3/8/8/8/8/8/8/4RK2 b - - 0 1").unwrap();
+        assert!(board.is_in_check());
     }
 
     #[test]

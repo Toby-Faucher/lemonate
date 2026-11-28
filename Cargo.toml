@@ -18,6 +18,10 @@ edition = "2024"
 # does not suggest newer std APIs. CI builds with the pinned rust-toolchain.toml.
 rust-version = "1.95"
 
+[features]
+# Deep perft counts in tests/perft.rs; CI runs them in a separate job.
+slow-tests = []
+
 [dependencies]
 
 [dev-dependencies]

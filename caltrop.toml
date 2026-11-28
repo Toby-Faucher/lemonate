@@ -11,5 +11,4 @@
 "src/book/mod.rs" = 4
 
 [allow.no-weak-result-assert]
-"src/board/fen.rs" = 2
 "src/book/mod.rs" = 1
