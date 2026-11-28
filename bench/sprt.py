@@ -567,6 +567,23 @@ def record(args):
     print(f"wrote {out.relative_to(ROOT)}: {status}  {fmt(res)}")
 
 
+def ancestors():
+    """This process and its parents: a shell whose command line names the match must survive `cancel`."""
+    pids, pid = set(), os.getpid()
+    while pid > 1:
+        pids.add(pid)
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return pids
+
+
+def match_pids(pattern):
+    out = sh("pgrep", "-f", pattern).stdout.split()
+    return [int(p) for p in out if int(p) not in ancestors()]
+
+
 def cancel(args):
     check_name(args.name)
     meta_path = WORK / f"{args.name}.json"
@@ -576,9 +593,13 @@ def cancel(args):
     meta = json.loads(meta_path.read_text())
     pattern = f"sprt/{args.name}[/ ;]"
     if meta.get("runner") == "bawn":
-        sh("pkill", "-f", pattern)
+        for pid in match_pids(pattern):
+            try:
+                os.kill(pid, 15)
+            except ProcessLookupError:
+                pass
         time.sleep(1)
-        left = sh("pgrep", "-fc", pattern).stdout.strip() or "0"
+        left = str(len(match_pids(pattern)))
     else:
         r = sh("ssh", HOST, f"pkill -f '{pattern}'; sleep 1; pgrep -f '{pattern}' | wc -l")
         if r.returncode:

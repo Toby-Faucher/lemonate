@@ -119,6 +119,13 @@ class LocalScript(unittest.TestCase):
         self.assertEqual(sprt.LOCAL_LOCK, Path.home() / ".cache" / "lemonate-sprt.lock")
 
 
+class Cancel(unittest.TestCase):
+    def test_never_targets_its_own_shell(self):
+        # A caller's shell line can name the match directory (`... cancel m; tail sprt/m/log`).
+        import os
+        self.assertTrue({os.getpid(), os.getppid()} <= sprt.ancestors())
+
+
 class Names(unittest.TestCase):
     def test_rejects_paths_and_dots(self):
         for bad in ("../x", "a/b", "", "-x", "a b", "a;rm", ".."):
