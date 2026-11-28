@@ -81,3 +81,23 @@ draw rule, 18 adjudicated drawn, 14 by repetition and 3 by mate, at 186 plies pe
 2.1M positions/hour, 146 kept positions per game. The first batch is 140,000 games (seed 1,
 binary `4fc8cd161a`), about 20M positions (640 MB). It is stored on bawn in
 `~/data/lemonate-nnue/batch1` and is not in the repository.
+
+### More machines: the CPU pool
+
+`--chunks FIRST..END` limits a run to a range of chunk indices. A chunk's games depend only on the
+seed and the game number, so machines share one seed's game space without overlap, and merging
+is copying their `chunk-*.bin` files into one directory. For the pool, datagen is built as a static
+musl binary for x86-64-v2 (no AVX2 needed):
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+RUSTFLAGS="-C target-cpu=x86-64-v2 -C target-feature=+crt-static" \
+  cargo build --release --bin datagen --target x86_64-unknown-linux-musl
+```
+
+The evaluation is integer arithmetic and the search stops on a node count, so the build target does
+not change the games: games 0-1 from the musl binary are byte-identical to the start of batch 1's
+chunk 0, written by bawn's native build.
+
+Seed 1 is split by chunk range (500 games per chunk, `--games 1000000`): bawn's batch 1 is chunks
+0..280, and the pool hosts take ranges above 280.
