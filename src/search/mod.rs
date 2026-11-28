@@ -322,11 +322,12 @@ impl SearchEngine {
         depth: u8,
         entry_type: EntryType,
         best_move: Option<Move>,
+        eval: Option<i32>,
     ) {
         if let Some(shared) = &self.shared {
-            shared.store(hash, score, depth, entry_type, best_move);
+            shared.store(hash, score, depth, entry_type, best_move, eval);
         } else {
-            self.tt.store(hash, score, depth, entry_type, best_move);
+            self.tt.store(hash, score, depth, entry_type, best_move, eval);
         }
     }
 
@@ -341,14 +342,14 @@ impl SearchEngine {
     /// Store a quiescence result in the active table (see `store_qs`). Mate-range scores are
     /// skipped: quiescence does not track mate distance.
     #[inline]
-    fn tt_store_qs(&mut self, hash: u64, score: i32, entry_type: EntryType) {
+    fn tt_store_qs(&mut self, hash: u64, score: i32, entry_type: EntryType, eval: Option<i32>) {
         if score.abs() >= MATE_SCORE - MAX_DEPTH as i32 {
             return;
         }
         if let Some(shared) = &self.shared {
-            shared.store_qs(hash, score, entry_type);
+            shared.store_qs(hash, score, entry_type, eval);
         } else {
-            self.tt.store_qs(hash, score, entry_type);
+            self.tt.store_qs(hash, score, entry_type, eval);
         }
     }
 
@@ -742,14 +743,23 @@ impl SearchEngine {
             }
         }
 
-        // Static evaluation for pruning decisions.
-        let static_eval = self.evaluator.evaluate(board);
+        // Static evaluation for pruning decisions. Every use is guarded by `!in_check`, so it is
+        // not computed in check (`NO_EVAL`), and an eval stored with the TT entry is reused.
         let in_check = board.is_in_check();
+        let static_eval = if in_check {
+            NO_EVAL
+        } else {
+            hash_entry
+                .and_then(|e| e.static_eval())
+                .unwrap_or_else(|| self.evaluator.evaluate(board))
+        };
+        // Stored with this node's TT entry so the next visit can skip the evaluation.
+        let tt_eval = (!in_check).then_some(static_eval);
 
         // Improving: the static eval is higher than it was two plies ago, so this side is
         // doing better than the line suggested. Pruning can be a little bolder when it is
         // not, and a little more careful when it is.
-        self.eval_stack[ply as usize] = if in_check { NO_EVAL } else { static_eval };
+        self.eval_stack[ply as usize] = static_eval;
         let improving = ply >= 2
             && !in_check
             && self.eval_stack[ply as usize - 2] != NO_EVAL
@@ -1030,6 +1040,7 @@ impl SearchEngine {
                                 depth as u8,
                                 EntryType::LowerBound,
                                 Some(mv),
+                                tt_eval,
                             );
                         }
 
@@ -1048,7 +1059,7 @@ impl SearchEngine {
 
         if excluded.is_none() {
             let stored_score = TranspositionTable::adjust_score_for_storage(best_score, ply);
-            self.tt_store(hash, stored_score, depth as u8, entry_type, best_move);
+            self.tt_store(hash, stored_score, depth as u8, entry_type, best_move, tt_eval);
         }
 
         best_score
@@ -1100,20 +1111,30 @@ impl SearchEngine {
         // The same position is reached by many capture orders; reuse earlier results.
         let hash = board.position_hash();
         let original_alpha = alpha;
-        if let Some(entry) = self.tt_probe(hash)
+        let tt_entry = self.tt_probe(hash);
+        if let Some(entry) = tt_entry
             && let Some(score) = entry.get_score(alpha, beta)
         {
             return TranspositionTable::adjust_score_for_retrieval(score, ply);
         }
 
         // Stand pat - if we're not in check, we can assume we can at least
-        // achieve the static evaluation by not making any captures.
+        // achieve the static evaluation by not making any captures. In check there is no
+        // stand pat and every use below is guarded, so the eval is skipped; an eval stored
+        // with the TT entry is reused.
         let in_check = board.is_in_check();
-        let stand_pat = self.evaluator.evaluate(board);
+        let stand_pat = if in_check {
+            -INFINITY
+        } else {
+            tt_entry
+                .and_then(|e| e.static_eval())
+                .unwrap_or_else(|| self.evaluator.evaluate(board))
+        };
+        let tt_eval = (!in_check).then_some(stand_pat);
 
         if !in_check {
             if stand_pat >= beta {
-                self.tt_store_qs(hash, beta, EntryType::LowerBound);
+                self.tt_store_qs(hash, beta, EntryType::LowerBound, tt_eval);
                 return beta;
             }
             if stand_pat > alpha {
@@ -1211,7 +1232,7 @@ impl SearchEngine {
             board.undo_move(mv, undo);
 
             if score >= beta {
-                self.tt_store_qs(hash, beta, EntryType::LowerBound);
+                self.tt_store_qs(hash, beta, EntryType::LowerBound, tt_eval);
                 return beta;
             }
             if score > alpha {
@@ -1224,7 +1245,7 @@ impl SearchEngine {
         } else {
             EntryType::UpperBound
         };
-        self.tt_store_qs(hash, alpha, entry_type);
+        self.tt_store_qs(hash, alpha, entry_type, tt_eval);
         alpha
     }
 
