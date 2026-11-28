@@ -12,6 +12,7 @@ bench/bench.py compare main WORKTREE   # interleaved A/B with a 95% confidence i
 bench/bench.py list               # record progression in the terminal
 bench/bench.py report             # writes bench/report.html (open it, hit Replay)
 python3 bench/test_bench.py       # unit tests for the record logic
+bench/smp.py                      # Lazy SMP: HEAD vs its main base at 1/4/8 threads (nps, CPU/node)
 ```
 
 Python 3 stdlib only. Needs `cargo` (with rustup, for the pinned toolchain) and `taskset`; `podman` only

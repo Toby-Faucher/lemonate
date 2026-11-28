@@ -7,13 +7,16 @@
 //! - Entry size should be power of 2 for efficient indexing
 //! - Use depth-preferred replacement with age tracking
 //! - Handle hash collisions via verification
+//! - The table shared by Lazy SMP threads ([`SharedTT`]) is lockless: each slot is two atomic
+//!   words checked against each other, so a torn write reads as a miss (see the comment above
+//!   `AGE_BITS`)
 
-use crate::board::Move;
+use crate::board::{Board, Move, MoveType};
+use crate::types::{Piece, PieceType, Square};
 
 use super::MATE_SCORE;
 
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 /// Default table size in megabytes.
 pub const DEFAULT_TABLE_SIZE_MB: usize = 64;
@@ -390,115 +393,237 @@ impl Default for TranspositionTable {
     }
 }
 
-/// One seqlock-protected slot of the shared table.
-///
-/// Readers take no lock: they snapshot `seq`, copy the payload, then
-/// re-check `seq`. Writers CAS `seq` from even to odd (brief per-entry
-/// exclusion), publish the payload, then mark it even again. A reader
-/// whose two `seq` samples differ (or saw an odd value) retries, so it
-/// can never observe a torn entry.
-struct SharedEntry {
-    seq: AtomicU32,
-    data: UnsafeCell<TranspositionEntry>,
+// ---------------------------------------------------------------------------------------------
+// Shared table for Lazy SMP: lockless hashing (Hyatt & Mann).
+//
+// A slot is two `AtomicU64`s: `data` holds the whole entry packed into 64 bits and `key` holds
+// `hash ^ data`. Both are read and written with `Relaxed` loads and stores, so there is no data
+// race and no writer ever waits. Two writers (or a writer and a reader) on the same slot can
+// interleave and leave or see `key` from one entry and `data` from another; then `key ^ data` is
+// neither entry's hash, the probe misses, and the next store simply overwrites the slot. A torn
+// entry is never returned: `key ^ data == hash` with `data` from entry B and `key` from entry A
+// needs `hash_A ^ data_A ^ data_B == hash`, which for the same position means `data_A == data_B`
+// (no tear at all) and for another position is a 64-bit hash collision, the same risk every
+// probe already takes.
+//
+// Packed `data` layout (bit 0 is the least significant):
+//
+// | bits  | field      | notes                                                         |
+// |-------|------------|---------------------------------------------------------------|
+// | 0-13  | best move  | from (6) | to (6) | promotion piece (2); 0 = none             |
+// | 14-15 | bound      | `EntryType`                                                   |
+// | 16-23 | depth      | `u8`                                                          |
+// | 24-29 | age        | the table's age counts modulo 64                              |
+// | 30-47 | score      | 18-bit two's complement: holds +-131071, scores stay < 102000 |
+// | 48-63 | static eval| `i16`, `EVAL_NONE` when unknown                               |
+//
+// The move keeps only its squares and promotion piece; the rest of `Move` (moving piece,
+// captured piece, move type) is read back from the board at probe time, as the position the
+// entry belongs to is the one being probed. The table is sized by this 16-byte slot, which for a
+// power-of-two `Hash` gives the same entry count as the private table's 24-byte entries.
+// ---------------------------------------------------------------------------------------------
+
+/// Bits of the shared table's age; the age counter wraps at `1 << AGE_BITS`.
+const AGE_BITS: u32 = 6;
+const AGE_MASK: u8 = (1 << AGE_BITS) - 1;
+
+const MOVE_SHIFT: u32 = 0;
+const BOUND_SHIFT: u32 = 14;
+const DEPTH_SHIFT: u32 = 16;
+const AGE_SHIFT: u32 = 24;
+const SCORE_SHIFT: u32 = 30;
+const SCORE_BITS: u32 = 18;
+const EVAL_SHIFT: u32 = 48;
+
+/// Largest score magnitude the packed entry holds.
+const PACKED_SCORE_MAX: i32 = (1 << (SCORE_BITS - 1)) - 1;
+
+const _: () = assert!(super::INFINITY + super::MAX_DEPTH as i32 <= PACKED_SCORE_MAX);
+
+/// 14-bit move: from | to << 6 | promotion piece << 12 (knight 0 .. queen 3). 0 means none
+/// (no move goes from a1 to a1).
+#[inline]
+fn pack_move(mv: Option<Move>) -> u64 {
+    let Some(mv) = mv else { return 0 };
+    let promo = match mv.move_type {
+        MoveType::Promotion(PieceType::Bishop) => 1,
+        MoveType::Promotion(PieceType::Rook) => 2,
+        MoveType::Promotion(PieceType::Queen) => 3,
+        _ => 0,
+    };
+    mv.from.index() as u64 | (mv.to.index() as u64) << 6 | promo << 12
 }
 
-// SAFETY: all payload access is mediated by the seqlock above;
-// `TranspositionEntry` itself is plain `Copy` data.
-unsafe impl Send for SharedEntry {}
-unsafe impl Sync for SharedEntry {}
+/// Rebuild a full [`Move`] from its 14-bit form on the board it was stored for. Returns `None`
+/// when no piece stands on the from-square (possible only after a hash collision).
+#[inline]
+fn unpack_move(bits: u64, board: &Board) -> Option<Move> {
+    if bits == 0 {
+        return None;
+    }
+    let from = Square::from_index((bits & 63) as usize);
+    let to = Square::from_index((bits >> 6 & 63) as usize);
+    let piece = board.piece_at(from)?;
+    let mut captured = board.piece_at(to);
+    let move_type = match piece.piece_type {
+        PieceType::Pawn if to.rank() == 0 || to.rank() == 7 => MoveType::Promotion(match bits >> 12 & 3 {
+            0 => PieceType::Knight,
+            1 => PieceType::Bishop,
+            2 => PieceType::Rook,
+            _ => PieceType::Queen,
+        }),
+        PieceType::Pawn if captured.is_none() && from.file() != to.file() => {
+            captured = Some(Piece { piece_type: PieceType::Pawn, color: piece.color.opposite() });
+            MoveType::EnPassant
+        }
+        PieceType::King if from.file().abs_diff(to.file()) == 2 => MoveType::Castle,
+        _ if captured.is_some() => MoveType::Capture,
+        _ => MoveType::Normal,
+    };
+    Some(Move { from, to, move_type, piece, captured })
+}
+
+#[inline]
+fn pack_bound(entry_type: EntryType) -> u64 {
+    match entry_type {
+        EntryType::Exact => 0,
+        EntryType::LowerBound => 1,
+        EntryType::UpperBound => 2,
+    }
+}
+
+#[inline]
+fn unpack_bound(bits: u64) -> EntryType {
+    match bits & 3 {
+        1 => EntryType::LowerBound,
+        2 => EntryType::UpperBound,
+        _ => EntryType::Exact,
+    }
+}
+
+/// Pack everything but the hash into one word (see the layout table above).
+#[inline]
+fn pack_data(
+    score: i32,
+    depth: u8,
+    entry_type: EntryType,
+    best_move: u64,
+    age: u8,
+    eval: i16,
+) -> u64 {
+    debug_assert!(score.abs() <= PACKED_SCORE_MAX, "TT score {score} out of range");
+    let score = score.clamp(-PACKED_SCORE_MAX, PACKED_SCORE_MAX) as u32 as u64
+        & ((1 << SCORE_BITS) - 1);
+    best_move << MOVE_SHIFT
+        | pack_bound(entry_type) << BOUND_SHIFT
+        | (depth as u64) << DEPTH_SHIFT
+        | ((age & AGE_MASK) as u64) << AGE_SHIFT
+        | score << SCORE_SHIFT
+        | (eval as u16 as u64) << EVAL_SHIFT
+}
+
+/// One packed entry as read from a slot: the hash it claims plus its data word.
+#[derive(Clone, Copy)]
+struct Packed {
+    hash: u64,
+    data: u64,
+}
+
+impl Packed {
+    #[inline]
+    fn move_bits(self) -> u64 {
+        self.data >> MOVE_SHIFT & 0x3FFF
+    }
+    #[inline]
+    fn depth(self) -> u8 {
+        (self.data >> DEPTH_SHIFT) as u8
+    }
+    #[inline]
+    fn age(self) -> u8 {
+        (self.data >> AGE_SHIFT) as u8 & AGE_MASK
+    }
+    #[inline]
+    fn score(self) -> i32 {
+        // Sign-extend the 18-bit field.
+        ((self.data >> SCORE_SHIFT << (64 - SCORE_BITS)) as i64 >> (64 - SCORE_BITS)) as i32
+    }
+    #[inline]
+    fn eval(self) -> i16 {
+        (self.data >> EVAL_SHIFT) as u16 as i16
+    }
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.hash == 0 && self.depth() == 0
+    }
+    /// The eval to store for `hash`: the new one, else this entry's when it is the same position
+    /// (the shared twin of [`keep_eval`]).
+    #[inline]
+    fn keep_eval(self, hash: u64, eval: Option<i32>) -> i16 {
+        match pack_eval(eval) {
+            EVAL_NONE if self.hash == hash => self.eval(),
+            packed => packed,
+        }
+    }
+    #[inline]
+    fn unpack(self, board: &Board) -> TranspositionEntry {
+        TranspositionEntry {
+            hash: self.hash,
+            score: self.score(),
+            depth: self.depth(),
+            entry_type: unpack_bound(self.data >> BOUND_SHIFT),
+            best_move: unpack_move(self.move_bits(), board),
+            age: self.age(),
+            eval: self.eval(),
+        }
+    }
+}
+
+/// One slot of the shared table: two atomics, `key = hash ^ data`.
+struct SharedEntry {
+    key: AtomicU64,
+    data: AtomicU64,
+}
 
 impl SharedEntry {
     fn new() -> Self {
-        Self {
-            seq: AtomicU32::new(0),
-            data: UnsafeCell::new(TranspositionEntry::default()),
-        }
+        Self { key: AtomicU64::new(0), data: AtomicU64::new(0) }
     }
 
-    /// Optimistic read. Spins while a writer holds the slot and retries
-    /// on torn copies.
-    fn load(&self) -> TranspositionEntry {
-        loop {
-            let s1 = self.seq.load(Ordering::Acquire);
-            if s1 & 1 == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
-            // SAFETY: `seq` is even, so no writer is publishing right now.
-            // If a writer starts mid-copy the trailing `seq` check fails
-            // and the (possibly torn) copy is discarded.
-            let copy: TranspositionEntry =
-                unsafe { std::ptr::read_volatile(self.data.get()) };
-            std::sync::atomic::fence(Ordering::Acquire);
-            let s2 = self.seq.load(Ordering::Acquire);
-            if s1 == s2 {
-                return copy;
-            }
-        }
+    /// Read the slot. The returned hash is `key ^ data`; after a torn read it matches no
+    /// position that is probed for (see the section comment).
+    #[inline]
+    fn load(&self) -> Packed {
+        let data = self.data.load(Ordering::Relaxed);
+        let key = self.key.load(Ordering::Relaxed);
+        Packed { hash: key ^ data, data }
     }
 
-    /// Lock the slot for writing. Returns the locked sequence number to
-    /// pass to [`SharedEntry::unlock`]. Spins briefly on contention; only
-    /// writers racing on the *same index* wait here.
-    fn lock(&self) -> u32 {
-        loop {
-            let s = self.seq.load(Ordering::Acquire);
-            if s & 1 == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
-            match self.seq.compare_exchange_weak(
-                s,
-                s.wrapping_add(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return s.wrapping_add(1),
-                Err(_) => {
-                    std::hint::spin_loop();
-                }
-            }
-        }
-    }
-
-    /// Publish a payload previously prepared while holding the lock.
-    /// Caller must have locked via [`SharedEntry::lock`].
-    unsafe fn publish(&self, locked: u32, entry: TranspositionEntry) {
-        // SAFETY: caller holds the slot exclusively (odd `seq` written by
-        // us); readers either spin or discard via the `seq` mismatch check.
-        unsafe { std::ptr::write_volatile(self.data.get(), entry) };
-        self.seq.store(locked.wrapping_add(1), Ordering::Release);
-    }
-
-    /// Release a lock taken via [`SharedEntry::lock`] without changing
-    /// the payload.
-    fn unlock(&self, locked: u32) {
-        self.seq.store(locked.wrapping_add(1), Ordering::Release);
+    #[inline]
+    fn save(&self, hash: u64, data: u64) {
+        self.data.store(data, Ordering::Relaxed);
+        self.key.store(hash ^ data, Ordering::Relaxed);
     }
 }
 
 /// Thread-safe transposition table for Lazy SMP search.
 ///
-/// Entry layout and replacement policy are identical to
-/// [`TranspositionTable`]; only the synchronization differs (per-entry
-/// seqlock instead of `&mut` exclusivity). The table size is fixed at
-/// construction; resizing means building a new table (done while no
-/// search is running).
+/// Replacement policy matches [`TranspositionTable`]; storage is a lockless 16-byte slot (see
+/// the comment above `AGE_BITS`), so probes never wait and never see a torn entry. A store
+/// reads the slot, decides, and writes without holding anything: when two workers store to the
+/// same slot at once, one wins or the slot is left unreadable until the next store, both of
+/// which only cost a little search work. The table size is fixed at construction; resizing
+/// means building a new table (done while no search is running).
 pub struct SharedTT {
     entries: Box<[SharedEntry]>,
     mask: usize,
+    /// Search age, counted modulo `1 << AGE_BITS`.
     age: AtomicU8,
 }
-
-// SAFETY: `entries` is immutable after construction and each slot is
-// seqlock-synchronized; `age` is atomic.
-unsafe impl Send for SharedTT {}
-unsafe impl Sync for SharedTT {}
 
 impl SharedTT {
     /// Create a new shared table with the given size in MB.
     pub fn new(size_mb: usize) -> Self {
-        let entry_size = std::mem::size_of::<TranspositionEntry>();
+        let entry_size = std::mem::size_of::<SharedEntry>();
         let bytes = size_mb.saturating_mul(1024 * 1024);
         let num_entries = (bytes / entry_size).max(MIN_TABLE_SIZE);
 
@@ -507,13 +632,8 @@ impl SharedTT {
         let size = num_entries.next_power_of_two() >> 1;
         let size = size.max(MIN_TABLE_SIZE);
 
-        let mut entries = Vec::with_capacity(size);
-        for _ in 0..size {
-            entries.push(SharedEntry::new());
-        }
-
         Self {
-            entries: entries.into_boxed_slice(),
+            entries: (0..size).map(|_| SharedEntry::new()).collect(),
             mask: size - 1,
             age: AtomicU8::new(0),
         }
@@ -522,20 +642,20 @@ impl SharedTT {
     /// Clear all entries (call when no search is running).
     pub fn clear(&self) {
         for entry in self.entries.iter() {
-            let locked = entry.lock();
-            // SAFETY: slot locked for writing.
-            unsafe { entry.publish(locked, TranspositionEntry::default()) };
+            entry.save(0, 0);
         }
-        self.age.store(0, Ordering::Release);
+        self.age.store(0, Ordering::Relaxed);
     }
 
     /// Increment the age counter for a new search.
     ///
     /// Call exactly once per search (by the coordinator), not once per
     /// worker, so shared replacement behaves like the single-threaded
-    /// table.
+    /// table. Workers are spawned after this call, which orders it before
+    /// their loads.
     pub fn new_search(&self) {
-        self.age.fetch_add(1, Ordering::AcqRel);
+        self.age
+            .update(Ordering::Relaxed, Ordering::Relaxed, |age| age.wrapping_add(1) & AGE_MASK);
     }
 
     /// Get the index for a given hash.
@@ -544,22 +664,17 @@ impl SharedTT {
         (hash as usize) & self.mask
     }
 
-    /// Probe the table, returning an owned copy of the entry on a full
-    /// hash match. Never returns torn data.
-    #[inline]
-    pub fn probe(&self, hash: u64) -> Option<TranspositionEntry> {
-        let index = self.index(hash);
-        let entry = self.entries[index].load();
-
-        if entry.hash == hash && !entry.is_empty() {
-            Some(entry)
-        } else {
-            None
-        }
+    /// Probe the table for `board`'s position (`hash` is its position hash), returning an owned
+    /// copy of the entry on a full hash match. Never returns torn data.
+    #[inline(never)]
+    pub fn probe(&self, hash: u64, board: &Board) -> Option<TranspositionEntry> {
+        let slot = self.entries[self.index(hash)].load();
+        (slot.hash == hash && !slot.is_empty()).then(|| slot.unpack(board))
     }
 
     /// Store a new entry, using the same depth-preferred replacement
     /// with age consideration as [`TranspositionTable::store`].
+    #[inline(never)]
     pub fn store(
         &self,
         hash: u64,
@@ -569,76 +684,51 @@ impl SharedTT {
         best_move: Option<Move>,
         eval: Option<i32>,
     ) {
-        let index = self.index(hash);
-        let slot = &self.entries[index];
-        let current_age = self.age.load(Ordering::Acquire);
-
-        let locked = slot.lock();
-        // Re-read under the lock: another worker may have stored a deeper
-        // entry after our last look.
-        // SAFETY: slot locked for writing.
-        let existing: TranspositionEntry =
-            unsafe { std::ptr::read_volatile(slot.data.get()) };
+        let slot = &self.entries[self.index(hash)];
+        let current_age = self.age.load(Ordering::Relaxed);
+        let existing = slot.load();
 
         let should_replace = existing.is_empty()
             || existing.hash != hash
-            || existing.age != current_age
-            || depth >= existing.depth;
+            || existing.age() != current_age
+            || depth >= existing.depth();
 
         if should_replace {
-            let best_move = if best_move.is_some() {
-                best_move
-            } else if existing.hash == hash {
-                existing.best_move
-            } else {
-                None
+            let same = existing.hash == hash;
+            let best_move = match pack_move(best_move) {
+                0 if same => existing.move_bits(),
+                packed => packed,
             };
-
-            let entry = TranspositionEntry {
-                eval: keep_eval(&existing, hash, eval),
-                ..TranspositionEntry::new(hash, score, depth, entry_type, best_move, current_age)
-            };
-            // SAFETY: slot locked for writing.
-            unsafe { slot.publish(locked, entry) };
-        } else {
-            slot.unlock(locked);
+            let eval = existing.keep_eval(hash, eval);
+            slot.save(hash, pack_data(score, depth, entry_type, best_move, current_age, eval));
         }
     }
 
     /// Quiescence counterpart of [`TranspositionTable::store_qs`].
+    #[inline(never)]
     pub fn store_qs(&self, hash: u64, score: i32, entry_type: EntryType, eval: Option<i32>) {
-        let index = self.index(hash);
-        let slot = &self.entries[index];
-        let current_age = self.age.load(Ordering::Acquire);
-
-        let locked = slot.lock();
-        // SAFETY: slot locked for writing.
-        let existing: TranspositionEntry = unsafe { std::ptr::read_volatile(slot.data.get()) };
+        let slot = &self.entries[self.index(hash)];
+        let current_age = self.age.load(Ordering::Relaxed);
+        let existing = slot.load();
         let should_replace =
-            existing.is_empty() || existing.age != current_age || existing.depth == 0;
+            existing.is_empty() || existing.age() != current_age || existing.depth() == 0;
         if should_replace {
-            let best_move = if existing.hash == hash { existing.best_move } else { None };
-            let entry = TranspositionEntry {
-                eval: keep_eval(&existing, hash, eval),
-                ..TranspositionEntry::new(hash, score, 0, entry_type, best_move, current_age)
-            };
-            // SAFETY: slot locked for writing.
-            unsafe { slot.publish(locked, entry) };
-        } else {
-            slot.unlock(locked);
+            let best_move = if existing.hash == hash { existing.move_bits() } else { 0 };
+            let eval = existing.keep_eval(hash, eval);
+            slot.save(hash, pack_data(score, 0, entry_type, best_move, current_age, eval));
         }
     }
 
     /// Get the hash table usage permille (0-1000), sampling the first
     /// 1000 entries like [`TranspositionTable::hashfull`].
     pub fn hashfull(&self) -> u16 {
-        let current_age = self.age.load(Ordering::Acquire);
+        let current_age = self.age.load(Ordering::Relaxed);
         let sample_size = 1000.min(self.entries.len());
         let filled = self.entries[..sample_size]
             .iter()
             .filter(|e| {
                 let entry = e.load();
-                !entry.is_empty() && entry.age == current_age
+                !entry.is_empty() && entry.age() == current_age
             })
             .count();
 
@@ -655,9 +745,9 @@ impl SharedTT {
         self.entries.iter().all(|e| e.load().is_empty())
     }
 
-    /// Get the current age counter.
+    /// Get the current age counter (modulo `1 << AGE_BITS`).
     pub fn age(&self) -> u8 {
-        self.age.load(Ordering::Acquire)
+        self.age.load(Ordering::Relaxed)
     }
 }
 
@@ -670,8 +760,11 @@ impl Default for SharedTT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::MoveType;
-    use crate::types::{Color, Piece, PieceType, Square};
+    use crate::types::Color;
+    use std::sync::LazyLock;
+
+    /// Board the shared-table tests probe with: the test move e2e4 decodes on it.
+    static START: LazyLock<Board> = LazyLock::new(Board::starting_position);
 
     fn make_test_move() -> Move {
         Move {
@@ -978,7 +1071,7 @@ mod tests {
         }
 
         for (hash, _, _, _, _) in stores {
-            match (local.probe(hash), shared.probe(hash)) {
+            match (local.probe(hash), shared.probe(hash, &START)) {
                 (Some(l), Some(s)) => {
                     assert_eq!(l.hash, s.hash);
                     assert_eq!(l.score, s.score);
@@ -990,50 +1083,71 @@ mod tests {
                 (l, s) => panic!("probe mismatch for {:x}: {:?} vs {:?}", hash, l, s),
             }
         }
-        assert!(shared.probe(0xDEADDEADDEADDEAD).is_none());
+        assert!(shared.probe(0xDEADDEADDEADDEAD, &START).is_none());
     }
 
+    /// Tiny xorshift so the stress tests need no dependency and replay the same way.
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Stress test for torn entries. Threads store and probe a handful of positions that all
+    /// share two slots, each store being one of eight variants whose every field is derived from
+    /// (position, variant). A probe that returns an entry mixing two stores (another position's
+    /// fields, or another variant's) fails the consistency check below.
     #[test]
-    fn test_shared_tt_concurrent_no_tear_same_entry() {
+    fn test_shared_tt_concurrent_never_returns_a_torn_entry() {
         use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
 
-        // All writers publish byte-identical entries for one hash while
-        // readers probe it. Any torn copy would differ from the expected
-        // entry, so exact equality on every `Some` proves tear-free reads.
+        const POSITIONS: u64 = 6;
+        const VARIANTS: u64 = 8;
+        let (threads, iters) = if cfg!(miri) { (3, 300) } else { (8, 200_000) };
+
         let shared = Arc::new(SharedTT::new(1));
-        let mv = make_test_move();
-        let hash: u64 = 0x123456789ABCDEF0;
-        shared.store(hash, 777, 9, EntryType::Exact, Some(mv), None);
-        let expected = shared.probe(hash).unwrap();
+        // Same two slots (low bits), distinct positions (high bits).
+        let hash = |k: u64| (k + 1) << 40 | 0x5A00 | (k & 1);
+        let moves: Vec<Move> = START.generate_legal_moves().into_iter().take(VARIANTS as usize).collect();
+        let score = |k: u64, v: u64| (k as i32 * 1000 + v as i32) * if v.is_multiple_of(2) { 1 } else { -1 };
+        let eval = |k: u64, v: u64| -(k as i32 * 100 + v as i32 * 7);
+        let bound = |v: u64| [EntryType::Exact, EntryType::LowerBound, EntryType::UpperBound][v as usize % 3];
+        let hits = Arc::new(AtomicUsize::new(0));
 
-        let mut handles = Vec::new();
-        for _ in 0..8 {
-            let tt = Arc::clone(&shared);
-            handles.push(std::thread::spawn(move || {
-                for _ in 0..2000 {
-                    tt.store(hash, 777, 9, EntryType::Exact, Some(mv), None);
-                }
-            }));
-        }
-        for _ in 0..4 {
-            let tt = Arc::clone(&shared);
-            let exp = expected;
-            handles.push(std::thread::spawn(move || {
-                for _ in 0..4000 {
-                    if let Some(got) = tt.probe(hash) {
-                        assert_eq!(got.hash, exp.hash);
-                        assert_eq!(got.score, exp.score);
-                        assert_eq!(got.depth, exp.depth);
-                        assert_eq!(got.entry_type, exp.entry_type);
-                        assert_eq!(got.best_move, exp.best_move);
-                        assert_eq!(got.age, exp.age);
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let (tt, hits, moves) = (Arc::clone(&shared), Arc::clone(&hits), moves.clone());
+                std::thread::spawn(move || {
+                    let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ ((t as u64 + 1) * 0x1234_5678_9ABC_DEF1);
+                    for _ in 0..iters {
+                        let r = xorshift(&mut rng);
+                        let k = r % POSITIONS;
+                        if r >> 8 & 1 == 0 {
+                            let v = (r >> 16) % VARIANTS;
+                            let mv = Some(moves[v as usize]);
+                            tt.store(hash(k), score(k, v), v as u8, bound(v), mv, Some(eval(k, v)));
+                        } else if let Some(e) = tt.probe(hash(k), &START) {
+                            let v = e.depth as u64;
+                            assert!(v < VARIANTS, "depth {v} was never stored");
+                            assert_eq!(e.hash, hash(k));
+                            assert_eq!(e.score, score(k, v), "score of {k}/{v}");
+                            assert_eq!(e.entry_type, bound(v), "bound of {k}/{v}");
+                            assert_eq!(e.best_move, Some(moves[v as usize]), "move of {k}/{v}");
+                            assert_eq!(e.static_eval(), Some(eval(k, v)), "eval of {k}/{v}");
+                            assert_eq!(e.age, 0);
+                            hits.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                }
-            }));
-        }
+                })
+            })
+            .collect();
         for h in handles {
             h.join().expect("worker panicked");
         }
+        // The test only means something if probes did hit.
+        assert!(hits.load(Ordering::Relaxed) > iters / 10, "too few hits: {hits:?}");
     }
 
     #[test]
@@ -1043,17 +1157,18 @@ mod tests {
         // Distinct hashes hammered from many threads: every probe must
         // return either a miss or the exact entry for that hash — never a
         // mix of two positions.
+        let iters = if cfg!(miri) { 100 } else { 2000u64 };
         let shared = Arc::new(SharedTT::new(4));
         let mut handles = Vec::new();
-        for t in 0..8u64 {
+        for t in 0..if cfg!(miri) { 2 } else { 8u64 } {
             let tt = Arc::clone(&shared);
             handles.push(std::thread::spawn(move || {
-                for i in 0..2000u64 {
+                for i in 0..iters {
                     let hash = (t << 56) ^ (i.wrapping_mul(0x9E3779B97F4A7C15)) ^ 0x100;
                     assert_ne!(hash, 0);
-                    let score = (hash ^ (hash >> 32)) as i32;
+                    let score = ((hash ^ (hash >> 32)) % 100_000) as i32 - 50_000;
                     tt.store(hash, score, (i % 16) as u8, EntryType::Exact, None, None);
-                    if let Some(entry) = tt.probe(hash) {
+                    if let Some(entry) = tt.probe(hash, &START) {
                         // Either our entry survived or a colliding position
                         // replaced it (probe verifies the full hash, so a
                         // hit always belongs to `hash`).
@@ -1064,7 +1179,7 @@ mod tests {
                     }
                     // Unrelated probes must never return a wrong entry.
                     let other = hash ^ ((tt.len() as u64) << 3) ^ 0xFF;
-                    if let Some(entry) = tt.probe(other) {
+                    if let Some(entry) = tt.probe(other, &START) {
                         assert_eq!(entry.hash, other);
                     }
                 }
@@ -1075,7 +1190,88 @@ mod tests {
         }
         // Table still fully usable afterwards.
         shared.store(0xABCD, 42, 4, EntryType::Exact, None, None);
-        assert_eq!(shared.probe(0xABCD).unwrap().score, 42);
+        assert_eq!(shared.probe(0xABCD, &START).unwrap().score, 42);
+    }
+
+    #[test]
+    fn test_shared_tt_packing_round_trips_every_field() {
+        let shared = SharedTT::new(1);
+        let mv = make_test_move();
+        let limit = super::super::INFINITY + super::super::MAX_DEPTH as i32;
+        let mut h = 0x0123_4567_89AB_CDEFu64;
+        for score in [0, 1, -1, 100, -32_768, 32_767, MATE_SCORE - 3, -(MATE_SCORE - 3), limit, -limit] {
+            for depth in [0u8, 1, 63, 128, 255] {
+                for ty in [EntryType::Exact, EntryType::LowerBound, EntryType::UpperBound] {
+                    for eval in [None, Some(0), Some(-1), Some(i16::MAX as i32), Some(i16::MIN as i32 + 1)] {
+                        for best in [None, Some(mv)] {
+                            h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+                            shared.store(h, score, depth, ty, best, eval);
+                            let e = shared.probe(h, &START).expect("stored entry");
+                            assert_eq!(
+                                (e.hash, e.score, e.depth, e.entry_type, e.best_move, e.static_eval()),
+                                (h, score, depth, ty, best, eval)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_shared_tt_age_wraps_with_the_packed_field() {
+        let shared = SharedTT::new(1);
+        let h = 0x0BAD_F00D_DEAD_BEEFu64;
+        for _ in 0..(1u32 << AGE_BITS) + 5 {
+            shared.new_search();
+            shared.store(h, 1, 1, EntryType::Exact, None, None);
+            assert_eq!(shared.probe(h, &START).unwrap().age, shared.age());
+            assert!(shared.hashfull() > 0 || shared.len() > 1000);
+        }
+        assert_eq!(shared.age(), 5);
+    }
+
+    /// Every legal move of positions full of special moves (castling both ways, en passant,
+    /// promotions with and without capture) survives the 14-bit form exactly.
+    #[test]
+    fn test_shared_tt_move_round_trips_through_the_board() {
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+            "4k3/1P6/8/8/8/8/6p1/4K2R b K - 0 1",
+            "1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1",
+        ];
+        let mut checked = 0;
+        for fen in fens {
+            let mut board = Board::from_fen(fen).unwrap();
+            let mut rng = 0xDEAD_BEEF_u64 ^ fen.len() as u64;
+            // The position itself, then a short random walk from it.
+            for _ in 0..40 {
+                let legal = board.generate_legal_moves();
+                if legal.is_empty() {
+                    break;
+                }
+                for &mv in &legal {
+                    assert_eq!(unpack_move(pack_move(Some(mv)), &board), Some(mv), "{fen}");
+                    checked += 1;
+                }
+                board.make_move(legal[(xorshift(&mut rng) % legal.len() as u64) as usize]);
+            }
+        }
+        assert!(checked > 1000);
+        assert_eq!(pack_move(None), 0);
+        assert_eq!(unpack_move(0, &START), None);
+    }
+
+    #[test]
+    fn shared_entry_is_two_atomic_words() {
+        // 16 bytes: four slots per cache line, ready for buckets.
+        assert_eq!(std::mem::size_of::<SharedEntry>(), 16);
     }
 
     #[test]
@@ -1088,13 +1284,13 @@ mod tests {
         assert_eq!(shared.age(), 1);
         // Old entry replaced regardless of depth after an age bump.
         shared.store(hash, 200, 3, EntryType::Exact, None, None);
-        assert_eq!(shared.probe(hash).unwrap().score, 200);
+        assert_eq!(shared.probe(hash, &START).unwrap().score, 200);
 
         assert!(!shared.is_empty());
         shared.clear();
         assert!(shared.is_empty());
         assert_eq!(shared.age(), 0);
-        assert!(shared.probe(hash).is_none());
+        assert!(shared.probe(hash, &START).is_none());
     }
 
     #[test]
@@ -1113,7 +1309,7 @@ mod tests {
         tt.store(h, 10, 3, EntryType::Exact, None, Some(-57));
         shared.store(h, 10, 3, EntryType::Exact, None, Some(-57));
         assert_eq!(tt.probe(h).unwrap().static_eval(), Some(-57));
-        assert_eq!(shared.probe(h).unwrap().static_eval(), Some(-57));
+        assert_eq!(shared.probe(h, &START).unwrap().static_eval(), Some(-57));
 
         // A later store of the same position without an eval (in check) keeps it.
         tt.store(h, 20, 4, EntryType::Exact, None, None);
@@ -1121,13 +1317,13 @@ mod tests {
         tt.store_qs(h, 30, EntryType::Exact, None);
         shared.store_qs(h, 30, EntryType::Exact, None);
         assert_eq!(tt.probe(h).unwrap().static_eval(), Some(-57));
-        assert_eq!(shared.probe(h).unwrap().static_eval(), Some(-57));
+        assert_eq!(shared.probe(h, &START).unwrap().static_eval(), Some(-57));
 
         // Another position taking the slot does not inherit it.
         tt.store(other, 0, 9, EntryType::Exact, None, None);
         shared.store(other, 0, 9, EntryType::Exact, None, None);
         assert_eq!(tt.probe(other).unwrap().static_eval(), None);
-        assert_eq!(shared.probe(other).unwrap().static_eval(), None);
+        assert_eq!(shared.probe(other, &START).unwrap().static_eval(), None);
 
         // Values outside i16 are not stored rather than truncated.
         tt.store(h, 0, 9, EntryType::Exact, None, Some(40_000));

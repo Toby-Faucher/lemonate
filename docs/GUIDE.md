@@ -460,6 +460,12 @@ depth (worker *i* starts at depth *1 + i*) and they all share one transposition 
 not coordinated; they help each other simply by filling the table. The result comes from the
 worker that finished the deepest iteration. It is easy to build and surprisingly effective.
 
+The shared table takes no locks (`SharedTT` in `src/search/transposition.rs`). Each slot is two
+64-bit atomics: the entry packed into one word, and the position hash XORed with that word in the
+other (Hyatt and Mann's "lockless hashing"). Two threads writing the same slot at once can leave
+one word from each; the probe then XORs them back, gets a hash that matches nothing, and treats the
+slot as a miss. A half-written entry is never used, and no thread ever waits for another.
+
 ---
 
 ## 10. Measuring: how you know a change is good

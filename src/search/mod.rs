@@ -312,11 +312,12 @@ impl SearchEngine {
         self.shared = tt;
     }
 
-    /// Probe the active transposition table (shared when set, else private).
+    /// Probe the active transposition table (shared when set, else private). `board` is the
+    /// position `hash` belongs to: the shared table rebuilds the hash move on it.
     #[inline]
-    fn tt_probe(&self, hash: u64) -> Option<TranspositionEntry> {
+    fn tt_probe(&self, hash: u64, board: &Board) -> Option<TranspositionEntry> {
         if let Some(shared) = &self.shared {
-            shared.probe(hash)
+            shared.probe(hash, board)
         } else {
             self.tt.probe(hash).copied()
         }
@@ -499,7 +500,7 @@ impl SearchEngine {
                 let score = self.negamax(&mut board, depth as i32, -INFINITY, INFINITY, 0, None);
                 let best_move = match self.pv_first_move() {
                     Some(mv) => Some(mv),
-                    None => self.get_hash_move(board.position_hash()),
+                    None => self.get_hash_move(&board),
                 };
                 (score, best_move)
             };
@@ -552,7 +553,7 @@ impl SearchEngine {
         // than let the GUI receive `bestmove 0000`. No legal move at all means
         // the game is over and the score from the search stands.
         if result.best_move.is_none() {
-            let hash_move = self.get_hash_move(board.position_hash());
+            let hash_move = self.get_hash_move(&board);
             let legal = board.generate_legal_moves();
             let fallback = hash_move
                 .filter(|m| legal.contains(m))
@@ -589,7 +590,7 @@ impl SearchEngine {
             if self.should_stop() {
                 let best_move = match self.pv_first_move() {
                     Some(mv) => Some(mv),
-                    None => self.get_hash_move(board.position_hash()),
+                    None => self.get_hash_move(board),
                 };
                 return (score, best_move);
             }
@@ -606,7 +607,7 @@ impl SearchEngine {
                 // Score is within the window (or the window was full).
                 let best_move = match self.pv_first_move() {
                     Some(mv) => Some(mv),
-                    None => self.get_hash_move(board.position_hash()),
+                    None => self.get_hash_move(board),
                 };
                 return (score, best_move);
             }
@@ -720,7 +721,7 @@ impl SearchEngine {
         // TT probing - get hash move and potentially cutoff
         let mut hash_move: Option<Move> = None;
         let mut hash_entry: Option<TranspositionEntry> = None;
-        if let Some(entry) = self.tt_probe(hash) {
+        if let Some(entry) = self.tt_probe(hash, board) {
             self.stats.tt_hits += 1;
             hash_move = entry.best_move;
             hash_entry = Some(entry);
@@ -1138,7 +1139,7 @@ impl SearchEngine {
         // The same position is reached by many capture orders; reuse earlier results.
         let hash = board.position_hash();
         let original_alpha = alpha;
-        let tt_entry = self.tt_probe(hash);
+        let tt_entry = self.tt_probe(hash, board);
         if let Some(entry) = tt_entry
             && let Some(score) = entry.get_score(alpha, beta)
         {
@@ -1435,7 +1436,7 @@ impl SearchEngine {
             seen_hashes[n_seen] = hash;
 
             // Get the best move from TT.
-            if let Some(entry) = self.tt_probe(hash) {
+            if let Some(entry) = self.tt_probe(hash, board) {
                 if let Some(mv) = entry.best_move {
                     // Verify move is legal.
                     let legal_moves = board.generate_legal_moves();
@@ -1512,8 +1513,8 @@ impl SearchEngine {
     }
 
     /// Get the hash move from the transposition table.
-    fn get_hash_move(&self, hash: u64) -> Option<Move> {
-        self.tt_probe(hash).and_then(|e| e.best_move)
+    fn get_hash_move(&self, board: &Board) -> Option<Move> {
+        self.tt_probe(board.position_hash(), board).and_then(|e| e.best_move)
     }
 
     /// Resize the transposition table.
@@ -1771,12 +1772,12 @@ mod tests {
         engine.time_manager = TimeManager::new(&SearchLimits::depth(5));
         engine.time_manager.start();
         let hash = board.position_hash();
-        let before = engine.tt_probe(hash).map(|e| (e.score, e.depth, e.best_move));
+        let before = engine.tt_probe(hash, &board).map(|e| (e.score, e.depth, e.best_move));
         let mut b = board.clone();
         engine.negamax(&mut b, 4, -INFINITY, INFINITY, 0, Some(best));
         assert!(engine.pv_len[0] > 0);
         assert!(!is_same_move(&engine.pv[0][0], &best), "excluded move was chosen");
-        let after = engine.tt_probe(hash).map(|e| (e.score, e.depth, e.best_move));
+        let after = engine.tt_probe(hash, &board).map(|e| (e.score, e.depth, e.best_move));
         assert_eq!(before.map(|x| (x.0, x.1)), after.map(|x| (x.0, x.1)), "TT written");
     }
 
