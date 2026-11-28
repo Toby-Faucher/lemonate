@@ -49,3 +49,35 @@ Is it worth it on this hardware? Yes: data generation is the only slow part and 
 CPU hours we have (the 20M batch is under a day even with a match running all the time), and
 training a net this size on CPU takes under an hour. A GPU would only matter for much larger
 nets or billions of positions, which is not where a first NNUE gains its Elo.
+
+## Phase 2: data generation
+
+`src/bin/datagen` plays the engine against itself and writes bulletformat `ChessBoard` records
+(`src/nnue/data.rs`; a unit test checks the packing against bulletformat 1.8.0's own parser).
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo build --release --bin datagen
+nice -n 19 ionice -c3 target/release/datagen --out DIR --games 140000 --threads 4 --seed 1
+```
+
+- **Deterministic:** game `g` depends only on `--seed`, `g` and the binary. Chunks of `--chunk`
+  games go to `chunk-<k>.bin` through a temporary file and a rename. `tests/datagen.rs` checks
+  that 1 and 3 threads write the same bytes, and that a deleted chunk comes back byte for byte.
+- **Resumable:** run the same command again; finished chunks are skipped. The thread count can
+  change between runs (more threads while no SPRT plays).
+- **Kept positions:** not in check, best move quiet, no mate score. Score = the search score,
+  side-to-move relative; result = the game result.
+- **Game ends:** mate, stalemate, fifty moves, dead material, threefold repetition, a 400-ply
+  cap, resign (|score| >= 2000 for 4 plies), draw adjudication (from ply 80, |score| <= 10 for
+  10 plies). Openings whose first search is beyond +/-1000 are redrawn.
+
+**A trap found on the way:** the first version ended a game on the first repeated position.
+68% of games then ended as "draws" by repetition (136 of 200), with only 17% of positions
+labelled decisive. The engine repeats once and then deviates, because its search scores a
+repetition inside the tree as a draw. With threefold, 132 of 200 games end by resign, 33 on a
+draw rule, 18 adjudicated drawn, 14 by repetition and 3 by mate, at 186 plies per game.
+
+**Throughput on bawn** (4 threads, `nice 19`, an SPRT on the 16 P-core threads, load about 17):
+2.1M positions/hour, 146 kept positions per game. The first batch is 140,000 games (seed 1,
+binary `4fc8cd161a`), about 20M positions (640 MB). It is stored on bawn in
+`~/data/lemonate-nnue/batch1` and is not in the repository.
