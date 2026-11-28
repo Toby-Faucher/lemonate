@@ -80,8 +80,7 @@ impl MobilityEval {
         phase: i32,
         weights: &super::EvalWeights,
     ) -> (i32, [AttackInfo; 2]) {
-        let mut white = AttackInfo::new(board, Color::White);
-        let mut black = AttackInfo::new(board, Color::Black);
+        let [mut white, mut black] = AttackInfo::pair(board);
         let (w_mg, w_eg) = self.evaluate_color_with_weights(board, Color::White, weights, &mut white);
         let (b_mg, b_eg) = self.evaluate_color_with_weights(board, Color::Black, weights, &mut black);
 

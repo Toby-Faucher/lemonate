@@ -108,26 +108,34 @@ pub struct AttackInfo {
 }
 
 impl AttackInfo {
-    /// Starts with the king's and the pawns' attacks; pieces are added by `add_piece`.
-    pub fn new(board: &Board, color: Color) -> Self {
-        let them = color.opposite();
-        let king = ATTACK_TABLE.king_attacks(king_square(board, color));
-        let (pawns, _) = pawn_attacks(board.piece_bitboard(color, PieceType::Pawn), color);
-        let (_, their_pawns2) = pawn_attacks(board.piece_bitboard(them, PieceType::Pawn), them);
-        let zone = KING_ZONE[them as usize][king_square(board, them).index()];
-        let mut by = [Bitboard(0); 6];
-        by[PieceType::Pawn as usize] = pawns;
-        by[PieceType::King as usize] = king;
-        Self {
-            all: king | pawns,
-            twice: king & pawns,
-            by,
-            target_zone: zone & !their_pawns2,
-            zone_attackers: 0,
-            zone_attacks: (pawns & zone).count_pieces() as i32,
-            attacker_weight_mg: 0,
-            attacker_weight_eg: 0,
-        }
+    /// Both sides' maps (`[white, black]`), seeded with the kings' and pawns' attacks; pieces
+    /// are added by `add_piece`.
+    pub fn pair(board: &Board) -> [Self; 2] {
+        let kings = [king_square(board, Color::White), king_square(board, Color::Black)];
+        let pawns = [
+            pawn_attacks(board.piece_bitboard(Color::White, PieceType::Pawn), Color::White),
+            pawn_attacks(board.piece_bitboard(Color::Black, PieceType::Pawn), Color::Black),
+        ];
+        let seed = |us: usize| {
+            let them = 1 - us;
+            let king = ATTACK_TABLE.king_attacks(kings[us]);
+            let (pawn, _) = pawns[us];
+            let zone = KING_ZONE[them][kings[them].index()];
+            let mut by = [Bitboard(0); 6];
+            by[PieceType::Pawn as usize] = pawn;
+            by[PieceType::King as usize] = king;
+            Self {
+                all: king | pawn,
+                twice: king & pawn,
+                by,
+                target_zone: zone & !pawns[them].1,
+                zone_attackers: 0,
+                zone_attacks: (pawn & zone).count_pieces() as i32,
+                attacker_weight_mg: 0,
+                attacker_weight_eg: 0,
+            }
+        };
+        [seed(0), seed(1)]
     }
 
     /// Records one knight, bishop, rook or queen and the squares it attacks.
