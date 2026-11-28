@@ -1,0 +1,57 @@
+//! The datagen binary is deterministic whatever the thread count, and resumes a stopped run
+//! to the same bytes.
+
+use lemonate::nnue::data::{ChessBoard, RECORD_SIZE};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn run(out: &Path, threads: &str) {
+    let status = Command::new(env!("CARGO_BIN_EXE_datagen"))
+        .args(["--out", out.to_str().unwrap(), "--games", "6", "--chunk", "2", "--nodes", "400"])
+        .args(["--threads", threads, "--seed", "7"])
+        .status()
+        .expect("run datagen");
+    assert!(status.success());
+}
+
+fn chunks(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&p).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lemonate-datagen-{}-{}", name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn deterministic_and_resumable() {
+    let (a, b) = (scratch("a"), scratch("b"));
+    run(&a, "1");
+    run(&b, "3");
+    let first = chunks(&a);
+    assert_eq!(first.len(), 3, "6 games in chunks of 2");
+    assert_eq!(first, chunks(&b), "thread count changed the data");
+
+    std::fs::remove_file(b.join("chunk-000001.bin")).unwrap();
+    run(&b, "2");
+    assert_eq!(first, chunks(&b), "resumed run differs");
+
+    let bytes: Vec<u8> = first.iter().flat_map(|(_, d)| d.clone()).collect();
+    let (records, rest) = bytes.as_chunks::<RECORD_SIZE>();
+    assert!(!records.is_empty() && rest.is_empty());
+    for rec in records {
+        let cb = ChessBoard::from_bytes(rec);
+        assert!(cb.result <= 2);
+        let kings = cb.pieces().filter(|&(pc, _)| pc & 7 == 5).count();
+        assert_eq!(kings, 2);
+    }
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+}
