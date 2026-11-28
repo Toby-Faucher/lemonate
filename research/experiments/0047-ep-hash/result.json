@@ -1,0 +1,42 @@
+{
+  "baseline_commit": "d74e0d87667015a976a173d74cddb54ad1afa27b",
+  "candidate_commit": "71d4b8fc43531ea60b5866242afe3e7da9f104e3",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "pass",
+    "perft": "pass",
+    "sprt": "stopped"
+  },
+  "sprt": {
+    "games": 4028,
+    "wins": 1296,
+    "losses": 1292,
+    "draws": 1440,
+    "elo": 0.35,
+    "elo_err": 8.2,
+    "llr": 0.53,
+    "verdict": "inconclusive",
+    "penta": [
+      190,
+      434,
+      743,
+      476,
+      171
+    ],
+    "nelo": 0.45,
+    "nelo_err": 10.73,
+    "wall_s": 7558,
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      -4.0,
+      1.0
+    ],
+    "game_cap": 16000
+  },
+  "status": "accepted",
+  "reason": "fixed-budget non-regression, stopped at 4028 games: Elo +0.3 \u00b1 8.2, LLR 0.53 [-4, 1], ptnml [190, 434, 743, 476, 171]; accepted as a bug fix"
+}

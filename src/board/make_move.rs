@@ -335,10 +335,15 @@ impl Board {
                 } else {
                     mv.from.rank() - 1
                 };
-                self.en_passant_square = Some(Square::from_coords(mv.from.file(), ep_rank));
-
-                // XOR in new en passant to hash
-                self.position_hash ^= zobrist_en_passant_hash(Some(mv.from.file()));
+                // Only record (and hash) the square when an enemy pawn can actually capture
+                // there. Otherwise the same position reached without the double push would get
+                // a different hash: transpositions miss the TT and repetitions go unseen.
+                if self.pawn_beside(mv.to, mv.piece.color.opposite()) {
+                    self.en_passant_square = Some(Square::from_coords(mv.from.file(), ep_rank));
+                    self.position_hash ^= zobrist_en_passant_hash(Some(mv.from.file()));
+                } else {
+                    self.en_passant_square = None;
+                }
             } else {
                 self.en_passant_square = None;
             }
@@ -471,6 +476,46 @@ mod tests {
 
         // Hash should be back to initial
         assert_eq!(board.position_hash, initial_hash);
+    }
+
+    fn play(fen: &str, moves: &[&str]) -> Board {
+        let mut board = Board::from_fen(fen).unwrap();
+        for m in moves {
+            let mv = board
+                .generate_legal_moves()
+                .into_iter()
+                .find(|mv| crate::uci::move_to_uci(mv) == *m)
+                .unwrap_or_else(|| panic!("no legal move {m}"));
+            assert!(board.make_move(mv));
+        }
+        board
+    }
+
+    const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+    #[test]
+    fn double_push_nobody_can_capture_sets_no_en_passant() {
+        // 1.e4 Nf6 2.Nf3 and 1.Nf3 Nf6 2.e4 reach the same position.
+        let a = play(START, &["e2e4", "g8f6", "g1f3"]);
+        let b = play(START, &["g1f3", "g8f6", "e2e4"]);
+        assert_eq!(b.en_passant_square(), None);
+        assert_eq!(a.position_hash(), b.position_hash());
+        let fen = Board::from_fen("rnbqkb1r/pppppppp/5n2/8/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2");
+        assert_eq!(b.position_hash(), fen.unwrap().position_hash());
+    }
+
+    #[test]
+    fn double_push_beside_an_enemy_pawn_sets_en_passant() {
+        // 1.e4 d5 2.e5 f5: the e5 pawn can take on f6.
+        let board = play(START, &["e2e4", "d7d5", "e4e5", "f7f5"]);
+        let ep = board.en_passant_square().expect("f6 should be the en passant square");
+        assert_eq!((ep.file(), ep.rank()), (5, 5));
+        assert!(board
+            .generate_legal_moves()
+            .iter()
+            .any(|m| m.move_type == MoveType::EnPassant));
+        let no_ep = Board::from_fen("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq - 0 3");
+        assert_ne!(board.position_hash(), no_ep.unwrap().position_hash());
     }
 
     #[test]

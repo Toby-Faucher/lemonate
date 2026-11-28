@@ -70,7 +70,10 @@ impl Board {
                     board.piece_at(Square::from_index(behind)),
                     Some(Piece { piece_type: PieceType::Pawn, color }) if color == pawn_color
                 );
-            if !valid {
+            // Like make_move, keep the square only when a pawn of the side to move can capture
+            // onto it, so the hash matches the same position reached by moves.
+            let capturable = valid && board.pawn_beside(Square::from_index(behind), board.side_to_move);
+            if !capturable {
                 board.en_passant_square = None;
             }
         }
@@ -284,10 +287,22 @@ mod tests {
 
     #[test]
     fn test_fen_hash_distinguishes_en_passant() {
+        // Black's d4 pawn can take on e3, so the square is part of the position.
+        let with_ep =
+            Board::from_fen("rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1").unwrap();
+        let without_ep =
+            Board::from_fen("rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1").unwrap();
+        assert_ne!(with_ep.position_hash, without_ep.position_hash);
+    }
+
+    #[test]
+    fn en_passant_square_nobody_can_capture_is_dropped() {
+        // After 1.e4 no black pawn stands beside e4: e3 is not part of the position.
         let with_ep =
             Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1").unwrap();
         let without_ep =
             Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1").unwrap();
-        assert_ne!(with_ep.position_hash, without_ep.position_hash);
+        assert_eq!(with_ep.en_passant_square(), None);
+        assert_eq!(with_ep.position_hash, without_ep.position_hash);
     }
 }
