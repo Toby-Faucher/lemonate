@@ -1,0 +1,28 @@
+{
+  "games": 594,
+  "wins": 298,
+  "losses": 141,
+  "draws": 155,
+  "elo": 94.06,
+  "elo_err": 23.3,
+  "llr": 2.95,
+  "verdict": "H1",
+  "penta": [
+    13,
+    33,
+    104,
+    78,
+    69
+  ],
+  "nelo": 118.62,
+  "nelo_err": 27.94,
+  "wall_s": 1001,
+  "tool": "fastchess",
+  "model": "logistic",
+  "tc": "10+0.1",
+  "bounds": [
+    0,
+    5
+  ],
+  "game_cap": 16000
+}

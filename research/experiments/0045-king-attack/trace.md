@@ -20,6 +20,11 @@ published values are kept; a Texel run on them lowered the error a little but sc
    K = 0.738; error 0.085451 after sweep 1, 0.085223 after sweep 40, still falling slowly.
    STS with the tuned values: 654/1500, 8341 points, below Ethereal's values, so they were dropped.
 
+6. SPRT (`bench/sprt.py`, fastchess, pentanomial, 10+0.1, bounds [0, 5]) against main bc8c91a:
+   H1 after 594 games, 298-141-155, +94.1 ± 23.3 Elo, LLR 2.95, ptnml [13, 33, 104, 78, 69],
+   16 minutes. Candidate f5bee4e (same `src/` as the PR head; only a backlog conflict was resolved
+   after it was queued).
+
 ## Dropped
 - Tuned weights (below). Several are implausible (negative MG bishop and queen attacker weights,
   EG terms tripled), which looks like the 24 weights trading off against each other and the old

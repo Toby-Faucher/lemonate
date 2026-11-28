@@ -1,0 +1,1486 @@
+diff --git a/bench/sprt.py b/bench/sprt.py
+index 50fe80a..6051e11 100755
+--- a/bench/sprt.py
++++ b/bench/sprt.py
+@@ -508,8 +508,6 @@ def wait(args):
+     down = 0
+     while True:
+         res = status_one(args.name)
+-        if res["state"] == "unknown":  # cancelled (meta renamed) or never started
+-            sys.exit(f"{args.name}: no such match (cancelled?)")
+         if res["state"] in ("FINISHED", "FAILED"):
+             print(fmt(res))
+             sys.exit(0 if res["state"] == "FINISHED" else 1)
+diff --git a/bench/test_sprt.py b/bench/test_sprt.py
+index 4c72acc..f0e2167 100644
+--- a/bench/test_sprt.py
++++ b/bench/test_sprt.py
+@@ -126,21 +126,6 @@ class Cancel(unittest.TestCase):
+         self.assertTrue({os.getpid(), os.getppid()} <= sprt.ancestors())
+ 
+ 
+-class Wait(unittest.TestCase):
+-    def test_a_cancelled_match_ends_the_wait(self):
+-        import argparse
+-        with tempfile.TemporaryDirectory() as d:
+-            old = sprt.WORK
+-            sprt.WORK = Path(d)
+-            (Path(d) / "m.cancelled").write_text("{}")
+-            try:
+-                with self.assertRaises(SystemExit) as cm:
+-                    sprt.wait(argparse.Namespace(name="m"))
+-                self.assertIn("no such match", str(cm.exception.code))
+-            finally:
+-                sprt.WORK = old
+-
+-
+ class Names(unittest.TestCase):
+     def test_rejects_paths_and_dots(self):
+         for bad in ("../x", "a/b", "", "-x", "a b", "a;rm", ".."):
+diff --git a/docs/GUIDE.md b/docs/GUIDE.md
+index 9b7c8ae..f6c9289 100644
+--- a/docs/GUIDE.md
++++ b/docs/GUIDE.md
+@@ -368,7 +368,7 @@ The score (in centipawns, 100 ≈ one pawn) is a sum of terms:
+ |---|---|---|
+ | material and piece-square tables | `pst.rs` | each piece is worth a value, plus a bonus or penalty for the square it stands on (knights like the centre, kings like the corner early) |
+ | pawn structure | `pawn_structure.rs` | penalties for doubled, isolated and backward pawns; bonuses for passed and connected pawns |
+-| king safety | `king_safety.rs` | pawns shielding the king, and open files next to it |
++| king safety | `king_safety.rs` | pawns shielding the king, open files next to it, and how hard enemy pieces attack the squares around it (a danger score that grows with the square of the attack, after Ethereal) |
+ | mobility | `mobility.rs` | how many squares each knight, bishop, rook and queen can reach |
+ 
+ The piece-square tables and material values come from the well-known PeSTO evaluation
+@@ -415,6 +415,8 @@ The tuner does exactly this. `fit_k` first finds the best scaling constant `K`,
+ `coordinate_descent` tries +1 and -1 on each weight in turn, keeping a change if the error drops,
+ and repeats until a full sweep improves nothing. It prints new constants ready to paste into the
+ source. Everything is on CPU threads, since the evaluation is cheap.
++`--only king-attack` tunes just the king attack weights and `--step N` tries +N and -N instead of
+++1 and -1, which matters for weights in the tens and hundreds.
+ 
+ **Why it matters for what comes next:** a *neural-net* evaluation (NNUE) is the same idea with
+ tens of thousands of weights instead of a few hundred. The data pipeline (labelled positions) and
+diff --git a/readme.md b/readme.md
+index c210109..f2a537a 100644
+--- a/readme.md
++++ b/readme.md
+@@ -55,7 +55,7 @@ prints the node count and nodes per second; the node count changes only when the
+ |---|---|---|
+ | Board, move generation | `src/board`, `src/magic`, `src/bitboard` | Magic bitboards, Zobrist hashing, FEN, make/unmake |
+ | Search | `src/search` | Iterative deepening, aspiration windows, principal variation search, transposition table (also in quiescence), null move, ProbCut, reverse futility and futility pruning, late move pruning, late move reductions, the improving heuristic, singular extensions, internal iterative reduction, killers and history, quiescence with SEE, draw detection (repetition, 50-move, dead material), time management that adapts to best-move stability, Lazy SMP |
+-| Evaluation | `src/eval` | Tapered material and piece-square tables, pawn structure (cached in a pawn table), king safety, mobility, bishop pair, rooks on open files and the 7th rank, side-to-move tempo; drawn material scores 0 |
++| Evaluation | `src/eval` | Tapered material and piece-square tables, pawn structure (cached in a pawn table), king safety (pawn shield, open files and a king attack score), mobility, bishop pair, rooks on open files and the 7th rank, side-to-move tempo; drawn material scores 0 |
+ | UCI | `src/uci` | Search runs on a worker thread so `stop` works at any time |
+ | Opening book | `src/book` | Polyglot reader and hashing, used when `OwnBook` is on and `BookFile` is set |
+ | Tuner | `src/bin/tuner` | Texel tuning of the evaluation weights from a labelled EPD file |
+diff --git a/research/CATALOG.md b/research/CATALOG.md
+index 3d030c7..470b0fe 100644
+--- a/research/CATALOG.md
++++ b/research/CATALOG.md
+@@ -2,7 +2,7 @@
+ 
+ Generated by `research/scripts/catalog.sh`. Do not edit.
+ 
+-## Accepted (13)
++## Accepted (12)
+ 
+ | id | hypothesis | Elo | games | baseline | note |
+ |---|---|---|---|---|---|
+@@ -18,9 +18,8 @@ Generated by `research/scripts/catalog.sh`. Do not edit.
+ | 0041-stack-4 |  | +61.4 ± 19.8 | 801 | 9e89100d5de0 | SPRT bounds [0, 5] run with bench/sprt.py, not research/scripts/gate.sh |
+ | 0042-stack-5 |  | +75.3 ± 22.1 | 670 | 9e89100d5de0 | SPRT bounds [0, 5] run with bench/sprt.py, not research/scripts/gate.sh |
+ | 0047-ep-hash | En passant square hashed only when a capture is possible | +0.3 ± 8.2 | 4028 | d74e0d876670 | fixed-budget non-regression, stopped at 4028 games: Elo +0.3 ± 8.2, LLR 0.53 [-4, 1], ptnml [190, 434, 743, 476, 171]; accepted as a bug fix — Fixed-budget non-regression for a correctness fix: stopped by decision at about 4000 games with no SPRT verdict; no regression visible. |
+-| 0048-see-pruning-main | SEE pruning on today's main: skip losing captures in non-PV nodes at shallow depth | +25.9 ± 12.4 | 1824 | cad906d37685 | SPRT bounds [0, 5] run with bench/sprt.py, not research/scripts/gate.sh — Accepted on today's main: +25.9 ± 12.4 Elo, LLR 2.94, H1 after 1824 games (58 min on bawn). |
+ 
+-## Inconclusive (21)
++## Inconclusive (20)
+ 
+ | id | hypothesis | Elo | games | baseline | note |
+ |---|---|---|---|---|---|
+@@ -44,7 +43,6 @@ Generated by `research/scripts/catalog.sh`. Do not edit.
+ | 0038-capture-history | Capture history: order captures by a learned [piece][to][captured] score on top of MVV-LVA/SEE | -0.5 ± 8.7 | 4000 | 9e89100d5de0 | SPRT bounds [0, 5] run with bench/sprt.py, not research/scripts/gate.sh — Added a [color][attacker][to][captured] capture history, added to the MVV-LVA capture score (/64), bonused on capture cutoffs and maluses for failed captures, to try proven captures first and cut nodes. |
+ | 0040-probcut | ProbCut: in non-PV nodes at depth >= 5, a reduced search of captures at beta+margin cuts when it fails high | n/a | 2124 | 9e89100d5de0 | stopped by hand at 2124 games with no verdict — Added ProbCut (non-PV, not in check, depth >= 5): null-window capture searches at beta+200, depth-4; a fail high cuts the node, because a shallow search that clears beta by a margin predicts the full search will. |
+ | 0040-probcut-rerun |  | +14.2 ± 8.8 | 4000 | 9e89100d5de0 | SPRT bounds [0, 5] run with bench/sprt.py, not research/scripts/gate.sh |
+-| 0049-razoring-on-see | Razoring on top of SEE pruning: drop to quiescence when the static eval is far below alpha | +0.6 ± 8.0 | 4022 | 5cc156b35202 | stopped at a fixed budget of about 4000 games: no gain shown on top of SEE pruning (#78); not merged — Stopped at a fixed budget of about 4000 games with no verdict: +0.6 ± 8.0 Elo, LLR -0.57. No gain shown on top of SEE pruning (#78); not merged. |
+ 
+ ## Rejected (2)
+ 
+diff --git a/research/backlog.md b/research/backlog.md
+index 45aba94..91750cf 100644
+--- a/research/backlog.md
++++ b/research/backlog.md
+@@ -46,5 +46,4 @@ time of writing.
+ - [x] 0040-probcut: ProbCut in non-PV nodes at depth >= 5 **Result: stopped by hand at 2124 games with no verdict; re-run (0040-probcut-rerun) inconclusive, +14.2 ± 8.8 Elo, 4000 games. Merged in the 0042 stack.**
+ - [x] 0041-stack-4: 0033, 0034, 0035 and 0039 together against 9e89100 **Result: accepted, +61.4 ± 19.8 Elo, 801 games, LLR 2.96.**
+ - [x] 0042-stack-5: 0041 plus 0040 against 9e89100 **Result: accepted, +75.3 ± 22.1 Elo, 670 games, LLR 2.96. Merged (a9feec6).**
+-- [x] 0048-see-pruning-main: re-test of 0032 SEE pruning (#78) on main cad906d with the fastchess runner **Result: accepted, +25.9 ± 12.4 Elo, 1824 games, LLR 2.94. Merged (#78).**
+-- [x] 0049-razoring-on-see: re-test of 0031 razoring (#79) stacked on main + 0048 **Result: stopped at a fixed budget, +0.6 ± 8.0 Elo, 4022 games, LLR -0.57; no gain on top of SEE pruning. Not merged.**
++- [ ] 0045-king-attack: king attack term after Ethereal (attackers, zone attacks, weak squares, safe checks, quadratic MG) **SPRT queued on bawn.**
+diff --git a/research/experiments/0045-king-attack/hypothesis.md b/research/experiments/0045-king-attack/hypothesis.md
+new file mode 100644
+index 0000000..f265c03
+--- /dev/null
++++ b/research/experiments/0045-king-attack/hypothesis.md
+@@ -0,0 +1,38 @@
++# King attack: attackers, zone attacks, weak squares and safe checks (after Ethereal)
++
++## Change
++
++`king_safety.rs` scored only the pawn shield and open files next to the king. It now also scores
++how hard the enemy pieces hit the king, following Ethereal's `evaluateKings`
++(`src/evaluate.c`, github.com/AndyGrant/Ethereal at 0e47e9b, GPL-3; the idea and the starting
++values are borrowed, the code is new):
++
++1. **King zone** (Ethereal's `KingAreaMasks`): the king's square and its neighbours, one more rank
++   towards the enemy, and one more file when the king is on the a- or h-file (9 to 12 squares).
++2. **Attack maps.** While mobility walks each knight, bishop, rook and queen, it records the
++   squares it attacks (per piece type, all, attacked twice) in an `AttackInfo` per side, seeded
++   with the king's and the pawns' attacks. A piece whose attacks hit the enemy zone (minus squares
++   the enemy defends with two pawns) counts as an attacker, adds its per-type weight, and adds its
++   number of zone squares hit. No extra magic lookups: mobility already computed these sets.
++3. **Danger sum** per side, per phase, when at least two pieces attack the zone or one does and the
++   attacker has a queen: attacker weights + attack value × zone hits scaled to 9 squares + weak
++   zone squares (attacked, defended at most once and only by queen or king) + a no-queen term +
++   safe checks per piece type (a checking square not occupied by the attacker, undefended or weak
++   and attacked twice) + a constant.
++4. **Non-linear score.** Middlegame penalty `-s * max(s, 0) / 720` (quadratic), endgame
++   `-max(s, 0) / 20`, added to the king-safety mg/eg sums before tapering.
++
++The 24 weights live in `EvalWeights` (last in `to_vec`, at `KING_ATTACK_RANGE`), so the tuner
++reaches them; `tuner --only king-attack --step N` tunes just those.
++
++## Mechanism
++
++A shelter-and-files term cannot see an attack building: three pieces aimed at the king score the
++same as none. Search finds the mate only once it is within the horizon, so the engine walks into
++attacks and misses its own. The danger score grows faster than linearly with the number and kind
++of attackers, which is how attacks behave: one attacker is rarely dangerous, three usually are.
++
++## Expected Elo
++
+++15 to +40 Elo at 10+0.1. King danger is one of the larger hand-crafted eval terms in engines of
++this kind; the cost is about 6% time per node.
+diff --git a/research/experiments/0045-king-attack/trace.md b/research/experiments/0045-king-attack/trace.md
+new file mode 100644
+index 0000000..61891f9
+--- /dev/null
++++ b/research/experiments/0045-king-attack/trace.md
+@@ -0,0 +1,35 @@
++## Summary
++Added an Ethereal-style king attack term (attackers, zone attacks, weak squares, safe checks,
++quadratic MG penalty) to `king_safety.rs`, with its 24 weights in `EvalWeights`. Ethereal's
++published values are kept; a Texel run on them lowered the error a little but scored lower on STS.
++
++## Tried
++1. `AttackInfo` per side, filled inside the mobility loops (no extra attack lookups), seeded with
++   king and pawn attacks; `KING_ZONE` table as Ethereal's `KingAreaMasks`; `king_danger` as
++   Ethereal's `evaluateKings` minus its pawn-king (shelter/storm) part, which here stays the
++   existing linear shield and open-file terms.
++2. Tests: zone shape, attack maps, the gate (two attackers, or one plus a queen), danger growing
++   with attackers, the evaluator path, and two attacked positions added to the colour-symmetry test.
++3. Speed (`bench.py check` vs d74e0d8, bawn, load ~40 with an SPRT running): +6.66% CPU time per
++   node. Seeding both sides' maps in one pass: +5.96%. Skipping slider check lookups the attacker
++   cannot use: +6.23% (noise; kept). Accepted as the cost of the term.
++4. STS, 100 000 nodes, full suite: main d74e0d8 596/1500 solved, 7838 points; this branch
++   (Ethereal values) 657/1500, 8385 points (+61 solved, +547 points).
++5. Tuning: `tuner data/quiet-labeled.v7.epd 40 --only king-attack --step 4` (zurichess
++   quiet-labeled v7, 1 428 000 positions; 4 threads on cores 16-19, about 90 minutes).
++   K = 0.738; error 0.085451 after sweep 1, 0.085223 after sweep 40, still falling slowly.
++   STS with the tuned values: 654/1500, 8341 points, below Ethereal's values, so they were dropped.
++
++## Dropped
++- Tuned weights (below). Several are implausible (negative MG bishop and queen attacker weights,
++  EG terms tripled), which looks like the 24 weights trading off against each other and the old
++  PeSTO-based terms on a dataset from another engine's games:
++  attacker MG [60, -24, 80, -38], EG [157, 75, -40, 142]; attack value 41/138; weak squares 34/109;
++  no queen -365/-351; safe checks MG [144, 103, 114, 41], EG [229, 211, 66, 243]; adjust -2/78.
++- Ethereal's pawn-king safety inside the danger sum, its `KingDefenders` term, and its slider
++  x-rays (bishops through bishops, rooks through rooks): left for later experiments.
++
++## Surprises
++- The first tuner run used a stale binary (`cargo test` does not rebuild `target/release/tuner`)
++  and tuned all 958 weights; it was killed and rerun.
++- None of the pinned eval values in the tests changed: those positions never pass the gate.
+diff --git a/research/experiments/0048-see-pruning-main/baseline_commit b/research/experiments/0048-see-pruning-main/baseline_commit
+deleted file mode 100644
+index ea983dd..0000000
+--- a/research/experiments/0048-see-pruning-main/baseline_commit
++++ /dev/null
+@@ -1 +0,0 @@
+-cad906d3768505fccea80d662a7ffa33b3a4b1e8
+diff --git a/research/experiments/0048-see-pruning-main/games.pgn.xz b/research/experiments/0048-see-pruning-main/games.pgn.xz
+deleted file mode 100644
+index 3f054c9..0000000
+Binary files a/research/experiments/0048-see-pruning-main/games.pgn.xz and /dev/null differ
+diff --git a/research/experiments/0048-see-pruning-main/hypothesis.md b/research/experiments/0048-see-pruning-main/hypothesis.md
+deleted file mode 100644
+index cbf0291..0000000
+--- a/research/experiments/0048-see-pruning-main/hypothesis.md
++++ /dev/null
+@@ -1,9 +0,0 @@
+-# SEE pruning on today's main: skip losing captures in non-PV nodes at shallow depth
+-
+-Re-test of #78 (experiment 0032, first tried as 0023) on main cad906d with the fastchess runner. In
+-a non-PV node not in check, at depth <= 5, a capture after the first move whose static exchange
+-score is below -75 * depth is skipped. Earlier: 0023 +11.6 ± 8.9 at the 4000-game cap
+-(inconclusive), 0032 +21.3 ± 11.0 H1 on main 9e89100. Main has gained singular extensions, ProbCut,
+-the eval cache and the en passant hash fix since, so the gain may have changed.
+-
+-Bounds: [0, 5], logistic Elo, pentanomial.
+diff --git a/research/experiments/0048-see-pruning-main/patch.diff b/research/experiments/0048-see-pruning-main/patch.diff
+deleted file mode 100644
+index a8c1bb0..0000000
+--- a/research/experiments/0048-see-pruning-main/patch.diff
++++ /dev/null
+@@ -1,46 +0,0 @@
+-diff --git a/src/search/mod.rs b/src/search/mod.rs
+-index cac09bd..34a9c73 100644
+---- a/src/search/mod.rs
+-+++ b/src/search/mod.rs
+-@@ -35,7 +35,7 @@ mod transposition;
+- 
+- pub use history::HistoryTable;
+- pub use killer_moves::KillerMoveTable;
+--pub use move_ordering::{is_good_capture, order_captures_into, MoveOrderer, ScoredMove, MAX_MOVES};
+-+pub use move_ordering::{is_good_capture, see, order_captures_into, MoveOrderer, ScoredMove, MAX_MOVES};
+- pub use smp::{parallel_search, MAX_THREADS};
+- pub use time_manager::{InfoSink, SearchLimits, TimeControl, TimeManager};
+- pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTable};
+-@@ -121,6 +121,12 @@ pub const LMP_BASE: usize = 3;
+- /// Marks a ply whose static eval is unusable (side to move in check).
+- const NO_EVAL: i32 = i32::MIN;
+- 
+-+/// SEE pruning: deepest node at which losing captures are skipped.
+-+pub const SEE_PRUNE_MAX_DEPTH: i32 = 5;
+-+
+-+/// SEE pruning: a capture is skipped when its exchange value is below `-SEE_PRUNE_MARGIN * depth`.
+-+pub const SEE_PRUNE_MARGIN: i32 = 75;
+-+
+- /// Aspiration window initial size.
+- pub const ASPIRATION_WINDOW: i32 = 50;
+- 
+-@@ -912,6 +918,19 @@ impl SearchEngine {
+-             let is_capture = mv.captured.is_some();
+-             let is_tactical = self.is_tactical(&mv);
+- 
+-+            // SEE pruning: a capture that loses material by more than a depth-scaled margin
+-+            // is not worth searching in a non-PV node. The first move is always searched.
+-+            if !is_pv
+-+                && !in_check
+-+                && is_capture
+-+                && move_count > 1
+-+                && depth <= SEE_PRUNE_MAX_DEPTH
+-+                && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
+-+                && see(board, &mv) < -SEE_PRUNE_MARGIN * depth
+-+            {
+-+                continue;
+-+            }
+-+
+-             // Make the move (unchecked: it comes from this position's
+-             // legal set, already validated during generation).
+-             let undo = board.do_move(mv);
+diff --git a/research/experiments/0048-see-pruning-main/result.json b/research/experiments/0048-see-pruning-main/result.json
+deleted file mode 100644
+index f24e010..0000000
+--- a/research/experiments/0048-see-pruning-main/result.json
++++ /dev/null
+@@ -1,42 +0,0 @@
+-{
+-  "baseline_commit": "cad906d3768505fccea80d662a7ffa33b3a4b1e8",
+-  "candidate_commit": "5cc156b352022bfde15375cc68d02a8f2a403d50",
+-  "config_hash": "bench-sprt",
+-  "gate": {
+-    "preflight": "skipped",
+-    "build": "pass",
+-    "test": "skipped",
+-    "perft": "skipped",
+-    "sprt": "pass"
+-  },
+-  "sprt": {
+-    "games": 1824,
+-    "wins": 639,
+-    "losses": 503,
+-    "draws": 682,
+-    "elo": 25.95,
+-    "elo_err": 12.36,
+-    "llr": 2.94,
+-    "verdict": "H1",
+-    "penta": [
+-      60,
+-      193,
+-      321,
+-      227,
+-      111
+-    ],
+-    "nelo": 33.61,
+-    "nelo_err": 15.94,
+-    "wall_s": 3476,
+-    "tool": "fastchess",
+-    "model": "logistic",
+-    "tc": "10+0.1",
+-    "bounds": [
+-      0,
+-      5
+-    ],
+-    "game_cap": 16000
+-  },
+-  "status": "accepted",
+-  "reason": "SPRT bounds [0, 5] run with bench/sprt.py, not research/scripts/gate.sh"
+-}
+diff --git a/research/experiments/0048-see-pruning-main/sprt.json b/research/experiments/0048-see-pruning-main/sprt.json
+deleted file mode 100644
+index fb86e9a..0000000
+--- a/research/experiments/0048-see-pruning-main/sprt.json
++++ /dev/null
+@@ -1,28 +0,0 @@
+-{
+-  "games": 1824,
+-  "wins": 639,
+-  "losses": 503,
+-  "draws": 682,
+-  "elo": 25.95,
+-  "elo_err": 12.36,
+-  "llr": 2.94,
+-  "verdict": "H1",
+-  "penta": [
+-    60,
+-    193,
+-    321,
+-    227,
+-    111
+-  ],
+-  "nelo": 33.61,
+-  "nelo_err": 15.94,
+-  "wall_s": 3476,
+-  "tool": "fastchess",
+-  "model": "logistic",
+-  "tc": "10+0.1",
+-  "bounds": [
+-    0,
+-    5
+-  ],
+-  "game_cap": 16000
+-}
+diff --git a/research/experiments/0048-see-pruning-main/trace.md b/research/experiments/0048-see-pruning-main/trace.md
+deleted file mode 100644
+index 213ba94..0000000
+--- a/research/experiments/0048-see-pruning-main/trace.md
++++ /dev/null
+@@ -1,21 +0,0 @@
+-# Trace
+-
+-## Summary
+-
+-Accepted on today's main: +25.9 ± 12.4 Elo, LLR 2.94, H1 after 1824 games (58 min on bawn).
+-
+-## Match
+-
+-- `bench/sprt.py start 0048-see-pruning-main origin/main 5cc156b` (fastchess 1.8.3, pentanomial, logistic, 10+0.1, UHO book, 16 concurrent games on bawn): cad906d → 5cc156b.
+-- 1824 games: 639 W, 503 L, 682 D; Elo +25.9 ± 12.4 (normalized +33.6 ± 15.9); LLR 2.94 of ±2.94; ptnml [60, 193, 321, 227, 111].
+-- `games.pgn.xz`: every game of the match.
+-- An earlier start on d74e0d8 was stopped after 5 minutes when #91 (en passant hash) merged, so the match measures today's main.
+-
+-## Speed
+-
+-- `bench.py check` vs cad906d: CPU time per node +1.7% (REGRESS at the 1% tolerance), nodes to depth 12 -7.9%, time to depth -6.6%. The cost is the SEE call on each shallow capture; the tree it saves is larger. Pushed with `LEMONATE_BENCH=skip`.
+-
+-## Tests
+-
+-- 255 unit, 30 UCI, 9 perft, 14 tuner, STS: pass. clippy `--all-targets -D warnings`: clean.
+-- The UCI `go nodes 5000` test failed on the rebased branch (5003 nodes); main overshot too, by luck under 5000. Fixed on main in #101 first.
+diff --git a/research/experiments/0049-razoring-on-see/baseline_commit b/research/experiments/0049-razoring-on-see/baseline_commit
+deleted file mode 100644
+index f1475c8..0000000
+--- a/research/experiments/0049-razoring-on-see/baseline_commit
++++ /dev/null
+@@ -1 +0,0 @@
+-5cc156b352022bfde15375cc68d02a8f2a403d50
+diff --git a/research/experiments/0049-razoring-on-see/games.pgn.xz b/research/experiments/0049-razoring-on-see/games.pgn.xz
+deleted file mode 100644
+index 667fe61..0000000
+Binary files a/research/experiments/0049-razoring-on-see/games.pgn.xz and /dev/null differ
+diff --git a/research/experiments/0049-razoring-on-see/hypothesis.md b/research/experiments/0049-razoring-on-see/hypothesis.md
+deleted file mode 100644
+index fc3891b..0000000
+--- a/research/experiments/0049-razoring-on-see/hypothesis.md
++++ /dev/null
+@@ -1,10 +0,0 @@
+-# Razoring on top of SEE pruning: drop to quiescence when the static eval is far below alpha
+-
+-Re-test of #79 (experiment 0031, first tried as 0025) stacked on SEE pruning (#78, 0048), the way
+-0041/0042 stacked their parts: the base is main cad906d + #78 (5cc156b), the candidate adds the
+-razoring commit (merge d8d7585). In a non-PV node not in check at depth <= 3, when the static eval
+-plus 250 * depth is at or below alpha, a null-window quiescence search decides: if even the
+-captures cannot reach alpha, the node returns. Earlier: 0025 +13.6 ± 9.0 at the 4000-game cap
+-(inconclusive), 0031 +19.3 ± 10.5 H1 on main 9e89100, neither with SEE pruning in.
+-
+-Bounds: [0, 5], logistic Elo, pentanomial.
+diff --git a/research/experiments/0049-razoring-on-see/patch.diff b/research/experiments/0049-razoring-on-see/patch.diff
+deleted file mode 100644
+index 39486e4..0000000
+--- a/research/experiments/0049-razoring-on-see/patch.diff
++++ /dev/null
+@@ -1,38 +0,0 @@
+-diff --git a/src/search/mod.rs b/src/search/mod.rs
+-index 34a9c73..d79f5c4 100644
+---- a/src/search/mod.rs
+-+++ b/src/search/mod.rs
+-@@ -127,6 +127,12 @@ pub const SEE_PRUNE_MAX_DEPTH: i32 = 5;
+- /// SEE pruning: a capture is skipped when its exchange value is below `-SEE_PRUNE_MARGIN * depth`.
+- pub const SEE_PRUNE_MARGIN: i32 = 75;
+- 
+-+/// Razoring: deepest node at which a hopeless static eval drops straight into quiescence.
+-+pub const RAZOR_MAX_DEPTH: i32 = 3;
+-+
+-+/// Razoring: margin per depth below alpha.
+-+pub const RAZOR_MARGIN: i32 = 250;
+-+
+- /// Aspiration window initial size.
+- pub const ASPIRATION_WINDOW: i32 = 50;
+- 
+-@@ -800,6 +806,20 @@ impl SearchEngine {
+-             depth -= 1;
+-         }
+- 
+-+        // Razoring: far below alpha at shallow depth, so check with quiescence and give up the
+-+        // full search if even the captures cannot get back up to alpha.
+-+        if !is_pv
+-+            && !in_check
+-+            && depth <= RAZOR_MAX_DEPTH
+-+            && alpha.abs() < MATE_SCORE - MAX_DEPTH as i32
+-+            && static_eval + RAZOR_MARGIN * depth <= alpha
+-+        {
+-+            let q = self.quiescence(board, alpha, alpha + 1, ply);
+-+            if q <= alpha {
+-+                return q;
+-+            }
+-+        }
+-+
+-         // Null move pruning
+-         if !is_pv
+-             && excluded.is_none()
+diff --git a/research/experiments/0049-razoring-on-see/result.json b/research/experiments/0049-razoring-on-see/result.json
+deleted file mode 100644
+index e8fbb1c..0000000
+--- a/research/experiments/0049-razoring-on-see/result.json
++++ /dev/null
+@@ -1,42 +0,0 @@
+-{
+-  "baseline_commit": "5cc156b352022bfde15375cc68d02a8f2a403d50",
+-  "candidate_commit": "d8d7585af915e0cc024823aff94ab6b9bce27a7b",
+-  "config_hash": "bench-sprt",
+-  "gate": {
+-    "preflight": "skipped",
+-    "build": "pass",
+-    "test": "skipped",
+-    "perft": "skipped",
+-    "sprt": "fail"
+-  },
+-  "sprt": {
+-    "games": 4022,
+-    "wins": 1262,
+-    "losses": 1255,
+-    "draws": 1505,
+-    "elo": 0.6,
+-    "elo_err": 7.96,
+-    "llr": -0.57,
+-    "verdict": "inconclusive",
+-    "penta": [
+-      149,
+-      479,
+-      775,
+-      432,
+-      176
+-    ],
+-    "nelo": 0.82,
+-    "nelo_err": 10.74,
+-    "wall_s": 7603,
+-    "tool": "fastchess",
+-    "model": "logistic",
+-    "tc": "10+0.1",
+-    "bounds": [
+-      0,
+-      5
+-    ],
+-    "game_cap": 16000
+-  },
+-  "status": "inconclusive",
+-  "reason": "stopped at a fixed budget of about 4000 games: no gain shown on top of SEE pruning (#78); not merged"
+-}
+diff --git a/research/experiments/0049-razoring-on-see/sprt.json b/research/experiments/0049-razoring-on-see/sprt.json
+deleted file mode 100644
+index e43da6b..0000000
+--- a/research/experiments/0049-razoring-on-see/sprt.json
++++ /dev/null
+@@ -1,28 +0,0 @@
+-{
+-  "games": 4022,
+-  "wins": 1262,
+-  "losses": 1255,
+-  "draws": 1505,
+-  "elo": 0.6,
+-  "elo_err": 7.96,
+-  "llr": -0.57,
+-  "verdict": "inconclusive",
+-  "penta": [
+-    149,
+-    479,
+-    775,
+-    432,
+-    176
+-  ],
+-  "nelo": 0.82,
+-  "nelo_err": 10.74,
+-  "wall_s": 7603,
+-  "tool": "fastchess",
+-  "model": "logistic",
+-  "tc": "10+0.1",
+-  "bounds": [
+-    0,
+-    5
+-  ],
+-  "game_cap": 16000
+-}
+diff --git a/research/experiments/0049-razoring-on-see/trace.md b/research/experiments/0049-razoring-on-see/trace.md
+deleted file mode 100644
+index 849451a..0000000
+--- a/research/experiments/0049-razoring-on-see/trace.md
++++ /dev/null
+@@ -1,20 +0,0 @@
+-# Trace
+-
+-## Summary
+-
+-Stopped at a fixed budget of about 4000 games with no verdict: +0.6 ± 8.0 Elo, LLR -0.57. No gain shown on top of SEE pruning (#78); not merged.
+-
+-## Match
+-
+-- `bench/sprt.py start 0049-razoring-on-see 5cc156b d8d7585` (fastchess 1.8.3, pentanomial, logistic, 10+0.1, UHO book, 16 concurrent games on bawn).
+-- Stopped at 4022 games after 2h07m: 1262 W, 1255 L, 1505 D; Elo +0.6 ± 8.0 (normalized +0.8 ± 10.7); LLR -0.57 of ±2.94; ptnml [149, 479, 775, 432, 176].
+-- The 95% interval (-7.4 .. +8.6) leaves a small gain possible, but the +19 measured alone on the older main is out of reach. The two prune overlapping nodes (shallow, non-PV, hopeless), so most of razoring's gain seems already taken by SEE pruning, ProbCut and the rest of today's search. The decision was to stop at this budget and give the lock to the next experiments rather than spend the 16000-game cap.
+-- `games.pgn.xz`: every game of the match.
+-
+-## Speed
+-
+-- `bench.py check` of #79 alone vs cad906d: CPU time per node -7.6% (PASS), nodes to depth 12 -8.0%, time to depth -13.9%.
+-
+-## Tests
+-
+-- Stack and #79 alone: 255 unit, 30 UCI, 9 perft, 14 tuner, STS pass; clippy `--all-targets -D warnings` clean.
+diff --git a/src/bin/tuner/main.rs b/src/bin/tuner/main.rs
+index 63b29d9..4e44276 100644
+--- a/src/bin/tuner/main.rs
++++ b/src/bin/tuner/main.rs
+@@ -3,19 +3,43 @@ mod optimizer;
+ 
+ use dataset::load_dataset;
+ use lemonate::EvalWeights;
+-use optimizer::{coordinate_descent, fit_k, format_weights};
++use optimizer::{coordinate_descent_range, fit_k, format_weights};
+ 
+ fn main() {
+-    let args: Vec<String> = std::env::args().collect();
+-    if args.len() < 2 {
+-        eprintln!("usage: tuner <dataset.epd> [max_sweeps]");
++    let mut positional = Vec::new();
++    let mut only: Option<String> = None;
++    let mut step = 1;
++    let mut args = std::env::args().skip(1);
++    while let Some(arg) = args.next() {
++        match arg.as_str() {
++            "--only" => only = Some(args.next().expect("--only needs a group name")),
++            "--step" => {
++                step = args
++                    .next()
++                    .and_then(|s| s.parse().ok())
++                    .filter(|&s: &i32| s > 0)
++                    .expect("--step needs a positive integer")
++            }
++            _ => positional.push(arg),
++        }
++    }
++    if positional.is_empty() {
++        eprintln!("usage: tuner <dataset.epd> [max_sweeps] [--only king-attack] [--step N]");
+         std::process::exit(1);
+     }
+-    let dataset_path = &args[1];
+-    let max_sweeps: usize = args
+-        .get(2)
++    let dataset_path = &positional[0];
++    let max_sweeps: usize = positional
++        .get(1)
+         .map(|s| s.parse().expect("max_sweeps must be a non-negative integer"))
+         .unwrap_or(50);
++    let range = match only.as_deref() {
++        None => 0..lemonate::WEIGHT_COUNT,
++        Some("king-attack") => lemonate::KING_ATTACK_RANGE,
++        Some(other) => {
++            eprintln!("unknown --only group {other:?}; known: king-attack");
++            std::process::exit(1);
++        }
++    };
+ 
+     eprintln!("loading dataset from {dataset_path}...");
+     let positions = load_dataset(dataset_path);
+@@ -29,9 +53,11 @@ fn main() {
+     let k = fit_k(&positions, &EvalWeights::DEFAULT);
+     eprintln!("K = {k:.4}");
+ 
+-    eprintln!("running coordinate descent (max {max_sweeps} sweeps)...");
++    eprintln!(
++        "running coordinate descent on weights {range:?}, step {step} (max {max_sweeps} sweeps)..."
++    );
+     let (tuned, final_error) =
+-        coordinate_descent(&positions, &EvalWeights::DEFAULT, k, max_sweeps);
++        coordinate_descent_range(&positions, &EvalWeights::DEFAULT, k, max_sweeps, range, step);
+     eprintln!("final error: {final_error:.6}");
+ 
+     eprintln!("\n--- paste the following into pst.rs / pawn_structure.rs / king_safety.rs / mobility.rs ---\n");
+@@ -41,6 +67,7 @@ fn main() {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use optimizer::coordinate_descent;
+     use dataset::LabeledPosition;
+     use lemonate::Board;
+ 
+@@ -78,7 +105,7 @@ mod tests {
+         let output = format_weights(&tuned);
+         assert!(output.contains("MG_PAWN_TABLE"));
+         assert!(output.contains("QUEEN_MOBILITY_EG"));
+-        assert_eq!(output.lines().count(), 40);
++        assert_eq!(output.lines().count(), 52);
+     }
+ 
+     #[test]
+diff --git a/src/bin/tuner/optimizer.rs b/src/bin/tuner/optimizer.rs
+index 9e0fcd8..436bd77 100644
+--- a/src/bin/tuner/optimizer.rs
++++ b/src/bin/tuner/optimizer.rs
+@@ -69,6 +69,19 @@ pub fn format_weights(weights: &EvalWeights) -> String {
+     out.push_str(&format_scalar("BISHOP_PAIR_MG", weights.bishop_pair_mg));
+     out.push_str(&format_scalar("BISHOP_PAIR_EG", weights.bishop_pair_eg));
+ 
++    out.push_str(&format_array("KING_ATTACKER_WEIGHT_MG", &weights.king_attacker_weight_mg));
++    out.push_str(&format_array("KING_ATTACKER_WEIGHT_EG", &weights.king_attacker_weight_eg));
++    out.push_str(&format_scalar("KING_ATTACK_VALUE_MG", weights.king_attack_value_mg));
++    out.push_str(&format_scalar("KING_ATTACK_VALUE_EG", weights.king_attack_value_eg));
++    out.push_str(&format_scalar("KING_WEAK_SQUARES_MG", weights.king_weak_squares_mg));
++    out.push_str(&format_scalar("KING_WEAK_SQUARES_EG", weights.king_weak_squares_eg));
++    out.push_str(&format_scalar("KING_NO_ENEMY_QUEEN_MG", weights.king_no_enemy_queen_mg));
++    out.push_str(&format_scalar("KING_NO_ENEMY_QUEEN_EG", weights.king_no_enemy_queen_eg));
++    out.push_str(&format_array("KING_SAFE_CHECK_MG", &weights.king_safe_check_mg));
++    out.push_str(&format_array("KING_SAFE_CHECK_EG", &weights.king_safe_check_eg));
++    out.push_str(&format_scalar("KING_SAFETY_ADJUST_MG", weights.king_safety_adjust_mg));
++    out.push_str(&format_scalar("KING_SAFETY_ADJUST_EG", weights.king_safety_adjust_eg));
++
+     out
+ }
+ 
+@@ -173,11 +186,25 @@ pub fn fit_k(positions: &[LabeledPosition], weights: &EvalWeights) -> f64 {
+ /// then -1, keeping whichever (if any) reduces the dataset's mean
+ /// squared error. Repeats full sweeps over every parameter until a
+ /// sweep makes no improvement, or `max_sweeps` is reached.
++#[cfg(test)]
+ pub fn coordinate_descent(
+     positions: &[LabeledPosition],
+     initial: &EvalWeights,
+     k: f64,
+     max_sweeps: usize,
++) -> (EvalWeights, f64) {
++    coordinate_descent_range(positions, initial, k, max_sweeps, 0..lemonate::WEIGHT_COUNT, 1)
++}
++
++/// [`coordinate_descent`] over only the parameters at `range` in `EvalWeights::to_vec`,
++/// trying `+step` and `-step` on each.
++pub fn coordinate_descent_range(
++    positions: &[LabeledPosition],
++    initial: &EvalWeights,
++    k: f64,
++    max_sweeps: usize,
++    range: std::ops::Range<usize>,
++    step: i32,
+ ) -> (EvalWeights, f64) {
+     let mut params = initial.to_vec();
+     let mut best_error = mean_squared_error(positions, &EvalWeights::from_vec(&params), k);
+@@ -185,10 +212,10 @@ pub fn coordinate_descent(
+     for sweep in 0..max_sweeps {
+         let mut improved_this_sweep = false;
+ 
+-        for i in 0..params.len() {
++        for i in range.clone() {
+             let original = params[i];
+ 
+-            params[i] = original + 1;
++            params[i] = original + step;
+             let mut error = mean_squared_error(positions, &EvalWeights::from_vec(&params), k);
+             if error < best_error {
+                 best_error = error;
+@@ -196,7 +223,7 @@ pub fn coordinate_descent(
+                 continue;
+             }
+ 
+-            params[i] = original - 1;
++            params[i] = original - step;
+             error = mean_squared_error(positions, &EvalWeights::from_vec(&params), k);
+             if error < best_error {
+                 best_error = error;
+@@ -325,6 +352,25 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn range_descent_leaves_other_weights_alone() {
++        let positions: Vec<_> = (0..6)
++            .map(|i| LabeledPosition {
++                board: Board::from_fen("6k1/5ppp/8/6NQ/8/8/5PPP/6K1 w - - 0 1").unwrap(),
++                result: if i % 2 == 0 { 0.0 } else { 0.5 },
++            })
++            .collect();
++        let range = lemonate::KING_ATTACK_RANGE;
++        let (tuned, _) =
++            coordinate_descent_range(&positions, &EvalWeights::DEFAULT, 1.0, 2, range.clone(), 4);
++        let (a, b) = (tuned.to_vec(), EvalWeights::DEFAULT.to_vec());
++        for i in 0..a.len() {
++            if !range.contains(&i) {
++                assert_eq!(a[i], b[i], "weight {i} outside the range moved");
++            }
++        }
++    }
++
+     #[test]
+     fn format_weights_contains_all_const_names() {
+         let output = format_weights(&EvalWeights::DEFAULT);
+@@ -345,9 +391,10 @@ mod tests {
+     #[test]
+     fn format_weights_has_expected_line_count() {
+         // 12 PST arrays + 10 pawn-structure consts + 8 king-safety
+-        // scalars + 8 mobility arrays + 2 bishop-pair scalars = 40 lines.
++        // scalars + 8 mobility arrays + 2 bishop-pair scalars
++        // + 12 king-attack lines = 52 lines.
+         let output = format_weights(&EvalWeights::DEFAULT);
+-        assert_eq!(output.lines().count(), 40);
++        assert_eq!(output.lines().count(), 52);
+     }
+ 
+     #[test]
+diff --git a/src/eval/king_safety.rs b/src/eval/king_safety.rs
+index 0d82374..bc8a9d7 100644
+--- a/src/eval/king_safety.rs
++++ b/src/eval/king_safety.rs
+@@ -1,5 +1,6 @@
+-use crate::bitboard::{Bitboard, ADJACENT_FILES, FILES};
+-use crate::types::{Color, Square};
++use crate::bitboard::{Bitboard, ADJACENT_FILES, FILES, FILE_A, FILE_H};
++use crate::magic::ATTACK_TABLE;
++use crate::types::{Color, PieceType, Square};
+ use crate::Board;
+ 
+ use super::phase::GamePhase;
+@@ -16,6 +17,144 @@ pub const OPEN_FILE_NEAR_KING_EG: i32 = -5;
+ pub const SEMI_OPEN_FILE_NEAR_KING_MG: i32 = -10;
+ pub const SEMI_OPEN_FILE_NEAR_KING_EG: i32 = -2;
+ 
++// King attack ("king danger"), after Ethereal's evaluateKings (src/evaluate.c, GPL-3,
++// github.com/AndyGrant/Ethereal at 0e47e9b). Starting values are Ethereal's published
++// Safety* terms. The danger sum `s` is per phase; the penalty is -s*max(s,0)/720 in the
++// middlegame (quadratic) and -max(s,0)/20 in the endgame.
++
++/// Added to the danger sum once per enemy piece that hits the king zone: knight, bishop,
++/// rook, queen.
++pub const KING_ATTACKER_WEIGHT_MG: [i32; 4] = [48, 24, 36, 30];
++pub const KING_ATTACKER_WEIGHT_EG: [i32; 4] = [41, 35, 8, 6];
++/// Per enemy attack on the zone, scaled to a 9-square zone.
++pub const KING_ATTACK_VALUE_MG: i32 = 45;
++pub const KING_ATTACK_VALUE_EG: i32 = 34;
++/// Per weak zone square: attacked by the enemy, defended at most once and only by queen or king.
++pub const KING_WEAK_SQUARES_MG: i32 = 42;
++pub const KING_WEAK_SQUARES_EG: i32 = 41;
++/// When the attacker has no queen.
++pub const KING_NO_ENEMY_QUEEN_MG: i32 = -237;
++pub const KING_NO_ENEMY_QUEEN_EG: i32 = -259;
++/// Per safe checking square: knight, bishop, rook, queen.
++pub const KING_SAFE_CHECK_MG: [i32; 4] = [112, 59, 90, 93];
++pub const KING_SAFE_CHECK_EG: [i32; 4] = [117, 59, 98, 83];
++/// Constant offset of the danger sum.
++pub const KING_SAFETY_ADJUST_MG: i32 = -74;
++pub const KING_SAFETY_ADJUST_EG: i32 = -26;
++
++const fn king_attacks_u64(sq: usize) -> u64 {
++    let b = 1u64 << sq;
++    let not_a = !FILE_A.0;
++    let not_h = !FILE_H.0;
++    (b << 8) | (b >> 8) | (((b << 1) | (b << 9) | (b >> 7)) & not_a) | (((b >> 1) | (b >> 9) | (b << 7)) & not_h)
++}
++
++/// The king zone, as Ethereal's `KingAreaMasks`: the king's square and its neighbours, one
++/// more rank towards the enemy, and one more file when the king is on the a- or h-file.
++const KING_ZONE: [[Bitboard; 64]; 2] = {
++    let mut t = [[Bitboard(0); 64]; 2];
++    let mut sq = 0;
++    while sq < 64 {
++        let k = king_attacks_u64(sq);
++        let base = k | (1u64 << sq);
++        let mut w = base | (k << 8);
++        let mut b = base | (k >> 8);
++        if sq % 8 == 0 {
++            w |= w << 1;
++            b |= b << 1;
++        }
++        if sq % 8 == 7 {
++            w |= w >> 1;
++            b |= b >> 1;
++        }
++        t[0][sq] = Bitboard(w);
++        t[1][sq] = Bitboard(b);
++        sq += 1;
++    }
++    t
++};
++
++/// Pawn attacks of `color`: (squares attacked, squares attacked by two pawns).
++fn pawn_attacks(pawns: Bitboard, color: Color) -> (Bitboard, Bitboard) {
++    let (west, east) = match color {
++        Color::White => ((pawns.0 << 7) & !FILE_H.0, (pawns.0 << 9) & !FILE_A.0),
++        Color::Black => ((pawns.0 >> 9) & !FILE_H.0, (pawns.0 >> 7) & !FILE_A.0),
++    };
++    (Bitboard(west | east), Bitboard(west & east))
++}
++
++fn king_square(board: &Board, color: Color) -> Square {
++    Square::from_index(board.piece_bitboard(color, PieceType::King).0.trailing_zeros() as usize)
++}
++
++/// What one side attacks, filled while mobility walks its pieces, and how hard it hits the
++/// enemy king zone (Ethereal's `attacked`, `attackedBy2`, `attackedBy` and `kingAttack*`).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct AttackInfo {
++    /// Squares this side attacks.
++    pub all: Bitboard,
++    /// Squares this side attacks at least twice.
++    pub twice: Bitboard,
++    /// Squares attacked per piece type (indexed by `PieceType as usize`).
++    pub by: [Bitboard; 6],
++    /// The enemy king zone minus squares the enemy defends with two pawns.
++    target_zone: Bitboard,
++    /// Pieces (not pawns) that hit `target_zone`.
++    pub zone_attackers: i32,
++    /// Attacks on the enemy king zone, counted per piece and square.
++    pub zone_attacks: i32,
++    pub attacker_weight_mg: i32,
++    pub attacker_weight_eg: i32,
++}
++
++impl AttackInfo {
++    /// Both sides' maps (`[white, black]`), seeded with the kings' and pawns' attacks; pieces
++    /// are added by `add_piece`.
++    pub fn pair(board: &Board) -> [Self; 2] {
++        let kings = [king_square(board, Color::White), king_square(board, Color::Black)];
++        let pawns = [
++            pawn_attacks(board.piece_bitboard(Color::White, PieceType::Pawn), Color::White),
++            pawn_attacks(board.piece_bitboard(Color::Black, PieceType::Pawn), Color::Black),
++        ];
++        let seed = |us: usize| {
++            let them = 1 - us;
++            let king = ATTACK_TABLE.king_attacks(kings[us]);
++            let (pawn, _) = pawns[us];
++            let zone = KING_ZONE[them][kings[them].index()];
++            let mut by = [Bitboard(0); 6];
++            by[PieceType::Pawn as usize] = pawn;
++            by[PieceType::King as usize] = king;
++            Self {
++                all: king | pawn,
++                twice: king & pawn,
++                by,
++                target_zone: zone & !pawns[them].1,
++                zone_attackers: 0,
++                zone_attacks: (pawn & zone).count_pieces() as i32,
++                attacker_weight_mg: 0,
++                attacker_weight_eg: 0,
++            }
++        };
++        [seed(0), seed(1)]
++    }
++
++    /// Records one knight, bishop, rook or queen and the squares it attacks.
++    #[inline]
++    pub fn add_piece(&mut self, piece: PieceType, attacks: Bitboard, weights: &super::EvalWeights) {
++        self.twice |= self.all & attacks;
++        self.all |= attacks;
++        self.by[piece as usize] |= attacks;
++        let hits = attacks & self.target_zone;
++        if hits.is_not_empty() {
++            let i = piece as usize - 1;
++            self.zone_attacks += hits.count_pieces() as i32;
++            self.zone_attackers += 1;
++            self.attacker_weight_mg += weights.king_attacker_weight_mg[i];
++            self.attacker_weight_eg += weights.king_attacker_weight_eg[i];
++        }
++    }
++}
++
+ pub struct KingSafetyEval {
+     phase: GamePhase,
+ }
+@@ -42,8 +181,27 @@ impl KingSafetyEval {
+         phase: i32,
+         weights: &super::EvalWeights,
+     ) -> i32 {
+-        let (w_mg, w_eg) = self.evaluate_king_with_weights(board, Color::White, weights);
+-        let (b_mg, b_eg) = self.evaluate_king_with_weights(board, Color::Black, weights);
++        let attacks = super::MobilityEval::new().attack_infos(board, weights);
++        self.evaluate_with_attacks(board, phase, weights, &attacks)
++    }
++
++    /// The king safety score given both sides' attack maps (`attacks[color as usize]`,
++    /// from [`super::MobilityEval::evaluate_with_attacks`]).
++    pub fn evaluate_with_attacks(
++        &self,
++        board: &Board,
++        phase: i32,
++        weights: &super::EvalWeights,
++        attacks: &[AttackInfo; 2],
++    ) -> i32 {
++        let (mut w_mg, mut w_eg) = self.evaluate_king_with_weights(board, Color::White, weights);
++        let (mut b_mg, mut b_eg) = self.evaluate_king_with_weights(board, Color::Black, weights);
++        let (mg, eg) = king_danger(board, Color::White, weights, attacks);
++        w_mg += mg;
++        w_eg += eg;
++        let (mg, eg) = king_danger(board, Color::Black, weights, attacks);
++        b_mg += mg;
++        b_eg += eg;
+ 
+         let mg_score = w_mg - b_mg;
+         let eg_score = w_eg - b_eg;
+@@ -162,6 +320,76 @@ impl KingSafetyEval {
+     }
+ }
+ 
++/// The king-attack penalty (mg, eg, both <= 0) for `us`, following Ethereal's
++/// `evaluateKings`. Applied only when at least two enemy pieces hit the king zone, or one
++/// does and the enemy has a queen.
++fn king_danger(
++    board: &Board,
++    us: Color,
++    weights: &super::EvalWeights,
++    attacks: &[AttackInfo; 2],
++) -> (i32, i32) {
++    let them = us.opposite();
++    let ours = &attacks[us as usize];
++    let theirs = &attacks[them as usize];
++    let enemy_queens = board.piece_bitboard(them, PieceType::Queen).count_pieces() as i32;
++    if theirs.zone_attackers <= 1 - enemy_queens {
++        return (0, 0);
++    }
++    let king_sq = king_square(board, us);
++    let zone = KING_ZONE[us as usize][king_sq.index()];
++
++    // Attacked by them, defended at most once and only by our queen or king.
++    let weak = theirs.all
++        & !ours.twice
++        & (!ours.all | ours.by[PieceType::Queen as usize] | ours.by[PieceType::King as usize]);
++    // Ethereal truncates 9.0 * attacks / zone size to an int.
++    let scaled_attacks = 9 * theirs.zone_attacks / zone.count_pieces() as i32;
++    // Squares a checking piece can land on: not their own piece, and undefended, or weak and
++    // attacked twice by them.
++    let safe = !board.color_bitboard(them) & (!ours.all | (weak & theirs.twice));
++
++    // Slider lookups only when they have a slider that could use them.
++    let occupied = board.all_pieces();
++    let queens = theirs.by[PieceType::Queen as usize];
++    let knight_threats = ATTACK_TABLE.knight_attacks(king_sq);
++    let bishop_threats = if (theirs.by[PieceType::Bishop as usize] | queens).is_not_empty() {
++        ATTACK_TABLE.bishop_attacks(king_sq, occupied)
++    } else {
++        Bitboard(0)
++    };
++    let rook_threats = if (theirs.by[PieceType::Rook as usize] | queens).is_not_empty() {
++        ATTACK_TABLE.rook_attacks(king_sq, occupied)
++    } else {
++        Bitboard(0)
++    };
++    let checks = [
++        (knight_threats & safe & theirs.by[PieceType::Knight as usize]).count_pieces() as i32,
++        (bishop_threats & safe & theirs.by[PieceType::Bishop as usize]).count_pieces() as i32,
++        (rook_threats & safe & theirs.by[PieceType::Rook as usize]).count_pieces() as i32,
++        ((bishop_threats | rook_threats) & safe & theirs.by[PieceType::Queen as usize]).count_pieces()
++            as i32,
++    ];
++    let weak_in_zone = (weak & zone).count_pieces() as i32;
++    let no_queen = (enemy_queens == 0) as i32;
++
++    let mut mg = theirs.attacker_weight_mg
++        + weights.king_attack_value_mg * scaled_attacks
++        + weights.king_weak_squares_mg * weak_in_zone
++        + weights.king_no_enemy_queen_mg * no_queen
++        + weights.king_safety_adjust_mg;
++    let mut eg = theirs.attacker_weight_eg
++        + weights.king_attack_value_eg * scaled_attacks
++        + weights.king_weak_squares_eg * weak_in_zone
++        + weights.king_no_enemy_queen_eg * no_queen
++        + weights.king_safety_adjust_eg;
++    for (i, &n) in checks.iter().enumerate() {
++        mg += weights.king_safe_check_mg[i] * n;
++        eg += weights.king_safe_check_eg[i] * n;
++    }
++    (-mg * mg.max(0) / 720, -eg.max(0) / 20)
++}
++
+ impl Default for KingSafetyEval {
+     fn default() -> Self {
+         Self::new()
+@@ -219,6 +447,99 @@ mod tests {
+         assert_eq!(default, weighted);
+     }
+ 
++    fn danger(fen: &str, us: Color) -> (i32, i32) {
++        use crate::eval::{EvalWeights, MobilityEval};
++        let board = Board::from_fen(fen).unwrap();
++        let w = &EvalWeights::DEFAULT;
++        let attacks = MobilityEval::new().attack_infos(&board, w);
++        king_danger(&board, us, w, &attacks)
++    }
++
++    #[test]
++    fn king_zone_matches_ethereal_shape() {
++        let sq = |s: &str| Square::from_algebraic(s).unwrap();
++        let set = |names: &[&str]| {
++            let mut b = Bitboard(0);
++            for n in names {
++                b.set(sq(n));
++            }
++            b
++        };
++        // g1: king's 3x3 box plus the rank in front.
++        assert_eq!(
++            KING_ZONE[Color::White as usize][sq("g1").index()],
++            set(&["f1", "g1", "h1", "f2", "g2", "h2", "f3", "g3", "h3"])
++        );
++        // h8 for Black: widened to the f-file, extended towards rank 6.
++        assert_eq!(
++            KING_ZONE[Color::Black as usize][sq("h8").index()],
++            set(&["f8", "g8", "h8", "f7", "g7", "h7", "f6", "g6", "h6"])
++        );
++        // e4 for White: 3x4.
++        assert_eq!(KING_ZONE[Color::White as usize][sq("e4").index()].count_pieces(), 12);
++    }
++
++    #[test]
++    fn attack_info_tracks_double_attacks_and_zone_hits() {
++        use crate::eval::{EvalWeights, MobilityEval};
++        // White queen h5 and knight g5 both hit h7 next to the black king on g8.
++        let board = Board::from_fen("6k1/5ppp/8/6NQ/8/8/5PPP/6K1 w - - 0 1").unwrap();
++        let [white, _] = MobilityEval::new().attack_infos(&board, &EvalWeights::DEFAULT);
++        let h7 = Square::from_algebraic("h7").unwrap();
++        assert!(white.twice.is_set(h7));
++        assert!(white.by[PieceType::Knight as usize].is_set(h7));
++        assert!(white.by[PieceType::Queen as usize].is_set(h7));
++        assert_eq!(white.zone_attackers, 2);
++        assert_eq!(
++            white.attacker_weight_mg,
++            KING_ATTACKER_WEIGHT_MG[0] + KING_ATTACKER_WEIGHT_MG[3]
++        );
++    }
++
++    #[test]
++    fn danger_needs_two_attackers_or_a_queen() {
++        // A lone knight near the king, no white queen: no penalty.
++        assert_eq!(danger("6k1/5ppp/8/6N1/8/8/5PPP/6K1 w - - 0 1", Color::Black), (0, 0));
++        // Queen and knight on h7: a large middlegame penalty.
++        let (mg, eg) = danger("6k1/5ppp/8/6NQ/8/8/5PPP/6K1 w - - 0 1", Color::Black);
++        assert!(mg < -50, "mg {mg}");
++        assert!(eg <= 0, "eg {eg}");
++        // White's own king is not attacked.
++        assert_eq!(danger("6k1/5ppp/8/6NQ/8/8/5PPP/6K1 w - - 0 1", Color::White), (0, 0));
++    }
++
++    #[test]
++    fn danger_grows_with_more_attackers() {
++        let two = danger("6k1/5ppp/8/6NQ/8/8/5PPP/6K1 w - - 0 1", Color::Black).0;
++        let three = danger("6k1/5ppp/8/6NQ/8/3B4/5PPP/6K1 w - - 0 1", Color::Black).0;
++        assert!(three < two, "two {two}, three {three}");
++    }
++
++    #[test]
++    fn evaluator_scores_the_attack() {
++        use crate::eval::{EvalWeights, Evaluator};
++        let fen = "6k1/5ppp/8/6NQ/8/8/5PPP/6K1 w - - 0 1";
++        let board = Board::from_fen(fen).unwrap();
++        let mut off = EvalWeights::DEFAULT;
++        off.king_attacker_weight_mg = [0; 4];
++        off.king_attack_value_mg = 0;
++        off.king_weak_squares_mg = 0;
++        off.king_safe_check_mg = [0; 4];
++        off.king_safety_adjust_mg = -10_000;
++        let e = Evaluator::new();
++        let with = e.static_eval_white_pov(&board, &EvalWeights::DEFAULT);
++        let without = e.static_eval_white_pov(&board, &off);
++        assert!(with > without + 30, "with {with}, without {without}");
++        // The cached hot path and the standalone king-safety path agree.
++        let ks = KingSafetyEval::new();
++        let phase = super::super::GamePhase::new().calculate(&board);
++        let attacks = super::super::MobilityEval::new().attack_infos(&board, &EvalWeights::DEFAULT);
++        assert_eq!(
++            ks.evaluate_with_phase_and_weights(&board, phase, &EvalWeights::DEFAULT),
++            ks.evaluate_with_attacks(&board, phase, &EvalWeights::DEFAULT, &attacks)
++        );
++    }
++
+     #[test]
+     fn known_fen_scores_unchanged() {
+         let cases = [
+diff --git a/src/eval/mobility.rs b/src/eval/mobility.rs
+index 0dfeceb..5de2f39 100644
+--- a/src/eval/mobility.rs
++++ b/src/eval/mobility.rs
+@@ -3,6 +3,7 @@ use crate::magic::ATTACK_TABLE;
+ use crate::types::{Color, PieceType};
+ use crate::Board;
+ 
++use super::king_safety::AttackInfo;
+ use super::phase::GamePhase;
+ 
+ // Mobility bonuses per square attacked (centipawns).
+@@ -69,13 +70,29 @@ impl MobilityEval {
+         phase: i32,
+         weights: &super::EvalWeights,
+     ) -> i32 {
+-        let (w_mg, w_eg) = self.evaluate_color_with_weights(board, Color::White, weights);
+-        let (b_mg, b_eg) = self.evaluate_color_with_weights(board, Color::Black, weights);
++        self.evaluate_with_attacks(board, phase, weights).0
++    }
++
++    /// The mobility score, plus each side's attack maps (`[white, black]`) for king safety.
++    pub fn evaluate_with_attacks(
++        &self,
++        board: &Board,
++        phase: i32,
++        weights: &super::EvalWeights,
++    ) -> (i32, [AttackInfo; 2]) {
++        let [mut white, mut black] = AttackInfo::pair(board);
++        let (w_mg, w_eg) = self.evaluate_color_with_weights(board, Color::White, weights, &mut white);
++        let (b_mg, b_eg) = self.evaluate_color_with_weights(board, Color::Black, weights, &mut black);
+ 
+         let mg_score = w_mg - b_mg;
+         let eg_score = w_eg - b_eg;
+ 
+-        self.phase.taper(mg_score, eg_score, phase)
++        (self.phase.taper(mg_score, eg_score, phase), [white, black])
++    }
++
++    /// Both sides' attack maps, without the score.
++    pub fn attack_infos(&self, board: &Board, weights: &super::EvalWeights) -> [AttackInfo; 2] {
++        self.evaluate_with_attacks(board, 0, weights).1
+     }
+ 
+     fn evaluate_color_with_weights(
+@@ -83,6 +100,7 @@ impl MobilityEval {
+         board: &Board,
+         color: Color,
+         weights: &super::EvalWeights,
++        attacks: &mut AttackInfo,
+     ) -> (i32, i32) {
+         let mut mg = 0;
+         let mut eg = 0;
+@@ -105,12 +123,12 @@ impl MobilityEval {
+         let blockers = board.all_pieces();
+ 
+         let (knight_mg, knight_eg) =
+-            self.evaluate_knight_mobility_with_weights(board, color, friendly, weights);
++            self.evaluate_knight_mobility_with_weights(board, color, friendly, weights, attacks);
+         mg += knight_mg;
+         eg += knight_eg;
+ 
+         let (bishop_mg, bishop_eg) =
+-            self.evaluate_bishop_mobility_with_weights(board, color, friendly, blockers, weights);
++            self.evaluate_bishop_mobility_with_weights(board, color, friendly, blockers, weights, attacks);
+         mg += bishop_mg;
+         eg += bishop_eg;
+         if board.piece_bitboard(color, PieceType::Bishop).0.count_ones() >= 2 {
+@@ -119,12 +137,12 @@ impl MobilityEval {
+         }
+ 
+         let (rook_mg, rook_eg) =
+-            self.evaluate_rook_mobility_with_weights(board, color, friendly, blockers, weights);
++            self.evaluate_rook_mobility_with_weights(board, color, friendly, blockers, weights, attacks);
+         mg += rook_mg;
+         eg += rook_eg;
+ 
+         let (queen_mg, queen_eg) =
+-            self.evaluate_queen_mobility_with_weights(board, color, friendly, blockers, weights);
++            self.evaluate_queen_mobility_with_weights(board, color, friendly, blockers, weights, attacks);
+         mg += queen_mg;
+         eg += queen_eg;
+ 
+@@ -137,6 +155,7 @@ impl MobilityEval {
+         color: Color,
+         friendly: Bitboard,
+         weights: &super::EvalWeights,
++        info: &mut AttackInfo,
+     ) -> (i32, i32) {
+         let mut mg = 0;
+         let mut eg = 0;
+@@ -148,6 +167,7 @@ impl MobilityEval {
+         while knights.0 != 0 {
+             let sq = knights.pop_lsb().unwrap();
+             let attacks = ATTACK_TABLE.knight_attacks(sq);
++            info.add_piece(PieceType::Knight, attacks, weights);
+             let mobility = (attacks & !friendly).count_pieces() as usize;
+             let mobility = mobility.min(weights.knight_mobility_mg.len() - 1);
+ 
+@@ -165,6 +185,7 @@ impl MobilityEval {
+         friendly: Bitboard,
+         blockers: Bitboard,
+         weights: &super::EvalWeights,
++        info: &mut AttackInfo,
+     ) -> (i32, i32) {
+         let mut mg = 0;
+         let mut eg = 0;
+@@ -176,6 +197,7 @@ impl MobilityEval {
+         while bishops.0 != 0 {
+             let sq = bishops.pop_lsb().unwrap();
+             let attacks = ATTACK_TABLE.bishop_attacks(sq, blockers);
++            info.add_piece(PieceType::Bishop, attacks, weights);
+             let mobility = (attacks & !friendly).count_pieces() as usize;
+             let mobility = mobility.min(weights.bishop_mobility_mg.len() - 1);
+ 
+@@ -193,6 +215,7 @@ impl MobilityEval {
+         friendly: Bitboard,
+         blockers: Bitboard,
+         weights: &super::EvalWeights,
++        info: &mut AttackInfo,
+     ) -> (i32, i32) {
+         let mut mg = 0;
+         let mut eg = 0;
+@@ -204,6 +227,7 @@ impl MobilityEval {
+         while rooks.0 != 0 {
+             let sq = rooks.pop_lsb().unwrap();
+             let attacks = ATTACK_TABLE.rook_attacks(sq, blockers);
++            info.add_piece(PieceType::Rook, attacks, weights);
+             let mobility = (attacks & !friendly).count_pieces() as usize;
+             let mobility = mobility.min(weights.rook_mobility_mg.len() - 1);
+ 
+@@ -221,6 +245,7 @@ impl MobilityEval {
+         friendly: Bitboard,
+         blockers: Bitboard,
+         weights: &super::EvalWeights,
++        info: &mut AttackInfo,
+     ) -> (i32, i32) {
+         let mut mg = 0;
+         let mut eg = 0;
+@@ -232,6 +257,7 @@ impl MobilityEval {
+         while queens.0 != 0 {
+             let sq = queens.pop_lsb().unwrap();
+             let attacks = ATTACK_TABLE.queen_attacks(sq, blockers);
++            info.add_piece(PieceType::Queen, attacks, weights);
+             let mobility = (attacks & !friendly).count_pieces() as usize;
+             let mobility = mobility.min(weights.queen_mobility_mg.len() - 1);
+ 
+diff --git a/src/eval/mod.rs b/src/eval/mod.rs
+index eca3ce4..c6a2c2a 100644
+--- a/src/eval/mod.rs
++++ b/src/eval/mod.rs
+@@ -10,13 +10,13 @@ mod pst;
+ mod rook;
+ mod weights;
+ 
+-pub use king_safety::KingSafetyEval;
++pub use king_safety::{AttackInfo, KingSafetyEval};
+ pub use material::MaterialEvaluator;
+ pub use mobility::MobilityEval;
+ pub use pawn_structure::{PawnStructureEval, PawnTable};
+ pub use phase::GamePhase;
+ pub use pst::PieceSquareTableEval;
+-pub use weights::EvalWeights;
++pub use weights::{EvalWeights, KING_ATTACK_RANGE, WEIGHT_COUNT};
+ 
+ pub struct Evaluator {
+     pst: PieceSquareTableEval,
+@@ -84,14 +84,14 @@ impl Evaluator {
+             Some(table) => table.terms(white_pawns, black_pawns, compute),
+             None => compute(),
+         };
++        // Mobility walks every piece's attacks once and hands them to king safety.
++        let (mobility, attacks) = self.mobility.evaluate_with_attacks(board, phase, weights);
+         self.pst.evaluate_with_phase_and_weights(board, phase, weights)
+             + self.pawn_structure.taper(pawn_mg, pawn_eg, phase)
+             + self
+                 .king_safety
+-                .evaluate_with_phase_and_weights(board, phase, weights)
+-            + self
+-                .mobility
+-                .evaluate_with_phase_and_weights(board, phase, weights)
++                .evaluate_with_attacks(board, phase, weights, &attacks)
++            + mobility
+             + rook::evaluate(board, phase)
+     }
+ 
+@@ -251,6 +251,9 @@ mod tests {
+             "r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R w - - 0 1",
+             "r2qk2r/pp1n1ppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R w - - 0 1",
+             "4k3/8/8/3b4/8/2B1B3/8/4K3 b - - 0 1",
++            // King attacks on both sides.
++            "6k1/5ppp/8/6NQ/8/3B4/5PPP/6K1 w - - 0 1",
++            "r1b2rk1/pp3ppp/2n5/3q4/3P2n1/2PB1N2/P4PPP/R2Q1RK1 b - - 0 1",
+         ] {
+             let a = evaluator.evaluate(&Board::from_fen(fen).unwrap());
+             let b = evaluator.evaluate(&Board::from_fen(&mirror_fen(fen)).unwrap());
+diff --git a/src/eval/weights.rs b/src/eval/weights.rs
+index 87334b1..1cb6490 100644
+--- a/src/eval/weights.rs
++++ b/src/eval/weights.rs
+@@ -1,4 +1,7 @@
+ use super::king_safety::{
++    KING_ATTACKER_WEIGHT_EG, KING_ATTACKER_WEIGHT_MG, KING_ATTACK_VALUE_EG, KING_ATTACK_VALUE_MG,
++    KING_NO_ENEMY_QUEEN_EG, KING_NO_ENEMY_QUEEN_MG, KING_SAFETY_ADJUST_EG, KING_SAFETY_ADJUST_MG,
++    KING_SAFE_CHECK_EG, KING_SAFE_CHECK_MG, KING_WEAK_SQUARES_EG, KING_WEAK_SQUARES_MG,
+     OPEN_FILE_NEAR_KING_EG, OPEN_FILE_NEAR_KING_MG, PAWN_SHIELD_CLOSE_EG, PAWN_SHIELD_CLOSE_MG,
+     PAWN_SHIELD_FAR_EG, PAWN_SHIELD_FAR_MG, SEMI_OPEN_FILE_NEAR_KING_EG,
+     SEMI_OPEN_FILE_NEAR_KING_MG,
+@@ -70,8 +73,28 @@ pub struct EvalWeights {
+ 
+     pub bishop_pair_mg: i32,
+     pub bishop_pair_eg: i32,
++
++    // King attack (see `king_safety.rs`); last in `to_vec`, at `KING_ATTACK_RANGE`.
++    pub king_attacker_weight_mg: [i32; 4],
++    pub king_attacker_weight_eg: [i32; 4],
++    pub king_attack_value_mg: i32,
++    pub king_attack_value_eg: i32,
++    pub king_weak_squares_mg: i32,
++    pub king_weak_squares_eg: i32,
++    pub king_no_enemy_queen_mg: i32,
++    pub king_no_enemy_queen_eg: i32,
++    pub king_safe_check_mg: [i32; 4],
++    pub king_safe_check_eg: [i32; 4],
++    pub king_safety_adjust_mg: i32,
++    pub king_safety_adjust_eg: i32,
+ }
+ 
++/// Number of values in `EvalWeights::to_vec`.
++pub const WEIGHT_COUNT: usize = 768 + 24 + 8 + 132 + 2 + 24;
++
++/// Where the king-attack weights sit in `EvalWeights::to_vec`.
++pub const KING_ATTACK_RANGE: std::ops::Range<usize> = WEIGHT_COUNT - 24..WEIGHT_COUNT;
++
+ impl EvalWeights {
+     pub const DEFAULT: EvalWeights = EvalWeights {
+         pst_mg: [
+@@ -118,13 +141,25 @@ impl EvalWeights {
+         queen_mobility_eg: QUEEN_MOBILITY_EG,
+         bishop_pair_mg: BISHOP_PAIR_MG,
+         bishop_pair_eg: BISHOP_PAIR_EG,
++        king_attacker_weight_mg: KING_ATTACKER_WEIGHT_MG,
++        king_attacker_weight_eg: KING_ATTACKER_WEIGHT_EG,
++        king_attack_value_mg: KING_ATTACK_VALUE_MG,
++        king_attack_value_eg: KING_ATTACK_VALUE_EG,
++        king_weak_squares_mg: KING_WEAK_SQUARES_MG,
++        king_weak_squares_eg: KING_WEAK_SQUARES_EG,
++        king_no_enemy_queen_mg: KING_NO_ENEMY_QUEEN_MG,
++        king_no_enemy_queen_eg: KING_NO_ENEMY_QUEEN_EG,
++        king_safe_check_mg: KING_SAFE_CHECK_MG,
++        king_safe_check_eg: KING_SAFE_CHECK_EG,
++        king_safety_adjust_mg: KING_SAFETY_ADJUST_MG,
++        king_safety_adjust_eg: KING_SAFETY_ADJUST_EG,
+     };
+ 
+     /// Flattens every tunable scalar into one vector, in a fixed order,
+     /// for the coordinate-descent optimizer to iterate over. Paired
+     /// with `from_vec`.
+     pub fn to_vec(&self) -> Vec<i32> {
+-        let mut v = Vec::with_capacity(768 + 24 + 8 + 132 + 2);
++        let mut v = Vec::with_capacity(WEIGHT_COUNT);
+         for table in &self.pst_mg {
+             v.extend_from_slice(table);
+         }
+@@ -159,14 +194,26 @@ impl EvalWeights {
+         v.extend_from_slice(&self.queen_mobility_eg);
+         v.push(self.bishop_pair_mg);
+         v.push(self.bishop_pair_eg);
++        v.extend_from_slice(&self.king_attacker_weight_mg);
++        v.extend_from_slice(&self.king_attacker_weight_eg);
++        v.push(self.king_attack_value_mg);
++        v.push(self.king_attack_value_eg);
++        v.push(self.king_weak_squares_mg);
++        v.push(self.king_weak_squares_eg);
++        v.push(self.king_no_enemy_queen_mg);
++        v.push(self.king_no_enemy_queen_eg);
++        v.extend_from_slice(&self.king_safe_check_mg);
++        v.extend_from_slice(&self.king_safe_check_eg);
++        v.push(self.king_safety_adjust_mg);
++        v.push(self.king_safety_adjust_eg);
++        debug_assert_eq!(v.len(), WEIGHT_COUNT);
+         v
+     }
+ 
+     /// Rebuilds an `EvalWeights` from a vector produced by `to_vec`.
+-    /// Panics if `v.len()` doesn't match the expected total (768 + 24
+-    /// + 8 + 132 + 2 = 934).
++    /// Panics if `v.len()` is not `WEIGHT_COUNT`.
+     pub fn from_vec(v: &[i32]) -> Self {
+-        assert_eq!(v.len(), 768 + 24 + 8 + 132 + 2, "unexpected parameter vector length");
++        assert_eq!(v.len(), WEIGHT_COUNT, "unexpected parameter vector length");
+ 
+         let mut i = 0;
+         let mut take = |n: usize| {
+@@ -225,6 +272,22 @@ impl EvalWeights {
+         queen_mobility_eg.copy_from_slice(take(28));
+         let bishop_pair_mg = take(1)[0];
+         let bishop_pair_eg = take(1)[0];
++        let mut king_attacker_weight_mg = [0i32; 4];
++        king_attacker_weight_mg.copy_from_slice(take(4));
++        let mut king_attacker_weight_eg = [0i32; 4];
++        king_attacker_weight_eg.copy_from_slice(take(4));
++        let king_attack_value_mg = take(1)[0];
++        let king_attack_value_eg = take(1)[0];
++        let king_weak_squares_mg = take(1)[0];
++        let king_weak_squares_eg = take(1)[0];
++        let king_no_enemy_queen_mg = take(1)[0];
++        let king_no_enemy_queen_eg = take(1)[0];
++        let mut king_safe_check_mg = [0i32; 4];
++        king_safe_check_mg.copy_from_slice(take(4));
++        let mut king_safe_check_eg = [0i32; 4];
++        king_safe_check_eg.copy_from_slice(take(4));
++        let king_safety_adjust_mg = take(1)[0];
++        let king_safety_adjust_eg = take(1)[0];
+ 
+         EvalWeights {
+             pst_mg,
+@@ -257,6 +320,18 @@ impl EvalWeights {
+             queen_mobility_eg,
+             bishop_pair_mg,
+             bishop_pair_eg,
++            king_attacker_weight_mg,
++            king_attacker_weight_eg,
++            king_attack_value_mg,
++            king_attack_value_eg,
++            king_weak_squares_mg,
++            king_weak_squares_eg,
++            king_no_enemy_queen_mg,
++            king_no_enemy_queen_eg,
++            king_safe_check_mg,
++            king_safe_check_eg,
++            king_safety_adjust_mg,
++            king_safety_adjust_eg,
+         }
+     }
+ }
+@@ -341,7 +416,17 @@ mod tests {
+         // 6 pawn scalars + 8+8 passed-pawn arrays + 2 connected scalars = 24,
+         // plus 8 king-safety scalars,
+         // plus (9+9+14+14+15+15+28+28) = 132 mobility values,
+-        // plus 2 bishop-pair scalars.
+-        assert_eq!(EvalWeights::DEFAULT.to_vec().len(), 768 + 24 + 8 + 132 + 2);
++        // plus 2 bishop-pair scalars,
++        // plus 24 king-attack values (4+4 attacker weights, 6 scalars, 4+4 checks, 2 adjust).
++        assert_eq!(EvalWeights::DEFAULT.to_vec().len(), 768 + 24 + 8 + 132 + 2 + 24);
++        assert_eq!(WEIGHT_COUNT, 768 + 24 + 8 + 132 + 2 + 24);
++    }
++
++    #[test]
++    fn king_attack_range_holds_the_king_attack_weights() {
++        let v = EvalWeights::DEFAULT.to_vec();
++        let k = &v[KING_ATTACK_RANGE];
++        assert_eq!(&k[..4], &KING_ATTACKER_WEIGHT_MG);
++        assert_eq!(&k[22..], &[KING_SAFETY_ADJUST_MG, KING_SAFETY_ADJUST_EG]);
+     }
+ }

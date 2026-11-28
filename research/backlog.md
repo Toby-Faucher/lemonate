@@ -48,4 +48,4 @@ time of writing.
 - [x] 0042-stack-5: 0041 plus 0040 against 9e89100 **Result: accepted, +75.3 ± 22.1 Elo, 670 games, LLR 2.96. Merged (a9feec6).**
 - [x] 0048-see-pruning-main: re-test of 0032 SEE pruning (#78) on main cad906d with the fastchess runner **Result: accepted, +25.9 ± 12.4 Elo, 1824 games, LLR 2.94. Merged (#78).**
 - [x] 0049-razoring-on-see: re-test of 0031 razoring (#79) stacked on main + 0048 **Result: stopped at a fixed budget, +0.6 ± 8.0 Elo, 4022 games, LLR -0.57; no gain on top of SEE pruning. Not merged.**
-- [ ] 0045-king-attack: king attack term after Ethereal (attackers, zone attacks, weak squares, safe checks, quadratic MG) **SPRT queued on bawn.**
+- [x] 0045-king-attack: king attack term after Ethereal (attackers, zone attacks, weak squares, safe checks, quadratic MG) **Result: accepted, +94.1 ± 23.3 Elo, 594 games, LLR 2.95 (bounds [0, 5], base bc8c91a).**
