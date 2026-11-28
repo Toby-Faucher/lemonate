@@ -43,8 +43,9 @@ How it keeps a busy dev box from deciding the verdict:
 - **CPU time, not wall time.** Each side is timed by the CPU time its process used (from
   `/proc`), which does not grow while another process has the core.
 - **Time per node.** The ratio is CPU time per node. It equals the time-to-depth ratio when the
-  node counts match (pure speed change); when a search change alters the tree, it still measures
-  only speed. Whether the new tree is better is the SPRT's question.
+  node counts match (pure speed change). When a search change alters the tree it is mostly a speed
+  measure, but `nodes` leaves out quiescence nodes, so a change that shifts work into or out of
+  quiescence moves it too. Whether the new tree is better is the SPRT's question.
 - **Sequential stop.** Rounds of 8 pairs (one suite pass per side per core) run until the 95%
   confidence interval of the slowdown is entirely below the tolerance (PASS) or entirely above it
   (REGRESS), 2 to 6 rounds. Undecided at 6 rounds, it fails only if the slowdown is significant
