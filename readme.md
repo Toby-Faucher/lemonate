@@ -71,6 +71,23 @@ Three tools live beside the engine; each answers a different question.
 | Did a change make the engine stronger? | `research/` | An SPRT match against the baseline on a test machine decides; see `research/README.md` |
 | How fast is each version? | `bench/` | Replays the git history in containers and plots a record progression; see `bench/README.md` |
 | Is a change faster, with the same search? | `bench/bench.py compare A B` | Interleaved runs with a confidence interval; reports whether the node counts match |
+| Did this commit make the engine slower? | `bench/bench.py check` | Runs before every push on bawn (below); about 20 s, pass or regress |
+
+### Before you push (Toby and agents)
+
+On bawn, enable the pre-push hook once per clone (worktrees share it):
+
+```bash
+git config core.hooksPath bench/hooks
+```
+
+Every `git push` then runs `bench/bench.py check` on each pushed branch tip. It builds the tip and
+the `main` commit it branches from, races them on 8 cores, and blocks the push only when the tip
+is measurably slower than the tolerance in `bench/config.json` (1%). A tip with no engine change
+passes at once. Results are stored as git notes on the commit (`bench/bench.py checks` lists them).
+To push past a known, intended slowdown: `LEMONATE_BENCH=skip git push`. Without the hook, run
+`bench/bench.py check` yourself before pushing. GitHub Actions runs only the fast checks (build,
+tests, clippy, tooling tests, caltrop); benchmarks never run there.
 
 `research/CATALOG.md` lists every experiment that has been tried, including the ones that failed.
 

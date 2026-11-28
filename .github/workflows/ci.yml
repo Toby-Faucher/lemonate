@@ -66,7 +66,9 @@ jobs:
           cd research/scripts/tests
           for t in test_catalog test_cfg test_result test_sprt_parse; do python3 -m unittest $t; done
       - name: Scripts parse
-        run: python3 -m py_compile bench/*.py research/scripts/*.py
+        run: |
+          python3 -m py_compile bench/*.py research/scripts/*.py
+          bash -n bench/hooks/pre-push
 
   caltrop:
     name: caltrop

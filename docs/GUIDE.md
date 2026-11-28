@@ -480,6 +480,8 @@ core, and reports **time to depth 12**, **nodes per second**, and **nodes to dep
   change is purely about speed. If it differs, the change altered what the engine does, so only
   a match can tell you if it is better.
 - `bench.py compare A B` runs the two interleaved and gives a confidence interval.
+- `bench.py check` is the quick gate before a push: your commit against its `main` base, side by
+  side on 8 cores, pass or regress in about 20 seconds (see `bench/README.md`).
 
 ### Is a change stronger? SPRT matches
 
