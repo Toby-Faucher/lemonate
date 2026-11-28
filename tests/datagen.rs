@@ -1,14 +1,19 @@
 //! The datagen binary is deterministic whatever the thread count, and resumes a stopped run
-//! to the same bytes.
+//! to the same bytes; a run over a chunk range writes exactly those chunks.
 
 use lemonate::nnue::data::{ChessBoard, RECORD_SIZE};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn run(out: &Path, threads: &str) {
+    run_with(out, threads, &[]);
+}
+
+fn run_with(out: &Path, threads: &str, extra: &[&str]) {
     let status = Command::new(env!("CARGO_BIN_EXE_datagen"))
         .args(["--out", out.to_str().unwrap(), "--games", "6", "--chunk", "2", "--nodes", "400"])
         .args(["--threads", threads, "--seed", "7"])
+        .args(extra)
         .status()
         .expect("run datagen");
     assert!(status.success());
@@ -42,6 +47,12 @@ fn deterministic_and_resumable() {
     std::fs::remove_file(b.join("chunk-000001.bin")).unwrap();
     run(&b, "2");
     assert_eq!(first, chunks(&b), "resumed run differs");
+
+    // A run limited to a chunk range (one machine of several) writes exactly those chunks.
+    let c = scratch("c");
+    run_with(&c, "2", &["--chunks", "1..3"]);
+    assert_eq!(chunks(&c), first[1..].to_vec(), "chunk range differs from the full run");
+    let _ = std::fs::remove_dir_all(&c);
 
     let bytes: Vec<u8> = first.iter().flat_map(|(_, d)| d.clone()).collect();
     let (records, rest) = bytes.as_chunks::<RECORD_SIZE>();

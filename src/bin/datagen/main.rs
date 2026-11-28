@@ -8,7 +8,9 @@
 //! from `--seed` and its game number only, and is written to `<out>/chunk-<k>.bin` through a
 //! temporary file and a rename. So a run is deterministic for a given binary and settings
 //! (whatever `--threads` is), and a stopped run resumes by starting it again: finished chunks
-//! are skipped. Run it at low priority: `nice -n 19 ionice -c3 datagen ...`.
+//! are skipped. `--chunks FIRST..END` limits a run to a range of chunk indices, so several
+//! machines can share one seed's game space without overlap; their files merge by copying them
+//! into one directory. Run it at low priority: `nice -n 19 ionice -c3 datagen ...`.
 
 use lemonate::nnue::data::ChessBoard;
 use lemonate::{Board, Color, SearchEngine, SearchLimits, is_mate_score};
@@ -25,12 +27,14 @@ struct Config {
     nodes: u64,
     seed: u64,
     chunk: u64,
+    /// Chunk indices this run produces, half-open (default: all of them).
+    chunk_range: Option<(u64, u64)>,
     random_plies: u32,
     hash_mb: usize,
 }
 
 const USAGE: &str = "usage: datagen --out DIR --games N [--threads 4] [--nodes 5000] [--seed 1] \
-[--chunk 200] [--random-plies 8] [--hash 16]";
+[--chunk 200] [--chunks FIRST..END] [--random-plies 8] [--hash 16]";
 
 fn parse_args() -> Result<Config, String> {
     let mut cfg = Config {
@@ -40,6 +44,7 @@ fn parse_args() -> Result<Config, String> {
         nodes: 5000,
         seed: 1,
         chunk: 200,
+        chunk_range: None,
         random_plies: 8,
         hash_mb: 16,
     };
@@ -55,6 +60,11 @@ fn parse_args() -> Result<Config, String> {
             "--nodes" => cfg.nodes = num()?,
             "--seed" => cfg.seed = num()?,
             "--chunk" => cfg.chunk = num()?,
+            "--chunks" => {
+                let (a, b) = value.split_once("..").ok_or("--chunks takes FIRST..END")?;
+                let parse = |x: &str| x.parse::<u64>().map_err(|_| format!("--chunks: bad number {x}"));
+                cfg.chunk_range = Some((parse(a)?, parse(b)?));
+            }
             "--random-plies" => cfg.random_plies = num()? as u32,
             "--hash" => cfg.hash_mb = num()? as usize,
             _ => return Err(format!("unknown flag {flag}")),
@@ -240,8 +250,12 @@ fn main() {
         }
     };
     fs::create_dir_all(&cfg.out).expect("create output directory");
-    let chunks = cfg.games.div_ceil(cfg.chunk);
-    let next = AtomicU64::new(0);
+    let all_chunks = cfg.games.div_ceil(cfg.chunk);
+    let (first_chunk, chunks) = match cfg.chunk_range {
+        Some((a, b)) => (a, b.min(all_chunks)),
+        None => (0, all_chunks),
+    };
+    let next = AtomicU64::new(first_chunk);
     let done_chunks = AtomicUsize::new(0);
     let positions = AtomicU64::new(0);
     let games_played = AtomicU64::new(0);
@@ -249,8 +263,8 @@ fn main() {
     let ends: [AtomicU64; 6] = Default::default();
     let start = Instant::now();
     eprintln!(
-        "datagen: {} games in {} chunks of {}, {} nodes, {} threads, seed {}, into {}",
-        cfg.games, chunks, cfg.chunk, cfg.nodes, cfg.threads, cfg.seed, cfg.out.display()
+        "datagen: chunks {first_chunk}..{chunks} of {all_chunks} ({} games, {} per chunk), {} nodes, {} threads, seed {}, into {}",
+        cfg.games, cfg.chunk, cfg.nodes, cfg.threads, cfg.seed, cfg.out.display()
     );
 
     std::thread::scope(|s| {
