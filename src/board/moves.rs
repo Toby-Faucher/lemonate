@@ -1,8 +1,5 @@
-use crate::{AttackTable, Bitboard, Board, CastlingRights, Color, Piece, PieceType, Square};
-use std::sync::LazyLock;
-
-// Global static attack table - initialized once and shared across all boards
-static ATTACK_TABLE: LazyLock<AttackTable> = LazyLock::new(AttackTable::new);
+use crate::magic::ATTACK_TABLE;
+use crate::{Bitboard, Board, CastlingRights, Color, Piece, PieceType, Square};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Move {

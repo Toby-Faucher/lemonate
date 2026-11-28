@@ -4,6 +4,10 @@ use crate::masks::*;
 use crate::types::Square;
 use crate::types::{Color, PieceType};
 use crate::{init_bishop_magics, init_rook_magics};
+use std::sync::LazyLock;
+
+/// The attack table, built on first use and shared by move generation, SEE and mobility.
+pub static ATTACK_TABLE: LazyLock<AttackTable> = LazyLock::new(AttackTable::new);
 
 pub struct AttackTable {
     pub rook_attacks: Box<[Bitboard]>,
