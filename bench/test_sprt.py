@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """Tests for the pieces of sprt.py that decide what a match result means."""
+import argparse
+import contextlib
+import io
+import json
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -135,7 +141,7 @@ class Wait(unittest.TestCase):
             (Path(d) / "m.cancelled").write_text("{}")
             try:
                 with self.assertRaises(SystemExit) as cm:
-                    sprt.wait(argparse.Namespace(name="m"))
+                    quiet(sprt.wait, name="m")
                 self.assertIn("no such match", str(cm.exception.code))
             finally:
                 sprt.WORK = old
@@ -188,6 +194,226 @@ class LocalState(unittest.TestCase):
     def test_finished_with_no_games_is_not_a_cap_result(self):
         r = self.state({"started": "x", "finished": "finished=1 rc=0\n"})
         self.assertEqual(r["verdict"], "no games played")
+
+
+# Stands in for fastchess in the pause/resume test, with the behaviour of fastchess 1.8.3 that sprt.py relies
+# on (checked by hand on bawn): a result block every few pairs, SIGINT saves the score to config.json in the
+# working directory and exits 1 without a block, `-config file=F` continues from F's score up to its "rounds",
+# and a finished match exits 0. One pair per 40 ms, results in a fixed cycle.
+FAKE_FASTCHESS = r"""#!/usr/bin/env python3
+import json, signal, sys, time
+argv = sys.argv[1:]
+if "-config" in argv:
+    cfg = json.load(open(argv[argv.index("-config") + 1].split("=", 1)[1]))
+else:
+    cfg = {"rounds": int(argv[argv.index("-rounds") + 1]),
+           "stats": {"new vs old": dict.fromkeys(["wins", "losses", "draws", "penta_WW", "penta_WD", "penta_WL",
+                                                  "penta_DD", "penta_LD", "penta_LL"], 0)}}
+st = cfg["stats"]["new vs old"]
+def save():
+    json.dump(cfg, open("config.json", "w"))
+def block():
+    g = st["wins"] + st["losses"] + st["draws"]
+    p = [st["penta_LL"], st["penta_LD"], st["penta_WL"] + st["penta_DD"], st["penta_WD"], st["penta_WW"]]
+    print("Results of new vs old (1+0.01, 1t, 16MB, book.epd):")
+    print(f"Elo: 10.00 +/- 5.00, nElo: 1.00 +/- 1.00")
+    print(f"Games: {g}, Wins: {st['wins']}, Losses: {st['losses']}, Draws: {st['draws']}, Points: 1 (50 %)")
+    print(f"Ptnml(0-2): [{', '.join(map(str, p))}], WL/DD Ratio: 1")
+    print("LLR: 0.10 (1.0%) (-2.94, 2.94) [0.00, 5.00]")
+    print("-" * 50, flush=True)
+def stop(*_):
+    save()
+    print("Tournament was interrupted. To resume the tournament, run: fastchess -config file=config.json")
+    sys.exit(1)
+signal.signal(signal.SIGINT, stop)
+cycle = [("wins", "losses", "penta_WL"), ("wins", "wins", "penta_WW"), ("draws", "losses", "penta_LD")]
+while st["wins"] + st["losses"] + st["draws"] < 2 * cfg["rounds"]:
+    pair = (st["wins"] + st["losses"] + st["draws"]) // 2
+    a, b, kind = cycle[pair % 3]
+    time.sleep(0.04)  # a pair is counted whole, as fastchess drops the games in progress when interrupted
+    st[a] += 1
+    st[b] += 1
+    st[kind] += 1
+    if pair % 4 == 3:
+        block()
+block()
+save()
+print("Finished match", flush=True)
+"""
+
+
+def quiet(fn, **kw):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return fn(argparse.Namespace(**kw))
+
+
+class PauseResume(unittest.TestCase):
+    """A real detached match (the fake fastchess above) on a private lock: pause frees the lock and keeps
+    the games, status and wait read it as paused, resume continues to the full count."""
+
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        root = Path(self.t.name)
+        fake = root / "fastchess"
+        fake.write_text(FAKE_FASTCHESS)
+        fake.chmod(0o755)
+        self.saved = sprt.WORK, sprt.LOCAL_LOCK, sprt.FC
+        sprt.WORK, sprt.LOCAL_LOCK = root / "sprt", root / "lock"
+        sprt.FC = dict(sprt.FC, cpus="0")  # a CI runner has fewer cores than bawn
+        sprt.WORK.mkdir()
+        self.rdir = sprt.WORK / "m"
+        cmd = [str(fake), "-rounds", "100", "-pgnout", f"file={self.rdir}/games.pgn"]
+        self.meta = {"name": "m", "base": "b", "cand": "c", "elo0": 0, "elo1": 5, "rounds": 100, "game_cap": 200,
+                     "budget": None, "tc": "1+0.01", "runner": "bawn", "dir": str(self.rdir), "tool": "fastchess",
+                     "fastchess": str(fake), "cmd": cmd}
+
+    def tearDown(self):
+        sprt.kill_all("sprt/m[/ ;]")
+        sprt.WORK, sprt.LOCAL_LOCK, sprt.FC = self.saved
+        self.t.cleanup()
+
+    def launch(self):
+        sprt.write_meta(self.meta)
+        sprt.launch_local(self.rdir, self.meta["cmd"])
+
+    def until(self, pred, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            res = sprt.status_one("m")
+            if pred(res):
+                return res
+            time.sleep(0.05)
+        self.fail(f"timed out; last status {res}")
+
+    def lock_is_free(self):
+        return subprocess.run(["flock", "-n", str(sprt.LOCAL_LOCK), "true"]).returncode == 0
+
+    def test_pause_keeps_the_games_and_resume_continues_to_the_end(self):
+        self.launch()
+        self.until(lambda r: r["games"] >= 20)
+        self.assertFalse(self.lock_is_free())
+        quiet(sprt.pause, name="m", timeout=10)
+        paused = sprt.status_one("m")
+        self.assertEqual(paused["state"], "PAUSED")
+        self.assertTrue(20 <= paused["games"] < 200, paused)
+        self.assertEqual(sum(paused["penta"]), paused["games"] // 2)  # read from config.json, not a stale block
+        self.assertIsNotNone(paused["llr"])
+        self.assertTrue(self.lock_is_free())
+        time.sleep(0.3)
+        self.assertEqual(sprt.status_one("m")["games"], paused["games"])
+        with self.assertRaises(SystemExit):  # only one pause at a time
+            quiet(sprt.pause, name="m", timeout=10)
+
+        quiet(sprt.resume, name="m", max_games=None)
+        mid = self.until(lambda r: r["state"] == "RUNNING")
+        self.assertGreaterEqual(mid["games"], paused["games"])
+        done = self.until(lambda r: r["state"] == "FINISHED")
+        self.assertEqual((done["games"], sum(done["penta"])), (200, 100))
+        self.assertEqual(done["verdict"], "inconclusive (game cap reached)")
+        self.assertIsNotNone(done["wall_s"])
+        self.assertIn("Results of new vs old", (self.rdir / "log").read_text())  # the log was appended, not reset
+
+    def test_budget_stops_cleanly_and_resume_extends_it(self):
+        self.meta.update(budget=40, rounds=20)
+        self.meta["cmd"][self.meta["cmd"].index("-rounds") + 1] = "20"
+        self.launch()
+        done = self.until(lambda r: r["state"] == "FINISHED")
+        self.assertEqual((done["games"], done["verdict"]), (40, "stopped at budget (40 games)"))
+        with self.assertRaises(SystemExit):  # a new budget must be above what was played
+            quiet(sprt.resume, name="m", max_games=40)
+        quiet(sprt.resume, name="m", max_games=60)
+        done = self.until(lambda r: r["state"] == "FINISHED" and r["games"] > 40)
+        self.assertEqual((done["games"], done["verdict"]), (60, "stopped at budget (60 games)"))
+
+    def test_wait_keeps_waiting_while_paused(self):
+        self.launch()
+        self.until(lambda r: r["games"] >= 10)
+        quiet(sprt.pause, name="m", timeout=10)
+        sleeps = []
+
+        def fake_sleep(s):
+            sleeps.append(s)
+            if len(sleeps) == 2:
+                raise KeyboardInterrupt  # still waiting after two polls
+
+        old = sprt.time.sleep
+        sprt.time.sleep = fake_sleep
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                quiet(sprt.wait, name="m")
+        finally:
+            sprt.time.sleep = old
+
+
+class PentaStats(unittest.TestCase):
+    def test_matches_fastchess_on_its_own_blocks(self):
+        # Blocks printed by fastchess 1.8.3 on bawn (0050-nnue-pilot and an early small one).
+        r = sprt.penta_stats([9, 2, 68, 15, 140], 0, 5)
+        self.assertAlmostEqual(r["llr"], 2.95, delta=0.011)
+        self.assertAlmostEqual(r["elo"], 234.2, delta=0.06)
+        self.assertAlmostEqual(r["err"], 38.1, delta=0.06)
+        r = sprt.penta_stats([8, 32, 52, 43, 22], 0, 5)
+        self.assertAlmostEqual(r["llr"], 0.87, delta=0.011)
+        self.assertAlmostEqual(r["elo"], 43.38, delta=0.01)
+        self.assertEqual(r["llr_bounds"], [-2.94, 2.94])
+
+    def test_config_score_overrides_an_older_block(self):
+        with tempfile.TemporaryDirectory() as t:
+            st = {"wins": 30, "losses": 20, "draws": 10, "penta_WW": 8, "penta_WD": 4, "penta_WL": 10,
+                  "penta_DD": 2, "penta_LD": 3, "penta_LL": 3}
+            (Path(t) / "config.json").write_text(json.dumps({"rounds": 8000, "stats": {"new vs old": st}}))
+            r = sprt.config_result(t, META)
+            self.assertEqual((r["games"], r["w"], r["penta"]), (60, 30, [3, 3, 12, 4, 8]))
+            self.assertIsNone(sprt.config_result(Path(t) / "nope", META))
+
+
+class RecordStopped(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        root = Path(self.t.name)
+        self.saved = sprt.WORK, sprt.ROOT
+        sprt.WORK, sprt.ROOT = root / "sprt", root
+        sprt.WORK.mkdir()
+        self.rdir = sprt.WORK / "m"
+        self.rdir.mkdir()
+        (self.rdir / "log").write_text(FC_RUNNING)
+        (self.rdir / "started").write_text(f"started={int(time.time())}")
+        self.meta = {"name": "m", "base": "b", "cand": "c", "elo0": 0, "elo1": 5, "rounds": 8000,
+                     "runner": "bawn", "dir": str(self.rdir), "tool": "fastchess", "tc": "10+0.1"}
+
+    def tearDown(self):
+        sprt.WORK, sprt.ROOT = self.saved
+        self.t.cleanup()
+
+    def record(self, **kw):
+        quiet(sprt.record, name="m", id="0099-x", reason=None, **{"stopped": False, **kw})
+        out = sprt.ROOT / "research" / "experiments" / "0099-x"
+        return json.loads((out / "result.json").read_text()), json.loads((out / "sprt.json").read_text())
+
+    def test_record_after_cancel_is_inconclusive(self):
+        # cancel renames the meta; record still finds it, with or without --stopped
+        (sprt.WORK / "m.cancelled").write_text(json.dumps(self.meta))
+        for stopped in (False, True):
+            result, s = self.record(stopped=stopped)
+            self.assertEqual((result["status"], s["verdict"], s["games"]), ("inconclusive", "inconclusive", 40))
+            self.assertIn("stopped by hand at 40 games", result["reason"])
+            self.assertEqual(s["game_cap"], 16000)
+
+    def test_record_of_a_budget_stop_needs_no_flag(self):
+        self.meta.update(budget=40, game_cap=16000, rounds=20)
+        (self.rdir / "finished").write_text(f"finished={int(time.time())} rc=0\n")
+        (sprt.WORK / "m.json").write_text(json.dumps(self.meta))
+        result, s = self.record()
+        self.assertEqual((result["status"], s["verdict"], s["budget"]), ("inconclusive", "inconclusive", 40))
+        self.assertIn("budget of 40 games", result["reason"])
+
+    def test_a_paused_match_needs_stopped(self):
+        self.meta["paused"] = 1
+        (sprt.WORK / "m.json").write_text(json.dumps(self.meta))
+        with self.assertRaises(SystemExit):
+            self.record()
+        result, _ = self.record(stopped=True)
+        self.assertEqual(result["status"], "inconclusive")
 
 
 if __name__ == "__main__":
