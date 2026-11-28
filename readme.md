@@ -34,19 +34,30 @@ position startpos moves e2e4 e7e5
 go movetime 1000
 ```
 
-**UCI options:** `Hash` (MB, 1-4096, default 64) and `Threads` (1-256, default 1; more than one
-thread uses Lazy SMP with a shared table). `go` understands `depth`, `nodes`, `movetime`, `mate`,
-`wtime/btime/winc/binc/movestogo`, `infinite` and `searchmoves`.
+**UCI options:**
+
+| Option | Type | Default | Meaning |
+|---|---|---|---|
+| `Hash` | spin, 1-4096 | 64 | Transposition table size in MB |
+| `Threads` | spin, 1-256 | 1 | Search threads; more than one uses Lazy SMP with a shared table |
+| `Move Overhead` | spin, 0-5000 | 10 | Milliseconds kept back per move for GUI and network latency |
+| `Clear Hash` | button | | Empties the transposition table |
+| `OwnBook` | check | false | Answer timed `go` commands from the book while it has a legal move; analysis (`infinite`, `depth`, `nodes`, `mate`, `searchmoves`) always searches |
+| `BookFile` | string | empty | Path to a Polyglot `.bin` book; loading it reports an error if it is missing or empty |
+
+`go` understands `depth`, `nodes`, `movetime`, `mate`, `wtime/btime/winc/binc/movestogo`,
+`infinite` and `searchmoves`. `bench [depth]` searches 14 built-in positions to a fixed depth and
+prints the node count and nodes per second; the node count changes only when the search does.
 
 ## What is in it
 
 | Area | Where | Notes |
 |---|---|---|
 | Board, move generation | `src/board`, `src/magic`, `src/bitboard` | Magic bitboards, Zobrist hashing, FEN, make/unmake |
-| Search | `src/search` | Iterative deepening, aspiration windows, null move, late move reductions, futility and reverse futility, internal iterative reduction, killers, history and counter moves, quiescence with SEE, draw detection (repetition, 50-move, dead material), Lazy SMP |
-| Evaluation | `src/eval` | Tapered material and piece-square tables, pawn structure, king safety, mobility; drawn material scores 0 |
+| Search | `src/search` | Iterative deepening, aspiration windows, principal variation search, transposition table (also in quiescence), null move, ProbCut, reverse futility and futility pruning, late move pruning, late move reductions, the improving heuristic, singular extensions, internal iterative reduction, killers and history, quiescence with SEE, draw detection (repetition, 50-move, dead material), time management that adapts to best-move stability, Lazy SMP |
+| Evaluation | `src/eval` | Tapered material and piece-square tables, pawn structure, king safety, mobility, bishop pair, rooks on open files and the 7th rank, side-to-move tempo; drawn material scores 0 |
 | UCI | `src/uci` | Search runs on a worker thread so `stop` works at any time |
-| Opening book | `src/book` | Polyglot reader and hashing (not yet used by the UCI layer) |
+| Opening book | `src/book` | Polyglot reader and hashing, used when `OwnBook` is on and `BookFile` is set |
 | Tuner | `src/bin/tuner` | Texel tuning of the evaluation weights from a labelled EPD file |
 
 ## Tests

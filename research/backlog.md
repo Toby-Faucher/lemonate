@@ -25,11 +25,24 @@ time of writing.
 - [x] 0019-move-overhead: Move Overhead UCI option (see its result.json)
 - [x] 0020-fast-legality: skip make/unmake legality for non-pinned, non-king moves **Result: accepted, +54.3 ± 18.5 Elo, 923 games, LLR 2.95. Merged.**
 - [x] 0021-combined-main: rating check of main against 9359b37 **Result: +210.1 ± 41.8 Elo, 272 games.**
-- [x] 0022-late-move-pruning **Result: accepted, +56.3 ± 18.9 Elo, 928 games, LLR 2.96. Not merged yet; stacked in 0029.**
+- [x] 0022-late-move-pruning **Result: accepted, +56.3 ± 18.9 Elo, 928 games, LLR 2.96. Merged in #75 (stacked as 0029).**
 - [x] 0023-see-pruning **Result: inconclusive, +11.6 ± 8.9 Elo, 4000 games, LLR 2.21. Not merged.**
-- [x] 0024-improving **Result: accepted, +16.5 ± 9.5 Elo, 3487 games, LLR 2.94. Not merged yet; stacked in 0029.**
+- [x] 0024-improving **Result: accepted, +16.5 ± 9.5 Elo, 3487 games, LLR 2.94. Merged in #75 (stacked as 0029).**
 - [x] 0025-razoring **Result: inconclusive, +13.6 ± 9.0 Elo, 4000 games, LLR 2.64. Worth a re-run.**
 - [x] 0026-mate-distance **Result: inconclusive, -1.1 ± 8.9 Elo, 4000 games. Not merged.**
-- [ ] 0027-continuation-history: running at the time of writing, about -1 Elo after 2155 games
+- [x] 0027-continuation-history **Result: inconclusive, +1.0 ± 8.9 Elo, 4000 games. Not merged.**
 - [x] 0028-see-attacker-fix: correctness fix **Result: inconclusive, -0.8 ± 8.9 Elo, 4000 games (no strength change expected). Not merged.**
-- [ ] 0029-lmp-improving-stack: 0022 and 0024 together against main
+- [x] 0029-lmp-improving-stack **Result: accepted, +75.2 ± 22.1 Elo, 662 games, LLR 2.95. Merged (#75).**
+- [x] 0030-main-vs-prev: merged main 9e89100 against e492c25 **Result: accepted, +65.7 ± 20.6 Elo, 787 games, LLR 2.95.**
+- [x] 0031-razoring-rerun: 0025 re-run on main 9e89100 **Result: accepted, +19.3 ± 10.5 Elo, 2812 games, LLR 2.95. Open as PR #79, not merged.**
+- [x] 0032-see-pruning-rerun: 0023 re-run on main 9e89100 **Result: accepted, +21.3 ± 11.0 Elo, 2586 games, LLR 2.95. Open as PR #78, not merged.**
+- [x] 0033-singular-extensions: extend the hash move when an excluded-move search at reduced depth fails low **No separate match; merged in the 0041/0042 stacks.**
+- [x] 0034-dynamic-time: scale the soft time limit by best-move stability and score drop **No separate match; merged in the 0041/0042 stacks.**
+- [x] 0035-eval-term: tapered bishop pair bonus (30 mg / 50 eg) **No separate match; merged in the 0041/0042 stacks.**
+- [x] 0036-history-lmr: reduce high-history quiets one ply less, low-history quiets one more **Result: inconclusive, +2.4 ± 8.7 Elo, 4000 games, LLR -0.02. Not merged.**
+- [x] 0037-counter-move: wire in the unused CounterMoveTable **Result: inconclusive, +5.9 ± 8.7 Elo, 4000 games, LLR 0.86. Not merged.**
+- [x] 0038-capture-history: order captures by a learned [colour][piece][to][captured] score **Result: inconclusive, -0.5 ± 8.7 Elo, 4000 games. Not merged.**
+- [x] 0039-rook-tempo: rook on open/semi-open file and 7th rank, side-to-move tempo **Result: accepted, +16.1 ± 9.4 Elo, 3574 games, LLR 2.95. Merged in the 0042 stack.**
+- [x] 0040-probcut: ProbCut in non-PV nodes at depth >= 5 **Result: stopped by hand at 2124 games with no verdict; re-run (0040-probcut-rerun) inconclusive, +14.2 ± 8.8 Elo, 4000 games. Merged in the 0042 stack.**
+- [x] 0041-stack-4: 0033, 0034, 0035 and 0039 together against 9e89100 **Result: accepted, +61.4 ± 19.8 Elo, 801 games, LLR 2.96.**
+- [x] 0042-stack-5: 0041 plus 0040 against 9e89100 **Result: accepted, +75.3 ± 22.1 Elo, 670 games, LLR 2.96. Merged (a9feec6).**

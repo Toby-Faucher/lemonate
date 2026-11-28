@@ -278,10 +278,9 @@ position, not the root, then converted back (`adjust_score_for_storage` / `_retr
 2. **good captures**, ordered by *most valuable victim, least valuable attacker* (MVV-LVA), where
    a **static exchange evaluation (SEE)** decides whether the capture actually wins material
 3. **killer moves**: two quiet moves per ply that recently caused a cutoff in a sibling position
-4. the **counter move**: the reply that worked against the opponent's last move
-5. other quiet moves, by **history score**: a table `[colour][from][to]` that grows when a move
+4. other quiet moves, by **history score**: a table `[colour][from][to]` that grows when a move
    causes a cutoff (bonus `depth * depth`, with a "gravity" rule so scores stay below 16,384)
-6. **bad captures** (SEE says they lose material) last
+5. **bad captures** (SEE says they lose material) last
 
 ### Null-move pruning
 
