@@ -121,8 +121,11 @@ rating. A new Elo record must beat the standing one by 30 points: one measuremen
 | **NPS** | `go movetime 400` per position, median of 3 passes | Raw speed independent of what the search prunes. |
 | **Nodes to depth 12** | node count from the depth-12 pass | Search efficiency. Deterministic: if it is identical between two commits the search tree is identical and any time change is pure speed. |
 
-`nodes` is the engine's reported interior-node count and **excludes quiescence nodes**, so it
-and NPS are only comparable between versions with the same quiescence search. A new record has
+`nodes` is the engine's reported node count. Since `fix/uci-info-nodes` (November 2026) it counts
+main-search **and quiescence** nodes, as `go nodes` always did; before, it left quiescence out.
+Commits on either side of that change are not comparable on nodes or NPS (the count roughly
+triples), only on time to depth. Within each side, nodes and NPS are only comparable between
+versions with the same quiescence search. A new record has
 to beat the standing one by a noise floor (1.5% for depth-12 time, 3% for depth 7, 1.5% for NPS,
 0 for nodes) so a 0.1% wobble is not a "record".
 

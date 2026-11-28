@@ -183,12 +183,18 @@ impl SearchStats {
         *self = Self::default();
     }
 
-    /// Get nodes per second.
+    /// All nodes visited: main search plus quiescence. This is what UCI reports and what
+    /// `go nodes` limits.
+    pub fn total_nodes(&self) -> u64 {
+        self.nodes + self.qnodes
+    }
+
+    /// Nodes (main search plus quiescence) per second.
     pub fn nps(&self, elapsed_ms: u128) -> u64 {
         if elapsed_ms == 0 {
             return 0;
         }
-        (self.nodes as u128 * 1000 / elapsed_ms) as u64
+        (self.total_nodes() as u128 * 1000 / elapsed_ms) as u64
     }
 }
 
@@ -1684,7 +1690,7 @@ mod tests {
 
         let result = engine.search(&board, SearchLimits::infinite().with_nodes(1000));
 
-        let total = result.stats.nodes + result.stats.qnodes;
+        let total = result.stats.total_nodes();
         assert!(
             total <= 1000,
             "Search must respect node limit, used {}",

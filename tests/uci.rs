@@ -330,6 +330,44 @@ fn a_fixed_depth_search_reports_every_depth_and_the_hash_fill() {
 }
 
 #[test]
+fn the_last_info_line_is_not_printed_twice() {
+    for go in ["go depth 6", "go movetime 200", "go nodes 20000"] {
+        let out = run(&format!("position startpos\n{go}\n"), 1);
+        let infos: Vec<&String> = out.iter().filter(|l| l.starts_with("info")).collect();
+        for pair in infos.windows(2) {
+            // The line without its clock-dependent fields.
+            let strip = |l: &str| {
+                let mut kept = Vec::new();
+                let mut tokens = l.split_whitespace();
+                while let Some(t) = tokens.next() {
+                    if t == "time" || t == "nps" {
+                        tokens.next();
+                    } else {
+                        kept.push(t);
+                    }
+                }
+                kept.join(" ")
+            };
+            assert_ne!(strip(pair[0]), strip(pair[1]), "{go}: repeated info line in {out:?}");
+        }
+    }
+}
+
+#[test]
+fn reported_nodes_include_quiescence_and_respect_go_nodes() {
+    // At depth 1 from the start position the main search visits the root and its 20 children;
+    // quiescence adds more. Before, `nodes` reported only the main search (1 at depth 1).
+    let out = run("position startpos\ngo depth 1\n", 1);
+    let line = out.iter().find(|l| l.starts_with("info depth 1 ")).expect("depth 1 info");
+    assert!(info_field(line, "nodes").unwrap() > 20, "{line}");
+
+    let out = run("position startpos\ngo nodes 5000\n", 1);
+    let reported: Vec<u64> = out.iter().filter_map(|l| info_field(l, "nodes")).collect();
+    assert!(!reported.is_empty(), "{out:?}");
+    assert!(reported.iter().all(|&n| n <= 5000), "{reported:?}");
+}
+
+#[test]
 fn a_huge_move_overhead_still_answers_with_a_move() {
     let out = run("setoption name Move Overhead value 5000\nposition startpos\ngo movetime 200\n", 1);
     assert_ne!(bestmove(&out).expect("bestmove"), "0000");

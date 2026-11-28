@@ -338,7 +338,7 @@ pub fn format_info(result: &SearchResult, elapsed_ms: u128) -> String {
     }
 
     // Nodes and NPS.
-    info.push_str(&format!(" nodes {}", result.stats.nodes));
+    info.push_str(&format!(" nodes {}", result.stats.total_nodes()));
     info.push_str(&format!(" nps {}", result.stats.nps(elapsed_ms)));
     info.push_str(&format!(" hashfull {}", result.stats.hashfull));
     info.push_str(&format!(" time {}", elapsed_ms));
@@ -352,6 +352,54 @@ pub fn format_info(result: &SearchResult, elapsed_ms: u128) -> String {
     }
 
     info
+}
+
+/// What the last streamed `info` line of a search said: enough to tell whether the final result
+/// would only repeat it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamedInfo {
+    pub depth: u8,
+    pub score: i32,
+    pub pv: Vec<Move>,
+    pub nodes: u64,
+}
+
+impl StreamedInfo {
+    pub fn of(result: &SearchResult) -> Self {
+        Self {
+            depth: result.depth,
+            score: result.score,
+            pv: result.pv.clone(),
+            nodes: result.stats.total_nodes(),
+        }
+    }
+}
+
+/// The `info` line to print when a search ends, just before `bestmove`, given the last line
+/// streamed while it ran. None when that line already said everything. When only the node
+/// count grew (the search went on into an iteration it did not finish, or helper threads
+/// added theirs), a short line reports the final count without repeating depth, score and PV.
+pub fn format_final_info(
+    result: &SearchResult,
+    elapsed_ms: u128,
+    last: Option<&StreamedInfo>,
+) -> Option<String> {
+    match last {
+        Some(last)
+            if last.depth == result.depth && last.score == result.score && last.pv == result.pv =>
+        {
+            (result.stats.total_nodes() > last.nodes).then(|| {
+                format!(
+                    "info nodes {} nps {} hashfull {} time {}",
+                    result.stats.total_nodes(),
+                    result.stats.nps(elapsed_ms),
+                    result.stats.hashfull,
+                    elapsed_ms
+                )
+            })
+        }
+        _ => Some(format_info(result, elapsed_ms)),
+    }
 }
 
 /// Format bestmove response.
@@ -449,6 +497,42 @@ pub fn parse_uci_move(s: &str, legal_moves: &[Move]) -> Option<Move> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn result_at(depth: u8, score: i32, nodes: u64, qnodes: u64) -> SearchResult {
+        let mut r = SearchResult { depth, score, ..SearchResult::default() };
+        r.stats.nodes = nodes;
+        r.stats.qnodes = qnodes;
+        r
+    }
+
+    #[test]
+    fn info_nodes_include_quiescence() {
+        let line = format_info(&result_at(5, 10, 300, 700), 1000);
+        assert!(line.contains(" nodes 1000 "), "{line}");
+        assert!(line.contains(" nps 1000 "), "{line}");
+    }
+
+    #[test]
+    fn final_info_is_not_a_copy_of_the_last_streamed_line() {
+        let r = result_at(7, 25, 100, 50);
+        let streamed = StreamedInfo::of(&r);
+        assert_eq!(format_final_info(&r, 40, Some(&streamed)), None);
+    }
+
+    #[test]
+    fn final_info_reports_nodes_spent_after_the_last_streamed_line() {
+        let streamed = StreamedInfo::of(&result_at(7, 25, 100, 50));
+        let line = format_final_info(&result_at(7, 25, 400, 100), 100, Some(&streamed)).unwrap();
+        assert_eq!(line, "info nodes 500 nps 5000 hashfull 0 time 100");
+    }
+
+    #[test]
+    fn final_info_is_full_when_it_differs_or_nothing_was_streamed() {
+        let r = result_at(8, 30, 100, 50);
+        let older = StreamedInfo::of(&result_at(7, 25, 90, 40));
+        assert_eq!(format_final_info(&r, 40, Some(&older)), Some(format_info(&r, 40)));
+        assert_eq!(format_final_info(&r, 40, None), Some(format_info(&r, 40)));
+    }
 
     #[test]
     fn parse_uci_int_tolerates_negative_and_overflow() {
