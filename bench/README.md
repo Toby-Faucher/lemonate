@@ -79,7 +79,7 @@ all cores at once (at `nice 10`) and two runs never disagree. It says nothing ab
 use or speed, and a small point change is not an Elo change: a change that loses points can
 still win games. Read it as "did this break or clearly help the engine's judgement", then run the SPRT.
 
-On main at 6d062aa (bawn, load ~20, 18 engines): 596/1500 solved, 7838/15000 points at 100 000 nodes
+On main at 6d062aa, unchanged at c9e2aeb (bawn, load ~20, 18 engines): 596/1500 solved, 7838/15000 points at 100 000 nodes
 in 26 s; 703/1500 solved, 8871 points at 1 000 000 nodes in 259 s. The default in `config.json` is
 100 000 only, to keep a per-commit run under a minute; pass `--nodes 1000000` for the finer reading.
 `tests/sts.rs` runs every 10th position (150) at 30 000 nodes in CI, 48/150 solved and 686 points on that main, in about 3 s on 4 engines, and fails below

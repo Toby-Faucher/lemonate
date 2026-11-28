@@ -20,7 +20,7 @@ const SUITE: &str = include_str!("../bench/sts/sts.epd");
 const EVERY: usize = 10;
 const HASH_MB: u32 = 16;
 const NODES: u64 = 30_000;
-/// Main at 6d062aa (November 2026): 48/150 solved, 686/1500 points at 30 000 nodes.
+/// Main at 6d062aa and c9e2aeb (November 2026): 48/150 solved, 686/1500 points at 30 000 nodes.
 const SOLVED_FLOOR: usize = 43;
 const POINTS_FLOOR: u32 = 620;
 
