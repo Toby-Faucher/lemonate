@@ -46,3 +46,5 @@ time of writing.
 - [x] 0040-probcut: ProbCut in non-PV nodes at depth >= 5 **Result: stopped by hand at 2124 games with no verdict; re-run (0040-probcut-rerun) inconclusive, +14.2 ± 8.8 Elo, 4000 games. Merged in the 0042 stack.**
 - [x] 0041-stack-4: 0033, 0034, 0035 and 0039 together against 9e89100 **Result: accepted, +61.4 ± 19.8 Elo, 801 games, LLR 2.96.**
 - [x] 0042-stack-5: 0041 plus 0040 against 9e89100 **Result: accepted, +75.3 ± 22.1 Elo, 670 games, LLR 2.96. Merged (a9feec6).**
+- [x] 0048-see-pruning-main: re-test of 0032 SEE pruning (#78) on main cad906d with the fastchess runner **Result: accepted, +25.9 ± 12.4 Elo, 1824 games, LLR 2.94. Merged (#78).**
+- [x] 0049-razoring-on-see: re-test of 0031 razoring (#79) stacked on main + 0048 **Result: stopped at a fixed budget, +0.6 ± 8.0 Elo, 4022 games, LLR -0.57; no gain on top of SEE pruning. Not merged.**

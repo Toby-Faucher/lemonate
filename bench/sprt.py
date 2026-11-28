@@ -508,6 +508,8 @@ def wait(args):
     down = 0
     while True:
         res = status_one(args.name)
+        if res["state"] == "unknown":  # cancelled (meta renamed) or never started
+            sys.exit(f"{args.name}: no such match (cancelled?)")
         if res["state"] in ("FINISHED", "FAILED"):
             print(fmt(res))
             sys.exit(0 if res["state"] == "FINISHED" else 1)

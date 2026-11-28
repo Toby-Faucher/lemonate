@@ -126,6 +126,21 @@ class Cancel(unittest.TestCase):
         self.assertTrue({os.getpid(), os.getppid()} <= sprt.ancestors())
 
 
+class Wait(unittest.TestCase):
+    def test_a_cancelled_match_ends_the_wait(self):
+        import argparse
+        with tempfile.TemporaryDirectory() as d:
+            old = sprt.WORK
+            sprt.WORK = Path(d)
+            (Path(d) / "m.cancelled").write_text("{}")
+            try:
+                with self.assertRaises(SystemExit) as cm:
+                    sprt.wait(argparse.Namespace(name="m"))
+                self.assertIn("no such match", str(cm.exception.code))
+            finally:
+                sprt.WORK = old
+
+
 class Names(unittest.TestCase):
     def test_rejects_paths_and_dots(self):
         for bad in ("../x", "a/b", "", "-x", "a b", "a;rm", ".."):
