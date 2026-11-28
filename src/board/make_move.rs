@@ -618,7 +618,7 @@ mod tests {
                                 continue;
                             }
                             assert!(board.make_move(mv));
-                            if walk_next(&mut rng) % 4 == 0 {
+                            if walk_next(&mut rng).is_multiple_of(4) {
                                 assert_eq!(board.position_hash, board.hash_from_scratch(), "make {}", ctx(&board, ply));
                                 assert!(board.unmake_move());
                             }
