@@ -118,11 +118,27 @@ impl PawnStructureEval {
         phase: i32,
         weights: &super::EvalWeights,
     ) -> i32 {
-        let mut mg_score = 0;
-        let mut eg_score = 0;
-
         let white_pawns = board.piece_bitboard(Color::White, crate::PieceType::Pawn);
         let black_pawns = board.piece_bitboard(Color::Black, crate::PieceType::Pawn);
+        let (mg, eg) = self.terms(white_pawns, black_pawns, weights);
+        self.taper(mg, eg, phase)
+    }
+
+    /// Taper `(mg, eg)` pawn terms by `phase`, as `evaluate_with_phase_and_weights` does.
+    pub fn taper(&self, mg: i32, eg: i32, phase: i32) -> i32 {
+        self.phase.taper(mg, eg, phase)
+    }
+
+    /// The untapered `(mg, eg)` pawn-structure score from White's view. It depends only on
+    /// the two pawn bitboards (and the weights), which is what makes [`PawnTable`] exact.
+    pub fn terms(
+        &self,
+        white_pawns: Bitboard,
+        black_pawns: Bitboard,
+        weights: &super::EvalWeights,
+    ) -> (i32, i32) {
+        let mut mg_score = 0;
+        let mut eg_score = 0;
 
         let (w_mg, w_eg) =
             self.evaluate_pawns_with_weights(white_pawns, black_pawns, Color::White, weights);
@@ -134,7 +150,7 @@ impl PawnStructureEval {
         mg_score -= b_mg;
         eg_score -= b_eg;
 
-        self.phase.taper(mg_score, eg_score, phase)
+        (mg_score, eg_score)
     }
 
     #[cfg(test)]
@@ -301,6 +317,57 @@ impl PawnStructureEval {
 }
 
 impl Default for PawnStructureEval {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Number of [`PawnTable`] slots (a power of two).
+const PAWN_TABLE_SIZE: usize = 1 << 14;
+
+/// Cache of untapered pawn-structure terms for the default weights, keyed by the exact pair
+/// of pawn bitboards. Pawn structure changes on few moves, so most nodes hit. The key is the
+/// full bitboards, not a hash, so a hit always returns what [`PawnStructureEval::terms`]
+/// would: the cache can change speed, never the score.
+pub struct PawnTable {
+    entries: Box<[PawnEntry]>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PawnEntry {
+    white: u64,
+    black: u64,
+    mg: i32,
+    eg: i32,
+}
+
+impl PawnTable {
+    pub fn new() -> Self {
+        // An all-zero slot is a valid entry: no pawns scores (0, 0).
+        Self {
+            entries: vec![PawnEntry::default(); PAWN_TABLE_SIZE].into_boxed_slice(),
+        }
+    }
+
+    /// The default-weight terms for this pawn structure, computed with `compute` on a miss.
+    #[inline]
+    pub fn terms(
+        &mut self,
+        white: Bitboard,
+        black: Bitboard,
+        compute: impl FnOnce() -> (i32, i32),
+    ) -> (i32, i32) {
+        let key = (white.0 ^ black.0.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let slot = &mut self.entries[(key >> (64 - PAWN_TABLE_SIZE.trailing_zeros())) as usize];
+        if slot.white != white.0 || slot.black != black.0 {
+            let (mg, eg) = compute();
+            *slot = PawnEntry { white: white.0, black: black.0, mg, eg };
+        }
+        (slot.mg, slot.eg)
+    }
+}
+
+impl Default for PawnTable {
     fn default() -> Self {
         Self::new()
     }
@@ -892,6 +959,27 @@ mod tests {
         for (fen, expected) in cases {
             let board = Board::from_fen_unchecked(fen).unwrap();
             assert_eq!(eval.evaluate(&board), expected, "mismatch for {}", fen);
+        }
+    }
+
+    #[test]
+    fn pawn_table_returns_the_computed_terms() {
+        let eval = PawnStructureEval::new();
+        let w = &super::super::EvalWeights::DEFAULT;
+        let mut table = PawnTable::new();
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "4k3/p7/8/8/8/8/P6P/4K3 w - - 0 1",
+        ] {
+            let board = Board::from_fen(fen).unwrap();
+            let wp = board.piece_bitboard(Color::White, crate::PieceType::Pawn);
+            let bp = board.piece_bitboard(Color::Black, crate::PieceType::Pawn);
+            let expected = eval.terms(wp, bp, w);
+            // Miss, then hit.
+            assert_eq!(table.terms(wp, bp, || eval.terms(wp, bp, w)), expected, "{fen}");
+            assert_eq!(table.terms(wp, bp, || unreachable!("must hit")), expected, "{fen}");
         }
     }
 }
