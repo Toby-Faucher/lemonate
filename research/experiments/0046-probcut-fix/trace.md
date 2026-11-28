@@ -32,6 +32,9 @@ All numbers on bawn, base d74e0d8 (main). STS is the full suite (1500 positions)
    --release -- -D warnings` clean; `bench/bench.py check` PASS, CPU time per node -0.06% (95% CI
    -0.28 .. +0.16), time to depth -5.3% (2 391 196 -> 2 266 758 nodes on the check suite).
    STS 591/1500, 7825 points at 100k (main 596, 7838); 711/1500, 8980 points at 1M (main 703, 8871).
+6. Rebased on cad906d (main with #91, the en passant hash fix), commit dae59e3: tests and clippy
+   pass; `bench.py check` PASS, CPU time per node -1.94% (95% CI -2.19 .. -1.69), time to depth
+   -11.3%. STS 592/1500, 7820 at 100k (main 598, 7830); 707/1500, 8970 at 1M (main 704, 8843).
 
 ## Dropped
 - Quiescence pre-check: worse at 1M nodes, the budget closer to game depth. This engine's
