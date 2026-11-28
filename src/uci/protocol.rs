@@ -296,7 +296,7 @@ pub fn format_uci_id() -> String {
     let mut output = String::new();
     output.push_str("id name Lemonate\n");
     output.push_str("id author Toby\n");
-    output.push_str("\n");
+    output.push('\n');
     output.push_str(&format!(
         "option name Hash type spin default {} min {} max {}\n",
         HASH_DEFAULT_MB, HASH_MIN_MB, HASH_MAX_MB
@@ -309,7 +309,7 @@ pub fn format_uci_id() -> String {
     output.push_str("option name Clear Hash type button\n");
     output.push_str("option name OwnBook type check default false\n");
     output.push_str("option name BookFile type string default <empty>\n");
-    output.push_str("\n");
+    output.push('\n');
     output.push_str("uciok");
     output
 }
@@ -325,9 +325,9 @@ pub fn format_info(result: &SearchResult, elapsed_ms: u128) -> String {
     if is_mate_score(result.score) {
         if let Some(moves) = mate_in(result.score) {
             let mate_moves = if result.score > 0 {
-                moves as i32
+                moves
             } else {
-                -(moves as i32)
+                -moves
             };
             info.push_str(&format!(" score mate {}", mate_moves));
         } else {
@@ -496,8 +496,7 @@ mod tests {
 
     #[test]
     fn info_lines_carry_hashfull() {
-        let mut result = crate::search::SearchResult::default();
-        result.depth = 5;
+        let mut result = crate::search::SearchResult { depth: 5, ..Default::default() };
         result.stats.hashfull = 123;
         let line = format_info(&result, 50);
         assert!(line.contains(" hashfull 123 time 50"), "{line}");

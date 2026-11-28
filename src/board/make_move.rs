@@ -302,15 +302,15 @@ impl Board {
         }
 
         // Rook captured on starting square removes that side's castling
-        if let Some(captured) = mv.captured {
-            if captured.piece_type == PieceType::Rook {
-                match (captured.color, mv.to.file(), mv.to.rank()) {
-                    (Color::White, 0, 0) => self.castling_rights.white_queenside = false,
-                    (Color::White, 7, 0) => self.castling_rights.white_kingside = false,
-                    (Color::Black, 0, 7) => self.castling_rights.black_queenside = false,
-                    (Color::Black, 7, 7) => self.castling_rights.black_kingside = false,
-                    _ => {}
-                }
+        if let Some(captured) = mv.captured
+            && captured.piece_type == PieceType::Rook
+        {
+            match (captured.color, mv.to.file(), mv.to.rank()) {
+                (Color::White, 0, 0) => self.castling_rights.white_queenside = false,
+                (Color::White, 7, 0) => self.castling_rights.white_kingside = false,
+                (Color::Black, 0, 7) => self.castling_rights.black_queenside = false,
+                (Color::Black, 7, 7) => self.castling_rights.black_kingside = false,
+                _ => {}
             }
         }
 

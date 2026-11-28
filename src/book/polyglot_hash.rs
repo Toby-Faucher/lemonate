@@ -258,10 +258,10 @@ pub fn polyglot_hash(board: &Board) -> u64 {
     }
 
     // Hash en passant (ONLY if capture is actually possible)
-    if let Some(ep_sq) = board.en_passant_square() {
-        if can_capture_en_passant(board, ep_sq) {
-            hash ^= POLYGLOT_RANDOM[772 + ep_sq.file() as usize];
-        }
+    if let Some(ep_sq) = board.en_passant_square()
+        && can_capture_en_passant(board, ep_sq)
+    {
+        hash ^= POLYGLOT_RANDOM[772 + ep_sq.file() as usize];
     }
 
     // Hash side to move (Polyglot XORs this only when white to move)

@@ -33,9 +33,7 @@ impl KillerMoveTable {
 
     /// Clear all killer moves (call at start of new search).
     pub fn clear(&mut self) {
-        for ply_killers in &mut self.killers {
-            *ply_killers = [None; KILLERS_PER_PLY];
-        }
+        self.killers.fill([None; KILLERS_PER_PLY]);
     }
 
     /// Store a killer move at the given ply.
@@ -57,10 +55,10 @@ impl KillerMoveTable {
         }
 
         // Don't store if it's already the primary killer.
-        if let Some(primary) = self.killers[ply][0] {
-            if primary == mv {
-                return;
-            }
+        if let Some(primary) = self.killers[ply][0]
+            && primary == mv
+        {
+            return;
         }
 
         // FIFO: shift slot 0 to slot 1, put new move in slot 0.
@@ -79,10 +77,10 @@ impl KillerMoveTable {
         }
 
         for (slot, killer) in self.killers[ply].iter().enumerate() {
-            if let Some(k) = killer {
-                if k == mv {
-                    return Some(slot);
-                }
+            if let Some(k) = killer
+                && k == mv
+            {
+                return Some(slot);
             }
         }
         None

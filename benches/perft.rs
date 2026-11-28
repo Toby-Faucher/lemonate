@@ -14,8 +14,7 @@ fn perft(board: &mut Board, depth: u8) -> u64 {
     }
 
     let mut nodes = 0;
-    for i in 0..buf.len() {
-        let mv = buf[i];
+    for &mv in &buf {
         let undo = board.do_move(mv);
         nodes += perft(board, depth - 1);
         board.undo_move(mv, undo);

@@ -7,9 +7,8 @@
 //! 1. Hash move (from transposition table)
 //! 2. Good captures (MVV-LVA, winning/equal exchanges)
 //! 3. Killer moves (quiet moves that caused cutoffs at this ply)
-//! 4. Counter move (response to opponent's last move)
-//! 5. Quiet moves ordered by history heuristic
-//! 6. Bad captures (losing exchanges)
+//! 4. Quiet moves ordered by history heuristic
+//! 5. Bad captures (losing exchanges)
 
 use crate::bitboard::Bitboard;
 use crate::board::{Move, MoveType};
@@ -36,8 +35,6 @@ pub mod scores {
     /// Killer move bonus.
     pub const KILLER_PRIMARY: i32 = 40_000_000;
     pub const KILLER_SECONDARY: i32 = 39_000_000;
-    /// Counter move bonus.
-    pub const COUNTER_MOVE: i32 = 38_000_000;
     /// Base score for quiet moves (history added to this).
     pub const QUIET_BASE: i32 = 0;
     /// Bad capture penalty.
@@ -147,20 +144,20 @@ impl MoveOrderer {
             let mv = self.moves[i].mv;
 
             // Hash move gets highest priority.
-            if let Some(hash_mv) = &self.hash_move {
-                if mv == *hash_mv {
-                    self.moves[i].score = scores::HASH_MOVE;
-                    continue;
-                }
+            if let Some(hash_mv) = &self.hash_move
+                && mv == *hash_mv
+            {
+                self.moves[i].score = scores::HASH_MOVE;
+                continue;
             }
 
             // Captures are scored by SEE or MVV-LVA.
             // SEE is computed lazily in next(): the provisional score is an
             // upper bound (all good captures keep it), so selection order is
             // identical to eager scoring while most SEEs are never run.
-            if mv.captured.is_some() {
-                self.moves[i].score = scores::GOOD_CAPTURE
-                    + mvv_lva_score(mv.piece.piece_type, mv.captured.unwrap().piece_type);
+            if let Some(captured) = mv.captured {
+                self.moves[i].score =
+                    scores::GOOD_CAPTURE + mvv_lva_score(mv.piece.piece_type, captured.piece_type);
                 self.moves[i].needs_see = true;
                 continue;
             }

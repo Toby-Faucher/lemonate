@@ -39,9 +39,7 @@ impl HistoryTable {
     pub fn clear(&mut self) {
         for color in &mut self.history {
             for from in color {
-                for to in from {
-                    *to = 0;
-                }
+                from.fill(0);
             }
         }
     }
@@ -134,72 +132,6 @@ impl HistoryTable {
 }
 
 impl Default for HistoryTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Counter move heuristic.
-///
-/// Tracks which move is a good response to the opponent's previous move.
-/// If move A is often followed by a strong move B, store B as counter to A.
-/// Indexed by [piece_type][to_square] of the previous move.
-pub struct CounterMoveTable {
-    /// Counter moves: [piece_type][to_square] -> best response
-    counters: [[Option<Move>; 64]; 6],
-}
-
-impl CounterMoveTable {
-    /// Create a new empty counter move table.
-    pub fn new() -> Self {
-        Self {
-            counters: [[None; 64]; 6],
-        }
-    }
-
-    /// Clear all counter moves.
-    pub fn clear(&mut self) {
-        for piece in &mut self.counters {
-            for sq in piece {
-                *sq = None;
-            }
-        }
-    }
-
-    /// Get the counter move for the opponent's previous move.
-    ///
-    /// Returns the move that has historically been a good response
-    /// to the given previous move.
-    #[inline]
-    pub fn get(&self, previous_move: &Move) -> Option<Move> {
-        let piece_type = previous_move.piece.piece_type as usize;
-        let to_sq = previous_move.to.index();
-        self.counters[piece_type][to_sq]
-    }
-
-    /// Store a counter move.
-    ///
-    /// Records that `counter` is a good response when the opponent
-    /// plays `previous_move`.
-    ///
-    /// # Arguments
-    /// * `previous_move` - The opponent's move we're responding to
-    /// * `counter` - The move that worked well as a response
-    #[inline]
-    pub fn store(&mut self, previous_move: &Move, counter: Move) {
-        let piece_type = previous_move.piece.piece_type as usize;
-        let to_sq = previous_move.to.index();
-        self.counters[piece_type][to_sq] = Some(counter);
-    }
-
-    /// Check if a move is the counter move for the given previous move.
-    #[inline]
-    pub fn is_counter(&self, previous_move: &Move, mv: &Move) -> bool {
-        self.get(previous_move).map_or(false, |counter| counter == *mv)
-    }
-}
-
-impl Default for CounterMoveTable {
     fn default() -> Self {
         Self::new()
     }
@@ -352,96 +284,5 @@ mod tests {
         assert!(table.get(Color::White, &best) > 0);
         assert!(table.get(Color::White, &failed1) < 0);
         assert!(table.get(Color::White, &failed2) < 0);
-    }
-
-    // ==================== CounterMoveTable Tests ====================
-
-    #[test]
-    fn test_new_counter_table_is_empty() {
-        let table = CounterMoveTable::new();
-        let prev = make_move("e2", "e4", PieceType::Pawn);
-
-        assert!(table.get(&prev).is_none());
-    }
-
-    #[test]
-    fn test_counter_store_and_retrieve() {
-        let mut table = CounterMoveTable::new();
-        let prev = make_move("e7", "e5", PieceType::Pawn);
-        let counter = make_move("g1", "f3", PieceType::Knight);
-
-        table.store(&prev, counter);
-
-        assert_eq!(table.get(&prev), Some(counter));
-    }
-
-    #[test]
-    fn test_counter_overwrites() {
-        let mut table = CounterMoveTable::new();
-        let prev = make_move("e7", "e5", PieceType::Pawn);
-        let counter1 = make_move("g1", "f3", PieceType::Knight);
-        let counter2 = make_move("d2", "d4", PieceType::Pawn);
-
-        table.store(&prev, counter1);
-        table.store(&prev, counter2);
-
-        assert_eq!(table.get(&prev), Some(counter2));
-    }
-
-    #[test]
-    fn test_counter_is_counter() {
-        let mut table = CounterMoveTable::new();
-        let prev = make_move("e7", "e5", PieceType::Pawn);
-        let counter = make_move("g1", "f3", PieceType::Knight);
-        let other = make_move("d2", "d4", PieceType::Pawn);
-
-        table.store(&prev, counter);
-
-        assert!(table.is_counter(&prev, &counter));
-        assert!(!table.is_counter(&prev, &other));
-    }
-
-    #[test]
-    fn test_counter_clear() {
-        let mut table = CounterMoveTable::new();
-        let prev = make_move("e7", "e5", PieceType::Pawn);
-        let counter = make_move("g1", "f3", PieceType::Knight);
-
-        table.store(&prev, counter);
-        assert!(table.get(&prev).is_some());
-
-        table.clear();
-        assert!(table.get(&prev).is_none());
-    }
-
-    #[test]
-    fn test_counter_different_pieces_independent() {
-        let mut table = CounterMoveTable::new();
-        // Same target square, different piece types.
-        let prev_pawn = make_move("e7", "e5", PieceType::Pawn);
-        let prev_knight = make_move("g8", "e5", PieceType::Knight);
-        let counter1 = make_move("g1", "f3", PieceType::Knight);
-        let counter2 = make_move("d2", "d4", PieceType::Pawn);
-
-        table.store(&prev_pawn, counter1);
-        table.store(&prev_knight, counter2);
-
-        assert_eq!(table.get(&prev_pawn), Some(counter1));
-        assert_eq!(table.get(&prev_knight), Some(counter2));
-    }
-
-    #[test]
-    fn test_counter_different_squares_independent() {
-        let mut table = CounterMoveTable::new();
-        let prev1 = make_move("e7", "e5", PieceType::Pawn);
-        let prev2 = make_move("d7", "d5", PieceType::Pawn);
-        let counter1 = make_move("g1", "f3", PieceType::Knight);
-        let counter2 = make_move("c2", "c4", PieceType::Pawn);
-
-        table.store(&prev1, counter1);
-        table.store(&prev2, counter2);
-
-        assert_eq!(table.get(&prev1), Some(counter1));
-        assert_eq!(table.get(&prev2), Some(counter2));
     }
 }

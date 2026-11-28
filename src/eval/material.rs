@@ -69,3 +69,8 @@ impl MaterialEvaluator {
     }
 }
 
+impl Default for MaterialEvaluator {
+    fn default() -> Self {
+        Self::new()
+    }
+}

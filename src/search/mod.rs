@@ -33,7 +33,7 @@ mod smp;
 mod time_manager;
 mod transposition;
 
-pub use history::{CounterMoveTable, HistoryTable};
+pub use history::HistoryTable;
 pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{is_good_capture, order_captures_into, MoveOrderer, ScoredMove, MAX_MOVES};
 pub use smp::{parallel_search, MAX_THREADS};
@@ -83,12 +83,12 @@ pub const LMR_REDUCTION_LIMIT: i32 = 3;
 static LMR_TABLE: std::sync::LazyLock<[[i32; 256]; 129]> =
     std::sync::LazyLock::new(|| {
         let mut table = [[0i32; 256]; 129];
-        for depth in 0..129 {
-            for move_count in 0..256 {
+        for (depth, row) in table.iter_mut().enumerate() {
+            for (move_count, cell) in row.iter_mut().enumerate() {
                 let ln_depth = (depth as f64).ln();
                 let ln_move_count = (move_count as f64).ln();
                 let reduction = (ln_depth * ln_move_count / 2.0) as i32;
-                table[depth][move_count] = reduction.min(depth as i32 - 1).max(1);
+                *cell = reduction.min(depth as i32 - 1).max(1);
             }
         }
         table
@@ -193,7 +193,7 @@ impl SearchStats {
 }
 
 /// Result of a search operation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SearchResult {
     /// Best move found.
     pub best_move: Option<Move>,
@@ -205,18 +205,6 @@ pub struct SearchResult {
     pub pv: Vec<Move>,
     /// Search statistics.
     pub stats: SearchStats,
-}
-
-impl Default for SearchResult {
-    fn default() -> Self {
-        Self {
-            best_move: None,
-            score: 0,
-            depth: 0,
-            pv: Vec::new(),
-            stats: SearchStats::default(),
-        }
-    }
 }
 
 /// The main search engine.
@@ -231,8 +219,6 @@ pub struct SearchEngine {
     killers: KillerMoveTable,
     /// History heuristic table.
     history: HistoryTable,
-    /// Counter move table.
-    counters: CounterMoveTable,
     /// Position evaluator.
     evaluator: Evaluator,
     /// Time manager.
@@ -266,7 +252,6 @@ impl SearchEngine {
             shared: None,
             killers: KillerMoveTable::new(),
             history: HistoryTable::new(),
-            counters: CounterMoveTable::new(),
             evaluator: Evaluator::new(),
             time_manager: TimeManager::default(),
             stats: SearchStats::default(),
@@ -298,7 +283,6 @@ impl SearchEngine {
         self.tt.clear();
         self.killers.clear();
         self.history.clear();
-        self.counters.clear();
         self.stats.reset();
         self.pv_len = [0; PV_SIZE];
         for buf in &mut self.move_buffers {
@@ -721,12 +705,14 @@ impl SearchEngine {
 
             // TT cutoff for non-PV nodes with sufficient depth (never in a verification
             // search: the entry describes the position with the excluded move included).
-            if !is_pv && excluded.is_none() && entry.depth >= depth as u8 {
-                if let Some(score) = entry.get_score(alpha, beta) {
-                    self.stats.tt_cutoffs += 1;
-                    let adjusted = TranspositionTable::adjust_score_for_retrieval(score, ply);
-                    return adjusted;
-                }
+            if !is_pv
+                && excluded.is_none()
+                && entry.depth >= depth as u8
+                && let Some(score) = entry.get_score(alpha, beta)
+            {
+                self.stats.tt_cutoffs += 1;
+                let adjusted = TranspositionTable::adjust_score_for_retrieval(score, ply);
+                return adjusted;
             }
         }
 
@@ -766,8 +752,7 @@ impl SearchEngine {
         // Reverse futility pruning: static eval far above beta at shallow depth.
         if !is_pv
             && !in_check
-            && depth >= 1
-            && depth <= REVERSE_FUTILITY_MAX_DEPTH
+            && (1..=REVERSE_FUTILITY_MAX_DEPTH).contains(&depth)
             && beta.abs() < MATE_SCORE - MAX_DEPTH as i32
             && self.can_null_move(board, ply)
         {
@@ -791,10 +776,9 @@ impl SearchEngine {
             && depth >= NULL_MOVE_MIN_DEPTH
             && static_eval >= beta
             && self.can_null_move(board, ply)
+            && let Some(score) = self.null_move_prune(board, depth, beta, ply)
         {
-            if let Some(score) = self.null_move_prune(board, depth, beta, ply) {
-                return score;
-            }
+            return score;
         }
 
         // Singular extension: if every move except the hash move fails well below the hash
@@ -834,10 +818,9 @@ impl SearchEngine {
             && !in_check
             && depth >= PROBCUT_MIN_DEPTH
             && beta.abs() < MATE_SCORE - MAX_DEPTH as i32
+            && let Some(score) = self.probcut(board, depth, beta, ply)
         {
-            if let Some(score) = self.probcut(board, depth, beta, ply) {
-                return score;
-            }
+            return score;
         }
 
         // Create move orderer over a stack buffer (no heap allocation).
@@ -1111,10 +1094,10 @@ impl SearchEngine {
         // The same position is reached by many capture orders; reuse earlier results.
         let hash = board.position_hash();
         let original_alpha = alpha;
-        if let Some(entry) = self.tt_probe(hash) {
-            if let Some(score) = entry.get_score(alpha, beta) {
-                return TranspositionTable::adjust_score_for_retrieval(score, ply);
-            }
+        if let Some(entry) = self.tt_probe(hash)
+            && let Some(score) = entry.get_score(alpha, beta)
+        {
+            return TranspositionTable::adjust_score_for_retrieval(score, ply);
         }
 
         // Stand pat - if we're not in check, we can assume we can at least
@@ -1186,8 +1169,8 @@ impl SearchEngine {
             let mv = sm.mv;
             caps_done += 1;
             // Delta pruning - skip captures that can't raise alpha.
-            if !in_check && mv.captured.is_some() {
-                let captured_value = match mv.captured.unwrap().piece_type {
+            if !in_check && let Some(captured) = mv.captured {
+                let captured_value = match captured.piece_type {
                     PieceType::Pawn => 100,
                     PieceType::Knight => 320,
                     PieceType::Bishop => 330,
@@ -1388,9 +1371,7 @@ impl SearchEngine {
         // Cycle guard without hashing overhead: depth-bounded linear scan
         // (max 255 entries for u8 depth; almost always < 20 in practice).
         let mut seen_hashes = [0u64; 256];
-        let mut n_seen = 0usize;
-
-        for _ in 0..max_depth {
+        for n_seen in 0..max_depth as usize {
             let hash = board.position_hash();
 
             // Prevent infinite loops from hash collisions.
@@ -1398,7 +1379,6 @@ impl SearchEngine {
                 break;
             }
             seen_hashes[n_seen] = hash;
-            n_seen += 1;
 
             // Get the best move from TT.
             if let Some(entry) = self.tt_probe(hash) {
@@ -1584,11 +1564,11 @@ mod tests {
         let result = engine.search(&board, SearchLimits::depth(3));
 
         // Knight should NOT capture the pawn on c5 defended by d6 pawn.
-        if let Some(mv) = result.best_move {
-            if mv.captured.is_some() {
-                // If it's a capture, it should be a good capture.
-                assert!(result.score >= -100, "Blundered piece: score = {}", result.score);
-            }
+        if let Some(mv) = result.best_move
+            && mv.captured.is_some()
+        {
+            // If it's a capture, it should be a good capture.
+            assert!(result.score >= -100, "Blundered piece: score = {}", result.score);
         }
     }
 
@@ -1614,7 +1594,7 @@ mod tests {
     fn test_stalemate_is_draw() {
         // Black is stalemated (black to move, king on a8, white king on c7, white queen on b6).
         let board = Board::from_fen("k7/2K5/1Q6/8/8/8/8/8 b - - 0 1").unwrap();
-        let mut engine = SearchEngine::new();
+        let _engine = SearchEngine::new();
 
         // Black has no moves - this position is stalemate.
         let moves = board.generate_legal_moves();
