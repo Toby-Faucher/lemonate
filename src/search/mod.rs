@@ -1328,14 +1328,14 @@ impl SearchEngine {
     fn probcut(&mut self, board: &mut Board, depth: i32, beta: i32, ply: u8) -> Option<i32> {
         let pc_beta = beta + PROBCUT_MARGIN;
         let hash = board.position_hash();
-        // Copy the captures: the per-ply buffer is reused by deeper nodes only at deeper plies,
-        // but a local copy keeps the borrow of self free for the recursive calls.
-        let captures: Vec<Move> = self.move_buffers[ply as usize]
-            .iter()
-            .filter(|m| m.captured.is_some())
-            .copied()
-            .collect();
-        for mv in captures {
+        // Walk this ply's move buffer by index: the searches below use deeper plies' buffers
+        // only, so it stays intact, and copying each move out keeps `self` free to borrow.
+        let n = self.move_buffers[ply as usize].len();
+        for i in 0..n {
+            let mv = self.move_buffers[ply as usize][i];
+            if mv.captured.is_none() {
+                continue;
+            }
             let undo = board.do_move(mv);
             self.path.push(hash);
             let score = -self.negamax(
