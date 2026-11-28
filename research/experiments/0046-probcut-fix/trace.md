@@ -35,6 +35,12 @@ All numbers on bawn, base d74e0d8 (main). STS is the full suite (1500 positions)
 6. Rebased on cad906d (main with #91, the en passant hash fix), commit dae59e3: tests and clippy
    pass; `bench.py check` PASS, CPU time per node -1.94% (95% CI -2.19 .. -1.69), time to depth
    -11.3%. STS 592/1500, 7820 at 100k (main 598, 7830); 707/1500, 8970 at 1M (main 704, 8843).
+7. Rebased on d09c854 (main with #78, SEE pruning in the move loop); the only conflict was the
+   `see` import, which main now exports. Tests and clippy pass; `bench.py check` PASS, CPU time per
+   node +0.74% (95% CI +0.55 .. +0.92), nodes +2.5%, time to depth +3.4%. STS 592/1500, 7911 at
+   100k (main 600, 7895); 693/1500, 8874 at 1M (main 699, 8923); the SEE filter alone 695/1500,
+   8887 at 1M. With SEE pruning in main the 1M gain is gone: STS now reads neutral (within about
+   50 points either way), so the SPRT decides.
 
 ## Dropped
 - Quiescence pre-check: worse at 1M nodes, the budget closer to game depth. This engine's
