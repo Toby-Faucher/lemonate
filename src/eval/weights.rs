@@ -1,4 +1,7 @@
 use super::king_safety::{
+    KING_ATTACKER_WEIGHT_EG, KING_ATTACKER_WEIGHT_MG, KING_ATTACK_VALUE_EG, KING_ATTACK_VALUE_MG,
+    KING_NO_ENEMY_QUEEN_EG, KING_NO_ENEMY_QUEEN_MG, KING_SAFETY_ADJUST_EG, KING_SAFETY_ADJUST_MG,
+    KING_SAFE_CHECK_EG, KING_SAFE_CHECK_MG, KING_WEAK_SQUARES_EG, KING_WEAK_SQUARES_MG,
     OPEN_FILE_NEAR_KING_EG, OPEN_FILE_NEAR_KING_MG, PAWN_SHIELD_CLOSE_EG, PAWN_SHIELD_CLOSE_MG,
     PAWN_SHIELD_FAR_EG, PAWN_SHIELD_FAR_MG, SEMI_OPEN_FILE_NEAR_KING_EG,
     SEMI_OPEN_FILE_NEAR_KING_MG,
@@ -70,7 +73,27 @@ pub struct EvalWeights {
 
     pub bishop_pair_mg: i32,
     pub bishop_pair_eg: i32,
+
+    // King attack (see `king_safety.rs`); last in `to_vec`, at `KING_ATTACK_RANGE`.
+    pub king_attacker_weight_mg: [i32; 4],
+    pub king_attacker_weight_eg: [i32; 4],
+    pub king_attack_value_mg: i32,
+    pub king_attack_value_eg: i32,
+    pub king_weak_squares_mg: i32,
+    pub king_weak_squares_eg: i32,
+    pub king_no_enemy_queen_mg: i32,
+    pub king_no_enemy_queen_eg: i32,
+    pub king_safe_check_mg: [i32; 4],
+    pub king_safe_check_eg: [i32; 4],
+    pub king_safety_adjust_mg: i32,
+    pub king_safety_adjust_eg: i32,
 }
+
+/// Number of values in `EvalWeights::to_vec`.
+pub const WEIGHT_COUNT: usize = 768 + 24 + 8 + 132 + 2 + 24;
+
+/// Where the king-attack weights sit in `EvalWeights::to_vec`.
+pub const KING_ATTACK_RANGE: std::ops::Range<usize> = WEIGHT_COUNT - 24..WEIGHT_COUNT;
 
 impl EvalWeights {
     pub const DEFAULT: EvalWeights = EvalWeights {
@@ -118,13 +141,25 @@ impl EvalWeights {
         queen_mobility_eg: QUEEN_MOBILITY_EG,
         bishop_pair_mg: BISHOP_PAIR_MG,
         bishop_pair_eg: BISHOP_PAIR_EG,
+        king_attacker_weight_mg: KING_ATTACKER_WEIGHT_MG,
+        king_attacker_weight_eg: KING_ATTACKER_WEIGHT_EG,
+        king_attack_value_mg: KING_ATTACK_VALUE_MG,
+        king_attack_value_eg: KING_ATTACK_VALUE_EG,
+        king_weak_squares_mg: KING_WEAK_SQUARES_MG,
+        king_weak_squares_eg: KING_WEAK_SQUARES_EG,
+        king_no_enemy_queen_mg: KING_NO_ENEMY_QUEEN_MG,
+        king_no_enemy_queen_eg: KING_NO_ENEMY_QUEEN_EG,
+        king_safe_check_mg: KING_SAFE_CHECK_MG,
+        king_safe_check_eg: KING_SAFE_CHECK_EG,
+        king_safety_adjust_mg: KING_SAFETY_ADJUST_MG,
+        king_safety_adjust_eg: KING_SAFETY_ADJUST_EG,
     };
 
     /// Flattens every tunable scalar into one vector, in a fixed order,
     /// for the coordinate-descent optimizer to iterate over. Paired
     /// with `from_vec`.
     pub fn to_vec(&self) -> Vec<i32> {
-        let mut v = Vec::with_capacity(768 + 24 + 8 + 132 + 2);
+        let mut v = Vec::with_capacity(WEIGHT_COUNT);
         for table in &self.pst_mg {
             v.extend_from_slice(table);
         }
@@ -159,14 +194,26 @@ impl EvalWeights {
         v.extend_from_slice(&self.queen_mobility_eg);
         v.push(self.bishop_pair_mg);
         v.push(self.bishop_pair_eg);
+        v.extend_from_slice(&self.king_attacker_weight_mg);
+        v.extend_from_slice(&self.king_attacker_weight_eg);
+        v.push(self.king_attack_value_mg);
+        v.push(self.king_attack_value_eg);
+        v.push(self.king_weak_squares_mg);
+        v.push(self.king_weak_squares_eg);
+        v.push(self.king_no_enemy_queen_mg);
+        v.push(self.king_no_enemy_queen_eg);
+        v.extend_from_slice(&self.king_safe_check_mg);
+        v.extend_from_slice(&self.king_safe_check_eg);
+        v.push(self.king_safety_adjust_mg);
+        v.push(self.king_safety_adjust_eg);
+        debug_assert_eq!(v.len(), WEIGHT_COUNT);
         v
     }
 
     /// Rebuilds an `EvalWeights` from a vector produced by `to_vec`.
-    /// Panics if `v.len()` doesn't match the expected total (768 + 24
-    /// + 8 + 132 + 2 = 934).
+    /// Panics if `v.len()` is not `WEIGHT_COUNT`.
     pub fn from_vec(v: &[i32]) -> Self {
-        assert_eq!(v.len(), 768 + 24 + 8 + 132 + 2, "unexpected parameter vector length");
+        assert_eq!(v.len(), WEIGHT_COUNT, "unexpected parameter vector length");
 
         let mut i = 0;
         let mut take = |n: usize| {
@@ -225,6 +272,22 @@ impl EvalWeights {
         queen_mobility_eg.copy_from_slice(take(28));
         let bishop_pair_mg = take(1)[0];
         let bishop_pair_eg = take(1)[0];
+        let mut king_attacker_weight_mg = [0i32; 4];
+        king_attacker_weight_mg.copy_from_slice(take(4));
+        let mut king_attacker_weight_eg = [0i32; 4];
+        king_attacker_weight_eg.copy_from_slice(take(4));
+        let king_attack_value_mg = take(1)[0];
+        let king_attack_value_eg = take(1)[0];
+        let king_weak_squares_mg = take(1)[0];
+        let king_weak_squares_eg = take(1)[0];
+        let king_no_enemy_queen_mg = take(1)[0];
+        let king_no_enemy_queen_eg = take(1)[0];
+        let mut king_safe_check_mg = [0i32; 4];
+        king_safe_check_mg.copy_from_slice(take(4));
+        let mut king_safe_check_eg = [0i32; 4];
+        king_safe_check_eg.copy_from_slice(take(4));
+        let king_safety_adjust_mg = take(1)[0];
+        let king_safety_adjust_eg = take(1)[0];
 
         EvalWeights {
             pst_mg,
@@ -257,6 +320,18 @@ impl EvalWeights {
             queen_mobility_eg,
             bishop_pair_mg,
             bishop_pair_eg,
+            king_attacker_weight_mg,
+            king_attacker_weight_eg,
+            king_attack_value_mg,
+            king_attack_value_eg,
+            king_weak_squares_mg,
+            king_weak_squares_eg,
+            king_no_enemy_queen_mg,
+            king_no_enemy_queen_eg,
+            king_safe_check_mg,
+            king_safe_check_eg,
+            king_safety_adjust_mg,
+            king_safety_adjust_eg,
         }
     }
 }
@@ -341,7 +416,17 @@ mod tests {
         // 6 pawn scalars + 8+8 passed-pawn arrays + 2 connected scalars = 24,
         // plus 8 king-safety scalars,
         // plus (9+9+14+14+15+15+28+28) = 132 mobility values,
-        // plus 2 bishop-pair scalars.
-        assert_eq!(EvalWeights::DEFAULT.to_vec().len(), 768 + 24 + 8 + 132 + 2);
+        // plus 2 bishop-pair scalars,
+        // plus 24 king-attack values (4+4 attacker weights, 6 scalars, 4+4 checks, 2 adjust).
+        assert_eq!(EvalWeights::DEFAULT.to_vec().len(), 768 + 24 + 8 + 132 + 2 + 24);
+        assert_eq!(WEIGHT_COUNT, 768 + 24 + 8 + 132 + 2 + 24);
+    }
+
+    #[test]
+    fn king_attack_range_holds_the_king_attack_weights() {
+        let v = EvalWeights::DEFAULT.to_vec();
+        let k = &v[KING_ATTACK_RANGE];
+        assert_eq!(&k[..4], &KING_ATTACKER_WEIGHT_MG);
+        assert_eq!(&k[22..], &[KING_SAFETY_ADJUST_MG, KING_SAFETY_ADJUST_EG]);
     }
 }

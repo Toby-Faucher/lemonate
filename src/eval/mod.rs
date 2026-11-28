@@ -10,13 +10,13 @@ mod pst;
 mod rook;
 mod weights;
 
-pub use king_safety::KingSafetyEval;
+pub use king_safety::{AttackInfo, KingSafetyEval};
 pub use material::MaterialEvaluator;
 pub use mobility::MobilityEval;
 pub use pawn_structure::{PawnStructureEval, PawnTable};
 pub use phase::GamePhase;
 pub use pst::PieceSquareTableEval;
-pub use weights::EvalWeights;
+pub use weights::{EvalWeights, KING_ATTACK_RANGE, WEIGHT_COUNT};
 
 pub struct Evaluator {
     pst: PieceSquareTableEval,
@@ -84,14 +84,14 @@ impl Evaluator {
             Some(table) => table.terms(white_pawns, black_pawns, compute),
             None => compute(),
         };
+        // Mobility walks every piece's attacks once and hands them to king safety.
+        let (mobility, attacks) = self.mobility.evaluate_with_attacks(board, phase, weights);
         self.pst.evaluate_with_phase_and_weights(board, phase, weights)
             + self.pawn_structure.taper(pawn_mg, pawn_eg, phase)
             + self
                 .king_safety
-                .evaluate_with_phase_and_weights(board, phase, weights)
-            + self
-                .mobility
-                .evaluate_with_phase_and_weights(board, phase, weights)
+                .evaluate_with_attacks(board, phase, weights, &attacks)
+            + mobility
             + rook::evaluate(board, phase)
     }
 
@@ -251,6 +251,9 @@ mod tests {
             "r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R w - - 0 1",
             "r2qk2r/pp1n1ppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R w - - 0 1",
             "4k3/8/8/3b4/8/2B1B3/8/4K3 b - - 0 1",
+            // King attacks on both sides.
+            "6k1/5ppp/8/6NQ/8/3B4/5PPP/6K1 w - - 0 1",
+            "r1b2rk1/pp3ppp/2n5/3q4/3P2n1/2PB1N2/P4PPP/R2Q1RK1 b - - 0 1",
         ] {
             let a = evaluator.evaluate(&Board::from_fen(fen).unwrap());
             let b = evaluator.evaluate(&Board::from_fen(&mirror_fen(fen)).unwrap());

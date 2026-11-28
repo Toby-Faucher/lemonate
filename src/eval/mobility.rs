@@ -3,6 +3,7 @@ use crate::magic::ATTACK_TABLE;
 use crate::types::{Color, PieceType};
 use crate::Board;
 
+use super::king_safety::AttackInfo;
 use super::phase::GamePhase;
 
 // Mobility bonuses per square attacked (centipawns).
@@ -69,13 +70,30 @@ impl MobilityEval {
         phase: i32,
         weights: &super::EvalWeights,
     ) -> i32 {
-        let (w_mg, w_eg) = self.evaluate_color_with_weights(board, Color::White, weights);
-        let (b_mg, b_eg) = self.evaluate_color_with_weights(board, Color::Black, weights);
+        self.evaluate_with_attacks(board, phase, weights).0
+    }
+
+    /// The mobility score, plus each side's attack maps (`[white, black]`) for king safety.
+    pub fn evaluate_with_attacks(
+        &self,
+        board: &Board,
+        phase: i32,
+        weights: &super::EvalWeights,
+    ) -> (i32, [AttackInfo; 2]) {
+        let mut white = AttackInfo::new(board, Color::White);
+        let mut black = AttackInfo::new(board, Color::Black);
+        let (w_mg, w_eg) = self.evaluate_color_with_weights(board, Color::White, weights, &mut white);
+        let (b_mg, b_eg) = self.evaluate_color_with_weights(board, Color::Black, weights, &mut black);
 
         let mg_score = w_mg - b_mg;
         let eg_score = w_eg - b_eg;
 
-        self.phase.taper(mg_score, eg_score, phase)
+        (self.phase.taper(mg_score, eg_score, phase), [white, black])
+    }
+
+    /// Both sides' attack maps, without the score.
+    pub fn attack_infos(&self, board: &Board, weights: &super::EvalWeights) -> [AttackInfo; 2] {
+        self.evaluate_with_attacks(board, 0, weights).1
     }
 
     fn evaluate_color_with_weights(
@@ -83,6 +101,7 @@ impl MobilityEval {
         board: &Board,
         color: Color,
         weights: &super::EvalWeights,
+        attacks: &mut AttackInfo,
     ) -> (i32, i32) {
         let mut mg = 0;
         let mut eg = 0;
@@ -105,12 +124,12 @@ impl MobilityEval {
         let blockers = board.all_pieces();
 
         let (knight_mg, knight_eg) =
-            self.evaluate_knight_mobility_with_weights(board, color, friendly, weights);
+            self.evaluate_knight_mobility_with_weights(board, color, friendly, weights, attacks);
         mg += knight_mg;
         eg += knight_eg;
 
         let (bishop_mg, bishop_eg) =
-            self.evaluate_bishop_mobility_with_weights(board, color, friendly, blockers, weights);
+            self.evaluate_bishop_mobility_with_weights(board, color, friendly, blockers, weights, attacks);
         mg += bishop_mg;
         eg += bishop_eg;
         if board.piece_bitboard(color, PieceType::Bishop).0.count_ones() >= 2 {
@@ -119,12 +138,12 @@ impl MobilityEval {
         }
 
         let (rook_mg, rook_eg) =
-            self.evaluate_rook_mobility_with_weights(board, color, friendly, blockers, weights);
+            self.evaluate_rook_mobility_with_weights(board, color, friendly, blockers, weights, attacks);
         mg += rook_mg;
         eg += rook_eg;
 
         let (queen_mg, queen_eg) =
-            self.evaluate_queen_mobility_with_weights(board, color, friendly, blockers, weights);
+            self.evaluate_queen_mobility_with_weights(board, color, friendly, blockers, weights, attacks);
         mg += queen_mg;
         eg += queen_eg;
 
@@ -137,6 +156,7 @@ impl MobilityEval {
         color: Color,
         friendly: Bitboard,
         weights: &super::EvalWeights,
+        info: &mut AttackInfo,
     ) -> (i32, i32) {
         let mut mg = 0;
         let mut eg = 0;
@@ -148,6 +168,7 @@ impl MobilityEval {
         while knights.0 != 0 {
             let sq = knights.pop_lsb().unwrap();
             let attacks = ATTACK_TABLE.knight_attacks(sq);
+            info.add_piece(PieceType::Knight, attacks, weights);
             let mobility = (attacks & !friendly).count_pieces() as usize;
             let mobility = mobility.min(weights.knight_mobility_mg.len() - 1);
 
@@ -165,6 +186,7 @@ impl MobilityEval {
         friendly: Bitboard,
         blockers: Bitboard,
         weights: &super::EvalWeights,
+        info: &mut AttackInfo,
     ) -> (i32, i32) {
         let mut mg = 0;
         let mut eg = 0;
@@ -176,6 +198,7 @@ impl MobilityEval {
         while bishops.0 != 0 {
             let sq = bishops.pop_lsb().unwrap();
             let attacks = ATTACK_TABLE.bishop_attacks(sq, blockers);
+            info.add_piece(PieceType::Bishop, attacks, weights);
             let mobility = (attacks & !friendly).count_pieces() as usize;
             let mobility = mobility.min(weights.bishop_mobility_mg.len() - 1);
 
@@ -193,6 +216,7 @@ impl MobilityEval {
         friendly: Bitboard,
         blockers: Bitboard,
         weights: &super::EvalWeights,
+        info: &mut AttackInfo,
     ) -> (i32, i32) {
         let mut mg = 0;
         let mut eg = 0;
@@ -204,6 +228,7 @@ impl MobilityEval {
         while rooks.0 != 0 {
             let sq = rooks.pop_lsb().unwrap();
             let attacks = ATTACK_TABLE.rook_attacks(sq, blockers);
+            info.add_piece(PieceType::Rook, attacks, weights);
             let mobility = (attacks & !friendly).count_pieces() as usize;
             let mobility = mobility.min(weights.rook_mobility_mg.len() - 1);
 
@@ -221,6 +246,7 @@ impl MobilityEval {
         friendly: Bitboard,
         blockers: Bitboard,
         weights: &super::EvalWeights,
+        info: &mut AttackInfo,
     ) -> (i32, i32) {
         let mut mg = 0;
         let mut eg = 0;
@@ -232,6 +258,7 @@ impl MobilityEval {
         while queens.0 != 0 {
             let sq = queens.pop_lsb().unwrap();
             let attacks = ATTACK_TABLE.queen_attacks(sq, blockers);
+            info.add_piece(PieceType::Queen, attacks, weights);
             let mobility = (attacks & !friendly).count_pieces() as usize;
             let mobility = mobility.min(weights.queen_mobility_mg.len() - 1);
 
