@@ -368,7 +368,7 @@ The score (in centipawns, 100 ≈ one pawn) is a sum of terms:
 |---|---|---|
 | material and piece-square tables | `pst.rs` | each piece is worth a value, plus a bonus or penalty for the square it stands on (knights like the centre, kings like the corner early) |
 | pawn structure | `pawn_structure.rs` | penalties for doubled, isolated and backward pawns; bonuses for passed and connected pawns |
-| king safety | `king_safety.rs` | pawns shielding the king, and open files next to it |
+| king safety | `king_safety.rs` | pawns shielding the king, open files next to it, and how hard enemy pieces attack the squares around it (a danger score that grows with the square of the attack, after Ethereal) |
 | mobility | `mobility.rs` | how many squares each knight, bishop, rook and queen can reach |
 
 The piece-square tables and material values come from the well-known PeSTO evaluation
@@ -415,6 +415,8 @@ The tuner does exactly this. `fit_k` first finds the best scaling constant `K`, 
 `coordinate_descent` tries +1 and -1 on each weight in turn, keeping a change if the error drops,
 and repeats until a full sweep improves nothing. It prints new constants ready to paste into the
 source. Everything is on CPU threads, since the evaluation is cheap.
+`--only king-attack` tunes just the king attack weights and `--step N` tries +N and -N instead of
++1 and -1, which matters for weights in the tens and hundreds.
 
 **Why it matters for what comes next:** a *neural-net* evaluation (NNUE) is the same idea with
 tens of thousands of weights instead of a few hundred. The data pipeline (labelled positions) and
