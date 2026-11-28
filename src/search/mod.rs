@@ -531,6 +531,12 @@ impl SearchEngine {
             }
         }
 
+        // The stats were copied when the last iteration finished. Report every node searched,
+        // including an iteration cut off by time or `stop`, so the final UCI line shows the
+        // real node count and the stop time.
+        result.stats.nodes = self.stats.nodes;
+        result.stats.qnodes = self.stats.qnodes;
+
         // Out of time before even depth 1 produced a move (tiny clock, or a
         // search stopped immediately): still answer with a legal move rather
         // than let the GUI receive `bestmove 0000`. No legal move at all means

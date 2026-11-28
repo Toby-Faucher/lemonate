@@ -397,10 +397,13 @@ fn move_overhead_is_taken_off_the_search_time() {
     // search runs for most of the 300 ms.
     let reserved = run("setoption name Move Overhead value 250\nposition startpos\ngo movetime 300\n", 1);
     let free = run("setoption name Move Overhead value 0\nposition startpos\ngo movetime 300\n", 1);
+    // The latest `time` of any info line. When the search stops inside an iteration, only the
+    // final short `info nodes .. time ..` line carries the stop time; the `info depth` lines
+    // end at the last finished iteration.
     let time = |lines: &[String]| {
         lines
             .iter()
-            .filter(|l| l.starts_with("info depth"))
+            .filter(|l| l.starts_with("info "))
             .filter_map(|l| info_field(l, "time"))
             .max()
             .expect("an info line with a time")
