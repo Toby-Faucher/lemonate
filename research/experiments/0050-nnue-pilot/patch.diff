@@ -1,0 +1,1069 @@
+diff --git a/examples/nnue_eval.rs b/examples/nnue_eval.rs
+new file mode 100644
+index 0000000..e6df8ab
+--- /dev/null
++++ b/examples/nnue_eval.rs
+@@ -0,0 +1,8 @@
++//! Print the NNUE evaluation (side to move, centipawns) of each FEN given on the command line.
++fn main() {
++    let net = lemonate::nnue::Network::embedded();
++    for fen in std::env::args().skip(1) {
++        let board = lemonate::Board::from_fen(&fen).expect("bad FEN");
++        println!("{:>6}  {fen}", net.evaluate(&board));
++    }
++}
+diff --git a/nets/lemonate-1.nnue b/nets/lemonate-1.nnue
+new file mode 100644
+index 0000000..8590e2e
+Binary files /dev/null and b/nets/lemonate-1.nnue differ
+diff --git a/src/bin/nnue-trainer/main.rs b/src/bin/nnue-trainer/main.rs
+new file mode 100644
+index 0000000..97fe9df
+--- /dev/null
++++ b/src/bin/nnue-trainer/main.rs
+@@ -0,0 +1,423 @@
++//! CPU trainer for the `(768 -> H) x 2 -> 1` SCReLU network in `lemonate::nnue`.
++//!
++//! Reads bulletformat `ChessBoard` files (from `datagen`), trains in f32 with Adam on the
++//! mean squared error between `sigmoid(out)` and a blend of `sigmoid(score / 400)` and the game
++//! result, and writes the quantised net in the engine's format (`lemonate::nnue::Network`).
++//! The trainer is deterministic for a given data set, seed and thread count.
++//!
++//! ```text
++//! nnue-trainer --data DIR [--data DIR2] --out net.nnue [--epochs 40] [--threads 4]
++//! ```
++
++use lemonate::nnue::data::{ChessBoard, RECORD_SIZE};
++use lemonate::nnue::{HIDDEN, INPUTS, QA, QB, SCALE};
++use std::io::Write;
++use std::path::PathBuf;
++use std::time::Instant;
++
++const H: usize = HIDDEN;
++/// Weights are kept within this bound so the quantised i16 values cannot overflow.
++const CLIP: f32 = 1.98;
++
++struct Config {
++    data: Vec<PathBuf>,
++    out: PathBuf,
++    epochs: usize,
++    threads: usize,
++    batch: usize,
++    lr: f32,
++    wdl: f32,
++    seed: u64,
++    validation: f64,
++    limit: usize,
++}
++
++const USAGE: &str = "usage: nnue-trainer --data DIR [--data DIR ...] --out FILE [--epochs 40] \
++[--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N]";
++
++fn parse_args() -> Result<Config, String> {
++    let mut cfg = Config {
++        data: Vec::new(),
++        out: PathBuf::new(),
++        epochs: 40,
++        threads: 4,
++        batch: 16384,
++        lr: 0.001,
++        wdl: 0.25,
++        seed: 1,
++        validation: 0.01,
++        limit: usize::MAX,
++    };
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    let mut it = args.iter();
++    while let Some(flag) = it.next() {
++        let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
++        let bad = format!("{flag}: bad value {v}");
++        match flag.as_str() {
++            "--data" => cfg.data.push(PathBuf::from(v)),
++            "--out" => cfg.out = PathBuf::from(v),
++            "--epochs" => cfg.epochs = v.parse().map_err(|_| bad.clone())?,
++            "--threads" => cfg.threads = v.parse().map_err(|_| bad.clone())?,
++            "--batch" => cfg.batch = v.parse().map_err(|_| bad.clone())?,
++            "--lr" => cfg.lr = v.parse().map_err(|_| bad.clone())?,
++            "--wdl" => cfg.wdl = v.parse().map_err(|_| bad.clone())?,
++            "--seed" => cfg.seed = v.parse().map_err(|_| bad.clone())?,
++            "--validation" => cfg.validation = v.parse().map_err(|_| bad.clone())?,
++            "--limit" => cfg.limit = v.parse().map_err(|_| bad.clone())?,
++            _ => return Err(format!("unknown flag {flag}")),
++        }
++    }
++    if cfg.data.is_empty() || cfg.out.as_os_str().is_empty() || cfg.threads == 0 || cfg.batch == 0 {
++        return Err("--data and --out are required".into());
++    }
++    Ok(cfg)
++}
++
++/// One training position's features and target, decoded from its record when used.
++struct Sample {
++    /// Feature indices from the side to move's view, then the other side's.
++    stm: [u16; 32],
++    ntm: [u16; 32],
++    len: usize,
++    target: f32,
++}
++
++fn decode(cb: &ChessBoard, wdl: f32) -> Sample {
++    let mut s = Sample { stm: [0; 32], ntm: [0; 32], len: 0, target: 0.0 };
++    for (pc, sq) in cb.pieces() {
++        let colour = usize::from(pc >> 3);
++        let piece = usize::from(pc & 7);
++        let sq = usize::from(sq);
++        s.stm[s.len] = (colour * 384 + piece * 64 + sq) as u16;
++        s.ntm[s.len] = ((colour ^ 1) * 384 + piece * 64 + (sq ^ 56)) as u16;
++        s.len += 1;
++    }
++    let score = sigmoid(f32::from(cb.score) / SCALE as f32);
++    let result = f32::from(cb.result) / 2.0;
++    s.target = (1.0 - wdl) * score + wdl * result;
++    s
++}
++
++fn sigmoid(x: f32) -> f32 {
++    1.0 / (1.0 + (-x).exp())
++}
++
++fn load(cfg: &Config) -> Vec<ChessBoard> {
++    let mut files = Vec::new();
++    for dir in &cfg.data {
++        for e in std::fs::read_dir(dir).expect("read data dir") {
++            let p = e.expect("dir entry").path();
++            if p.extension().is_some_and(|x| x == "bin") {
++                files.push(p);
++            }
++        }
++    }
++    files.sort();
++    let mut out = Vec::new();
++    for f in files {
++        let bytes = std::fs::read(&f).expect("read data file");
++        let (records, rest) = bytes.as_chunks::<RECORD_SIZE>();
++        assert!(rest.is_empty(), "{} is not a whole number of records", f.display());
++        out.extend(records.iter().map(ChessBoard::from_bytes));
++        if out.len() >= cfg.limit {
++            out.truncate(cfg.limit);
++            break;
++        }
++    }
++    out
++}
++
++/// xorshift64*; drives the shuffles and the initial weights.
++struct Rng(u64);
++
++impl Rng {
++    fn next(&mut self) -> u64 {
++        self.0 ^= self.0 >> 12;
++        self.0 ^= self.0 << 25;
++        self.0 ^= self.0 >> 27;
++        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
++    }
++    fn uniform(&mut self) -> f32 {
++        (self.next() >> 40) as f32 / (1u64 << 24) as f32
++    }
++    fn shuffle<T>(&mut self, v: &mut [T]) {
++        for i in (1..v.len()).rev() {
++            let j = (self.next() % (i as u64 + 1)) as usize;
++            v.swap(i, j);
++        }
++    }
++}
++
++/// All trainable parameters, flat: feature weights `[INPUTS][H]`, feature bias `[H]`,
++/// output weights `[2H]` (side to move first), output bias.
++const FW: usize = 0;
++const FB: usize = FW + INPUTS * H;
++const OW: usize = FB + H;
++const OB: usize = OW + 2 * H;
++const PARAMS: usize = OB + 1;
++
++fn init(rng: &mut Rng) -> Vec<f32> {
++    let mut p = vec![0f32; PARAMS];
++    // Uniform in +-1/sqrt(fan_in), as for a dense layer (fan in 768 and 2H).
++    let a = 1.0 / (INPUTS as f32).sqrt();
++    for w in &mut p[FW..FB] {
++        *w = (rng.uniform() * 2.0 - 1.0) * a;
++    }
++    let b = 1.0 / ((2 * H) as f32).sqrt();
++    for w in &mut p[OW..OB] {
++        *w = (rng.uniform() * 2.0 - 1.0) * b;
++    }
++    p
++}
++
++fn screlu(x: f32) -> f32 {
++    let c = x.clamp(0.0, 1.0);
++    c * c
++}
++
++/// Forward pass; fills the two accumulators and returns the raw output.
++fn forward(p: &[f32], s: &Sample, acc: &mut [f32; 2 * H]) -> f32 {
++    let (us, them) = acc.split_at_mut(H);
++    us.copy_from_slice(&p[FB..OW]);
++    them.copy_from_slice(&p[FB..OW]);
++    for &f in &s.stm[..s.len] {
++        let row = &p[FW + f as usize * H..][..H];
++        us.iter_mut().zip(row).for_each(|(a, w)| *a += w);
++    }
++    for &f in &s.ntm[..s.len] {
++        let row = &p[FW + f as usize * H..][..H];
++        them.iter_mut().zip(row).for_each(|(a, w)| *a += w);
++    }
++    let ow = &p[OW..OB];
++    let mut out = p[OB];
++    for i in 0..2 * H {
++        out += screlu(acc[i]) * ow[i];
++    }
++    out
++}
++
++/// Adds this sample's gradient into `g` and returns its loss.
++fn backward(p: &[f32], s: &Sample, g: &mut [f32], acc: &mut [f32; 2 * H]) -> f32 {
++    let out = forward(p, s, acc);
++    let pred = sigmoid(out);
++    let err = pred - s.target;
++    let d_out = 2.0 * err * pred * (1.0 - pred);
++    g[OB] += d_out;
++    let ow = &p[OW..OB];
++    let mut d_acc = [0f32; 2 * H];
++    for i in 0..2 * H {
++        let x = acc[i];
++        g[OW + i] += d_out * screlu(x);
++        d_acc[i] = if x > 0.0 && x < 1.0 { d_out * ow[i] * 2.0 * x } else { 0.0 };
++    }
++    let (d_us, d_them) = d_acc.split_at(H);
++    for (gb, (a, b)) in g[FB..OW].iter_mut().zip(d_us.iter().zip(d_them)) {
++        *gb += a + b;
++    }
++    for &f in &s.stm[..s.len] {
++        let row = &mut g[FW + f as usize * H..][..H];
++        row.iter_mut().zip(d_us).for_each(|(gw, d)| *gw += d);
++    }
++    for &f in &s.ntm[..s.len] {
++        let row = &mut g[FW + f as usize * H..][..H];
++        row.iter_mut().zip(d_them).for_each(|(gw, d)| *gw += d);
++    }
++    err * err
++}
++
++fn loss_only(p: &[f32], s: &Sample) -> f32 {
++    let mut acc = [0f32; 2 * H];
++    let e = sigmoid(forward(p, s, &mut acc)) - s.target;
++    e * e
++}
++
++struct Adam {
++    m: Vec<f32>,
++    v: Vec<f32>,
++    t: i32,
++}
++
++impl Adam {
++    fn step(&mut self, p: &mut [f32], g: &[f32], lr: f32) {
++        const B1: f32 = 0.9;
++        const B2: f32 = 0.999;
++        const EPS: f32 = 1e-8;
++        self.t += 1;
++        let c1 = 1.0 - B1.powi(self.t);
++        let c2 = 1.0 - B2.powi(self.t);
++        for i in 0..p.len() {
++            self.m[i] = B1 * self.m[i] + (1.0 - B1) * g[i];
++            self.v[i] = B2 * self.v[i] + (1.0 - B2) * g[i] * g[i];
++            let step = lr * (self.m[i] / c1) / ((self.v[i] / c2).sqrt() + EPS);
++            p[i] = (p[i] - step).clamp(-CLIP, CLIP);
++        }
++    }
++}
++
++/// Learning rate for `epoch` (0-based): full rate, then x0.3 at 50%, 75% and 90% of the run.
++fn lr_at(cfg: &Config, epoch: usize) -> f32 {
++    let f = epoch as f32 / cfg.epochs as f32;
++    let drops = [0.5, 0.75, 0.9].iter().filter(|&&d| f >= d).count();
++    cfg.lr * 0.3f32.powi(drops as i32)
++}
++
++/// The engine's file layout (see `lemonate::nnue::Network`): little-endian i16 feature weights
++/// `[INPUTS][H]` x QA, feature bias `[H]` x QA, output weights `[2H]` x QB, output bias x QA*QB.
++fn quantise(p: &[f32]) -> Vec<u8> {
++    let q = |x: f32, s: i32| -> i16 { (x * s as f32).round().clamp(-32767.0, 32767.0) as i16 };
++    let mut out = Vec::with_capacity(2 * PARAMS);
++    for &w in &p[FW..FB] {
++        out.extend_from_slice(&q(w, QA).to_le_bytes());
++    }
++    for &w in &p[FB..OW] {
++        out.extend_from_slice(&q(w, QA).to_le_bytes());
++    }
++    for &w in &p[OW..OB] {
++        out.extend_from_slice(&q(w, QB).to_le_bytes());
++    }
++    out.extend_from_slice(&q(p[OB], QA * QB).to_le_bytes());
++    out
++}
++
++fn save(cfg: &Config, p: &[f32], suffix: &str) {
++    let path = if suffix.is_empty() { cfg.out.clone() } else { cfg.out.with_extension(suffix) };
++    let tmp = path.with_extension("tmp");
++    let mut f = std::fs::File::create(&tmp).expect("create net file");
++    f.write_all(&quantise(p)).expect("write net");
++    // The float weights too, to continue training later.
++    let raw: Vec<u8> = p.iter().flat_map(|x| x.to_le_bytes()).collect();
++    std::fs::write(path.with_extension("f32"), raw).expect("write f32 weights");
++    std::fs::rename(&tmp, &path).expect("rename net file");
++}
++
++fn main() {
++    let cfg = match parse_args() {
++        Ok(c) => c,
++        Err(e) => {
++            eprintln!("{e}\n{USAGE}");
++            std::process::exit(2);
++        }
++    };
++    let t0 = Instant::now();
++    let mut rng = Rng(cfg.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
++    let mut boards = load(&cfg);
++    rng.shuffle(&mut boards);
++    let samples = boards;
++    let n_val = ((samples.len() as f64 * cfg.validation) as usize).min(200_000);
++    let (val, train) = samples.split_at(n_val);
++    let wdl = cfg.wdl;
++    eprintln!(
++        "loaded {} positions ({} train, {} validation) in {:.1} s; hidden {H}, {} threads",
++        samples.len(),
++        train.len(),
++        val.len(),
++        t0.elapsed().as_secs_f64(),
++        cfg.threads
++    );
++    if train.is_empty() {
++        eprintln!("no training data");
++        std::process::exit(1);
++    }
++
++    let mut p = init(&mut rng);
++    let mut adam = Adam { m: vec![0.0; PARAMS], v: vec![0.0; PARAMS], t: 0 };
++    let mut order: Vec<u32> = (0..train.len() as u32).collect();
++    let mut grads: Vec<Vec<f32>> = (0..cfg.threads).map(|_| vec![0f32; PARAMS]).collect();
++    let mut total = vec![0f32; PARAMS];
++
++    for epoch in 0..cfg.epochs {
++        let te = Instant::now();
++        let lr = lr_at(&cfg, epoch);
++        rng.shuffle(&mut order);
++        let mut train_loss = 0f64;
++        for batch in order.chunks(cfg.batch) {
++            let per = batch.len().div_ceil(cfg.threads);
++            let params = &p;
++            let losses: Vec<f64> = std::thread::scope(|s| {
++                let handles: Vec<_> = grads
++                    .iter_mut()
++                    .zip(batch.chunks(per))
++                    .map(|(g, part)| {
++                        s.spawn(move || {
++                            g.fill(0.0);
++                            let mut acc = [0f32; 2 * H];
++                            let mut l = 0f64;
++                            for &i in part {
++                                let smp = decode(&train[i as usize], wdl);
++                                l += f64::from(backward(params, &smp, g, &mut acc));
++                            }
++                            l
++                        })
++                    })
++                    .collect();
++                handles.into_iter().map(|h| h.join().unwrap()).collect()
++            });
++            train_loss += losses.iter().sum::<f64>();
++            let used = batch.len().div_ceil(per);
++            let scale = 1.0 / batch.len() as f32;
++            total.fill(0.0);
++            for g in &grads[..used] {
++                total.iter_mut().zip(g).for_each(|(t, x)| *t += x);
++            }
++            total.iter_mut().for_each(|t| *t *= scale);
++            adam.step(&mut p, &total, lr);
++        }
++        let val_loss = if val.is_empty() {
++            f64::NAN
++        } else {
++            val.iter().map(|b| f64::from(loss_only(&p, &decode(b, wdl)))).sum::<f64>() / val.len() as f64
++        };
++        let secs = te.elapsed().as_secs_f64();
++        eprintln!(
++            "epoch {:>3}/{} lr {lr:.6} train {:.6} val {val_loss:.6} {secs:.1} s ({:.0} pos/s)",
++            epoch + 1,
++            cfg.epochs,
++            train_loss / train.len() as f64,
++            train.len() as f64 / secs
++        );
++        save(&cfg, &p, "");
++    }
++    eprintln!("done in {:.0} s, wrote {}", t0.elapsed().as_secs_f64(), cfg.out.display());
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use lemonate::Board;
++
++    /// The analytic gradient matches a central finite difference in every parameter block.
++    #[test]
++    fn gradient_matches_finite_difference() {
++        let mut rng = Rng(42);
++        let mut p = init(&mut rng);
++        // Larger feature weights so many hidden units sit inside SCReLU's (0, 1) range.
++        p[FB..OW].iter_mut().for_each(|b| *b = 0.3 + 0.4 * rng.uniform());
++        let board = Board::from_fen("r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R b KQkq - 0 1").unwrap();
++        let s = decode(&ChessBoard::from_board(&board, 85, 2), 0.25);
++        let mut g = vec![0f32; PARAMS];
++        let mut acc = [0f32; 2 * H];
++        backward(&p, &s, &mut g, &mut acc);
++
++        let checks = [FW + s.stm[3] as usize * H + 7, FW + s.ntm[5] as usize * H + 100, FB + 11, OW + 3, OW + H + 40, OB];
++        assert!(checks.iter().all(|&i| g[i] != 0.0), "a checked gradient is zero, so the test proves nothing");
++        for i in checks {
++            let eps = 1e-3f32;
++            let mut q = p.clone();
++            q[i] += eps;
++            let up = loss_only(&q, &s);
++            q[i] -= 2.0 * eps;
++            let down = loss_only(&q, &s);
++            let numeric = (up - down) / (2.0 * eps);
++            let tol = 1e-4 + 0.05 * numeric.abs().max(g[i].abs());
++            assert!((numeric - g[i]).abs() <= tol, "param {i}: analytic {} numeric {numeric}", g[i]);
++        }
++    }
++
++    /// The quantised file has the size and layout the engine expects.
++    #[test]
++    fn quantised_net_loads() {
++        let p = init(&mut Rng(7));
++        let bytes = quantise(&p);
++        assert!(lemonate::nnue::Network::from_bytes(&bytes).is_some());
++    }
++}
+diff --git a/src/nnue/mod.rs b/src/nnue/mod.rs
+index 1aab6a1..89a7750 100644
+--- a/src/nnue/mod.rs
++++ b/src/nnue/mod.rs
+@@ -1,3 +1,415 @@
+-//! NNUE evaluation: training-data format (and, later, the network).
++//! NNUE evaluation: a `(768 -> HIDDEN) x 2 -> 1` network with SCReLU activation.
++//!
++//! Each side has an accumulator: the hidden layer's input sums, seen from that side (its own
++//! pieces first, the board mirrored for Black). A move changes only a few input features, so
++//! the search keeps a stack of accumulators and updates them by adding and subtracting weight
++//! rows instead of recomputing ([`NnueStack`]). The output combines the side to move's
++//! accumulator with the other side's.
++//!
++//! The net is trained by `src/bin/nnue-trainer` from `src/bin/datagen` data and embedded from
++//! `nets/`; see `research/nnue/README.md`.
+ 
+ pub mod data;
++
++use crate::board::{Move, MoveType};
++use crate::{Board, Color, Piece, PieceType, Square};
++use std::sync::LazyLock;
++
++/// Input features: 2 colours (own, other) x 6 piece types x 64 squares.
++pub const INPUTS: usize = 768;
++/// Hidden neurons per side.
++pub const HIDDEN: usize = 256;
++/// Quantisation of the feature weights and accumulators: 1.0 is stored as QA.
++pub const QA: i32 = 255;
++/// Quantisation of the output weights.
++pub const QB: i32 = 64;
++/// Net output 1.0 is this many centipawns (the trainer's sigmoid scale).
++pub const SCALE: i32 = 400;
++
++/// File name of the embedded net, under `nets/`.
++pub const NET_NAME: &str = "lemonate-1.nnue";
++static NET_BYTES: &[u8] = include_bytes!("../../nets/lemonate-1.nnue");
++const NET_SIZE: usize = 2 * (INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN + 1);
++const _: () = assert!(NET_BYTES.len() == NET_SIZE, "net file does not match the architecture");
++
++/// The quantised network. File layout (little-endian i16, in this order): feature weights
++/// `[INPUTS][HIDDEN]` x QA, feature bias `[HIDDEN]` x QA, output weights `[2 * HIDDEN]` x QB
++/// (side to move first), output bias x QA*QB.
++#[repr(C, align(64))]
++pub struct Network {
++    feature_weights: [[i16; HIDDEN]; INPUTS],
++    feature_bias: [i16; HIDDEN],
++    output_weights: [i16; 2 * HIDDEN],
++    output_bias: i16,
++}
++
++impl Network {
++    /// Parse a net file. `None` if the size is wrong.
++    pub fn from_bytes(bytes: &[u8]) -> Option<Box<Network>> {
++        if bytes.len() != NET_SIZE {
++            return None;
++        }
++        let mut words = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b));
++        // SAFETY: Network is plain i16 arrays, for which all-zero bits are a valid value.
++        let mut net: Box<Network> = unsafe { Box::new_zeroed().assume_init() };
++        for row in net.feature_weights.iter_mut() {
++            row.iter_mut().for_each(|w| *w = words.next().unwrap());
++        }
++        net.feature_bias.iter_mut().for_each(|w| *w = words.next().unwrap());
++        net.output_weights.iter_mut().for_each(|w| *w = words.next().unwrap());
++        net.output_bias = words.next().unwrap();
++        Some(net)
++    }
++
++    /// The embedded net.
++    pub fn embedded() -> &'static Network {
++        static NET: LazyLock<Box<Network>> =
++            LazyLock::new(|| Network::from_bytes(NET_BYTES).expect("embedded net size checked at compile time"));
++        &NET
++    }
++
++    /// Output in centipawns for the side whose accumulator is `us`.
++    pub fn output(&self, us: &[i16; HIDDEN], them: &[i16; HIDDEN]) -> i32 {
++        let (w_us, w_them) = self.output_weights.split_at(HIDDEN);
++        let sum = screlu_dot(us, w_us) + screlu_dot(them, w_them);
++        (sum / QA + i32::from(self.output_bias)) * SCALE / (QA * QB)
++    }
++
++    /// Accumulators computed from scratch, indexed by perspective colour.
++    pub fn refresh(&self, board: &Board) -> Accumulator {
++        let mut acc = Accumulator { v: [self.feature_bias; 2] };
++        for color in [Color::White, Color::Black] {
++            for pt in PIECE_TYPES {
++                for sq in board.piece_bitboard(color, pt) {
++                    let piece = Piece { piece_type: pt, color };
++                    for persp in [Color::White, Color::Black] {
++                        let row = &self.feature_weights[feature(persp, piece, sq)];
++                        add_row(&mut acc.v[persp as usize], row);
++                    }
++                }
++            }
++        }
++        acc
++    }
++
++    /// Evaluation of `board` from scratch, in centipawns for the side to move.
++    pub fn evaluate(&self, board: &Board) -> i32 {
++        self.refresh(board).evaluate(self, board.side_to_move())
++    }
++}
++
++const PIECE_TYPES: [PieceType; 6] = [
++    PieceType::Pawn,
++    PieceType::Knight,
++    PieceType::Bishop,
++    PieceType::Rook,
++    PieceType::Queen,
++    PieceType::King,
++];
++
++/// Input index of `piece` on `sq` as seen by `persp`: own pieces first, ranks mirrored for Black.
++#[inline(always)]
++fn feature(persp: Color, piece: Piece, sq: Square) -> usize {
++    let theirs = usize::from(piece.color != persp);
++    let sq = if persp == Color::White { sq.index() } else { sq.index() ^ 56 };
++    theirs * 384 + piece.piece_type as usize * 64 + sq
++}
++
++/// The hidden-layer sums for both perspectives (`v[Color as usize]`).
++#[derive(Clone, Copy)]
++#[repr(C, align(64))]
++pub struct Accumulator {
++    v: [[i16; HIDDEN]; 2],
++}
++
++impl Accumulator {
++    pub fn evaluate(&self, net: &Network, stm: Color) -> i32 {
++        net.output(&self.v[stm as usize], &self.v[stm.opposite() as usize])
++    }
++}
++
++#[inline(always)]
++fn add_row(acc: &mut [i16; HIDDEN], row: &[i16; HIDDEN]) {
++    acc.iter_mut().zip(row).for_each(|(a, w)| *a = a.wrapping_add(*w));
++}
++
++/// `dst = src + sum(adds) - sum(subs)`, row by row; written as one pass so it vectorises.
++#[inline(always)]
++fn apply(dst: &mut [i16; HIDDEN], src: &[i16; HIDDEN], adds: &[&[i16; HIDDEN]], subs: &[&[i16; HIDDEN]]) {
++    match (adds, subs) {
++        ([a], [s]) => {
++            for i in 0..HIDDEN {
++                dst[i] = src[i].wrapping_add(a[i]).wrapping_sub(s[i]);
++            }
++        }
++        ([a], [s1, s2]) => {
++            for i in 0..HIDDEN {
++                dst[i] = src[i].wrapping_add(a[i]).wrapping_sub(s1[i]).wrapping_sub(s2[i]);
++            }
++        }
++        ([a1, a2], [s1, s2]) => {
++            for i in 0..HIDDEN {
++                dst[i] = src[i]
++                    .wrapping_add(a1[i])
++                    .wrapping_add(a2[i])
++                    .wrapping_sub(s1[i])
++                    .wrapping_sub(s2[i]);
++            }
++        }
++        _ => {
++            *dst = *src;
++            adds.iter().for_each(|a| add_row(dst, a));
++            for s in subs {
++                dst.iter_mut().zip(s.iter()).for_each(|(d, w)| *d = d.wrapping_sub(*w));
++            }
++        }
++    }
++}
++
++/// `sum(clamp(x, 0, QA)^2 * w)`, as `(c * w) * c` so the first product fits i16 (|w| <= 127).
++#[inline]
++fn screlu_dot(x: &[i16; HIDDEN], w: &[i16]) -> i32 {
++    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
++    {
++        // SAFETY: compiled only when AVX2 is enabled for the whole build.
++        unsafe { screlu_dot_avx2(x, w) }
++    }
++    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
++    {
++        screlu_dot_scalar(x, w)
++    }
++}
++
++#[cfg_attr(all(target_arch = "x86_64", target_feature = "avx2"), allow(dead_code))]
++fn screlu_dot_scalar(x: &[i16; HIDDEN], w: &[i16]) -> i32 {
++    x.iter()
++        .zip(w)
++        .map(|(&v, &w)| {
++            let c = i32::from(v).clamp(0, QA);
++            i32::from((c * i32::from(w)) as i16) * c
++        })
++        .sum()
++}
++
++#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
++#[target_feature(enable = "avx2")]
++unsafe fn screlu_dot_avx2(x: &[i16; HIDDEN], w: &[i16]) -> i32 {
++    use std::arch::x86_64::*;
++    assert!(w.len() == HIDDEN);
++    let zero = _mm256_setzero_si256();
++    let qa = _mm256_set1_epi16(QA as i16);
++    let mut sum = _mm256_setzero_si256();
++    for i in (0..HIDDEN).step_by(16) {
++        // SAFETY: i + 16 <= HIDDEN for both slices (checked above); loads are unaligned.
++        let (v, ww) = unsafe {
++            (
++                _mm256_loadu_si256(x.as_ptr().add(i).cast()),
++                _mm256_loadu_si256(w.as_ptr().add(i).cast()),
++            )
++        };
++        let c = _mm256_min_epi16(_mm256_max_epi16(v, zero), qa);
++        let cw = _mm256_mullo_epi16(c, ww);
++        sum = _mm256_add_epi32(sum, _mm256_madd_epi16(cw, c));
++    }
++    let lo = _mm256_castsi256_si128(sum);
++    let hi = _mm256_extracti128_si256(sum, 1);
++    let s = _mm_add_epi32(lo, hi);
++    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
++    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b10_11_00_01));
++    _mm_cvtsi128_si32(s)
++}
++
++/// Accumulators along the line being searched. [`push`](Self::push) only records the move; the
++/// accumulators are brought up to date when a position is evaluated, so moves that are made
++/// and taken back without an evaluation (futility pruning, late move pruning) cost nothing.
++pub struct NnueStack {
++    net: &'static Network,
++    entries: Vec<Entry>,
++    top: usize,
++}
++
++#[derive(Clone, Copy)]
++struct Entry {
++    acc: Accumulator,
++    /// The move that led here from the entry below (unused at the root).
++    mv: Move,
++    fresh: bool,
++}
++
++impl NnueStack {
++    /// Room for `plies` moves above the root.
++    pub fn new(plies: usize) -> Self {
++        let net = Network::embedded();
++        let blank = Entry { acc: Accumulator { v: [[0; HIDDEN]; 2] }, mv: Move::NONE, fresh: false };
++        NnueStack { net, entries: vec![blank; plies + 1], top: 0 }
++    }
++
++    /// Start a new line at `board`.
++    pub fn reset(&mut self, board: &Board) {
++        self.top = 0;
++        self.entries[0].acc = self.net.refresh(board);
++        self.entries[0].fresh = true;
++    }
++
++    /// `mv` is about to be made on the current position.
++    #[inline]
++    pub fn push(&mut self, mv: Move) {
++        self.top += 1;
++        let e = &mut self.entries[self.top];
++        e.mv = mv;
++        e.fresh = false;
++    }
++
++    /// The last pushed move was taken back.
++    #[inline]
++    pub fn pop(&mut self) {
++        self.top -= 1;
++    }
++
++    /// Evaluation of the current position (which must be `board`) for the side to move.
++    pub fn evaluate(&mut self, board: &Board) -> i32 {
++        let mut i = self.top;
++        while !self.entries[i].fresh {
++            i -= 1;
++        }
++        for j in i + 1..=self.top {
++            let (below, above) = self.entries.split_at_mut(j);
++            update(self.net, &below[j - 1].acc, &mut above[0]);
++        }
++        let acc = &self.entries[self.top].acc;
++        debug_assert!(
++            {
++                let full = self.net.refresh(board);
++                full.v == acc.v
++            },
++            "incremental accumulator differs from a refresh"
++        );
++        acc.evaluate(self.net, board.side_to_move())
++    }
++}
++
++/// Fill `e.acc` from `prev` and the move `e.mv`.
++fn update(net: &Network, prev: &Accumulator, e: &mut Entry) {
++    let mv = e.mv;
++    let us = mv.piece.color;
++    let moved_to = match mv.move_type {
++        MoveType::Promotion(pt) => Piece { piece_type: pt, color: us },
++        _ => mv.piece,
++    };
++    // (piece, square) pairs added and removed; at most two of each (castling, captures).
++    let mut adds = [(moved_to, mv.to); 2];
++    let mut subs = [(mv.piece, mv.from); 2];
++    let (mut n_add, mut n_sub) = (1, 1);
++    match mv.move_type {
++        MoveType::Castle => {
++            let rank = mv.to.rank();
++            let (rook_from, rook_to) = if mv.to.file() == 6 { (7, 5) } else { (0, 3) };
++            let rook = Piece { piece_type: PieceType::Rook, color: us };
++            adds[1] = (rook, Square::from_coords(rook_to, rank));
++            subs[1] = (rook, Square::from_coords(rook_from, rank));
++            n_add = 2;
++            n_sub = 2;
++        }
++        MoveType::EnPassant => {
++            let victim = Piece { piece_type: PieceType::Pawn, color: us.opposite() };
++            subs[1] = (victim, Square::from_coords(mv.to.file(), mv.from.rank()));
++            n_sub = 2;
++        }
++        _ => {
++            if let Some(captured) = mv.captured {
++                subs[1] = (captured, mv.to);
++                n_sub = 2;
++            }
++        }
++    }
++    for persp in [Color::White, Color::Black] {
++        let row = |(pc, sq): (Piece, Square)| &net.feature_weights[feature(persp, pc, sq)];
++        let a = [row(adds[0]), row(adds[1])];
++        let s = [row(subs[0]), row(subs[1])];
++        let p = persp as usize;
++        apply(&mut e.acc.v[p], &prev.v[p], &a[..n_add], &s[..n_sub]);
++    }
++    e.fresh = true;
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn screlu_dot_matches_scalar() {
++        let mut x = [0i16; HIDDEN];
++        let mut w = [0i16; HIDDEN];
++        let mut s = 12345u32;
++        for i in 0..HIDDEN {
++            s = s.wrapping_mul(1_103_515_245).wrapping_add(12345);
++            x[i] = ((s >> 16) % 700) as i16 - 200;
++            w[i] = ((s >> 8) % 255) as i16 - 127;
++        }
++        assert_eq!(screlu_dot(&x, &w), screlu_dot_scalar(&x, &w));
++    }
++
++    #[test]
++    fn evaluation_is_colour_symmetric() {
++        let net = Network::embedded();
++        let pairs = [
++            (
++                "r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R w KQkq - 0 1",
++                "r1bqk2r/ppp1bppp/2n1pn2/3p4/3P4/2P2N2/PP1NBPPP/R1BQK2R b KQkq - 0 1",
++            ),
++            ("8/5k2/8/3Pp3/8/8/2K5/8 w - - 0 1", "8/2k5/8/8/3pP3/8/5K2/8 b - - 0 1"),
++        ];
++        for (a, b) in pairs {
++            let ea = net.evaluate(&Board::from_fen(a).unwrap());
++            let eb = net.evaluate(&Board::from_fen(b).unwrap());
++            assert_eq!(ea, eb, "{a} vs {b}");
++        }
++    }
++
++    /// Random games: the incremental stack must agree with a refresh at every ply, through
++    /// captures, castling, en passant and promotions, and after taking moves back.
++    #[test]
++    fn incremental_matches_refresh() {
++        let net = Network::embedded();
++        let fens = [
++            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
++            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
++            "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",
++            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
++        ];
++        let mut seed = 0x1234_5678u64;
++        let mut rand = |n: usize| {
++            seed ^= seed << 13;
++            seed ^= seed >> 7;
++            seed ^= seed << 17;
++            (seed % n as u64) as usize
++        };
++        for fen in fens {
++            for _ in 0..20 {
++                let mut board = Board::from_fen(fen).unwrap();
++                let mut stack = NnueStack::new(64);
++                stack.reset(&board);
++                let mut undo = Vec::new();
++                for _ in 0..40 {
++                    let moves = board.generate_legal_moves();
++                    if moves.is_empty() {
++                        break;
++                    }
++                    let mv = moves[rand(moves.len())];
++                    stack.push(mv);
++                    undo.push((mv, board.do_move(mv)));
++                    // Evaluate only sometimes, so several moves are applied at once.
++                    if rand(3) == 0 {
++                        assert_eq!(stack.evaluate(&board), net.evaluate(&board), "{fen}");
++                    }
++                    if rand(4) == 0 {
++                        let (m, st) = undo.pop().unwrap();
++                        board.undo_move(m, st);
++                        stack.pop();
++                        assert_eq!(stack.evaluate(&board), net.evaluate(&board), "{fen}");
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 34a9c73..827c4e0 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -41,7 +41,8 @@ pub use time_manager::{InfoSink, SearchLimits, TimeControl, TimeManager};
+ pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTable};
+ 
+ use crate::board::{Move, MoveType};
+-use crate::eval::{Evaluator, PawnTable};
++use crate::board::BoardState;
++use crate::nnue::NnueStack;
+ use crate::types::PieceType;
+ use crate::Board;
+ use std::sync::Arc;
+@@ -231,10 +232,8 @@ pub struct SearchEngine {
+     killers: KillerMoveTable,
+     /// History heuristic table.
+     history: HistoryTable,
+-    /// Position evaluator.
+-    evaluator: Evaluator,
+-    /// Pawn-structure cache for `evaluator` (exact, so it never changes a score).
+-    pawn_table: PawnTable,
++    /// NNUE accumulators along the line being searched.
++    nnue: NnueStack,
+     /// Time manager.
+     time_manager: TimeManager,
+     /// Search statistics.
+@@ -266,8 +265,7 @@ impl SearchEngine {
+             shared: None,
+             killers: KillerMoveTable::new(),
+             history: HistoryTable::new(),
+-            evaluator: Evaluator::new(),
+-            pawn_table: PawnTable::new(),
++            nnue: NnueStack::new(MAX_DEPTH as usize + 2),
+             time_manager: TimeManager::default(),
+             stats: SearchStats::default(),
+             pv: [[Move::NONE; PV_SIZE]; PV_SIZE],
+@@ -467,6 +465,7 @@ impl SearchEngine {
+         let mut board = board.clone();
+         board.enable_history();
+         self.seed_path(&board);
++        self.nnue.reset(&board);
+ 
+         let max_depth = max_depth.unwrap_or(MAX_DEPTH).max(1);
+         // Helpers with a stagger above the cap still search the cap.
+@@ -689,7 +688,7 @@ impl SearchEngine {
+ 
+         // Check for maximum ply.
+         if ply >= MAX_DEPTH {
+-            return self.evaluator.evaluate(board);
++            return self.static_eval(board);
+         }
+ 
+         let hash = board.position_hash();
+@@ -766,7 +765,7 @@ impl SearchEngine {
+         } else {
+             hash_entry
+                 .and_then(|e| e.static_eval())
+-                .unwrap_or_else(|| self.evaluator.evaluate_cached(board, &mut self.pawn_table))
++                .unwrap_or_else(|| self.static_eval(board))
+         };
+         // Stored with this node's TT entry so the next visit can skip the evaluation.
+         let tt_eval = (!in_check).then_some(static_eval);
+@@ -933,13 +932,13 @@ impl SearchEngine {
+ 
+             // Make the move (unchecked: it comes from this position's
+             // legal set, already validated during generation).
+-            let undo = board.do_move(mv);
++            let undo = self.make(board, mv);
+ 
+             // Futility pruning - skip quiet moves that can't raise alpha.
+             // Never prune moves that give check: they are tactical even
+             // though is_tactical() can't see that before the move is made.
+             if can_futility_prune && move_count > 1 && !is_tactical && !board.is_in_check() {
+-                board.undo_move(mv, undo);
++                self.unmake(board, mv, undo);
+                 continue;
+             }
+ 
+@@ -954,7 +953,7 @@ impl SearchEngine {
+                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
+                 && !board.is_in_check()
+             {
+-                board.undo_move(mv, undo);
++                self.unmake(board, mv, undo);
+                 continue;
+             }
+ 
+@@ -1001,7 +1000,7 @@ impl SearchEngine {
+ 
+             // Unmake the move.
+             self.path.pop();
+-            board.undo_move(mv, undo);
++            self.unmake(board, mv, undo);
+ 
+             // Check for time out.
+             if self.should_stop() {
+@@ -1127,7 +1126,7 @@ impl SearchEngine {
+ 
+         // Prevent ply overflow and limit quiescence depth.
+         if ply >= MAX_DEPTH {
+-            return self.evaluator.evaluate(board);
++            return self.static_eval(board);
+         }
+ 
+         // Check for time limit periodically.
+@@ -1155,7 +1154,7 @@ impl SearchEngine {
+         } else {
+             tt_entry
+                 .and_then(|e| e.static_eval())
+-                .unwrap_or_else(|| self.evaluator.evaluate_cached(board, &mut self.pawn_table))
++                .unwrap_or_else(|| self.static_eval(board))
+         };
+         let tt_eval = (!in_check).then_some(stand_pat);
+ 
+@@ -1254,9 +1253,9 @@ impl SearchEngine {
+             }
+ 
+             // Make the move (unchecked: from this position's legal set).
+-            let undo = board.do_move(mv);
++            let undo = self.make(board, mv);
+             let score = -self.quiescence(board, -beta, -alpha, ply + 1);
+-            board.undo_move(mv, undo);
++            self.unmake(board, mv, undo);
+ 
+             if score >= beta {
+                 self.tt_store_qs(hash, beta, EntryType::LowerBound, tt_eval);
+@@ -1336,7 +1335,7 @@ impl SearchEngine {
+             .copied()
+             .collect();
+         for mv in captures {
+-            let undo = board.do_move(mv);
++            let undo = self.make(board, mv);
+             self.path.push(hash);
+             let score = -self.negamax(
+                 board,
+@@ -1347,7 +1346,7 @@ impl SearchEngine {
+                 None,
+             );
+             self.path.pop();
+-            board.undo_move(mv, undo);
++            self.unmake(board, mv, undo);
+             if self.should_stop() {
+                 return None;
+             }
+@@ -1461,6 +1460,30 @@ impl SearchEngine {
+         pv
+     }
+ 
++    /// Make `mv` (from this position's legal set) on the searched line.
++    #[inline]
++    fn make(&mut self, board: &mut Board, mv: Move) -> BoardState {
++        self.nnue.push(mv);
++        board.do_move(mv)
++    }
++
++    /// Take back a move made with [`make`](Self::make).
++    #[inline]
++    fn unmake(&mut self, board: &mut Board, mv: Move, undo: BoardState) {
++        board.undo_move(mv, undo);
++        self.nnue.pop();
++    }
++
++    /// Static evaluation of `board`, the current position of the searched line, for the side
++    /// to move. Material that cannot force mate is a draw whatever the net says.
++    #[inline]
++    fn static_eval(&mut self, board: &Board) -> i32 {
++        if board.is_drawn_material() {
++            return 0;
++        }
++        self.nnue.evaluate(board)
++    }
++
+     /// Seed the repetition path with the game history since the last irreversible move.
+     fn seed_path(&mut self, board: &Board) {
+         let history = board.game_history_hashes();
+@@ -1717,16 +1740,20 @@ mod tests {
+         // White pawn starts on e6, so no promotion exists at the root.
+         // At depth 2 (1.e7 <black reply>) quiescence runs with White to
+         // move and only quiescence can play the quiet promotion e8=Q.
+-        // Stand pat there would be a few hundred centipawns at most;
+-        // seeing the promotion gives ~1000.
++        // The score must beat standing pat with the pawn on e7 and come near the
++        // evaluation with the new queen: above the midpoint of the two.
++        let net = crate::nnue::Network::embedded();
++        let stand_pat = net.evaluate(&Board::from_fen("8/1k2P3/8/8/8/8/8/4K3 w - - 1 2").unwrap());
++        let queened = -net.evaluate(&Board::from_fen("4Q3/1k6/8/8/8/8/8/4K3 b - - 0 2").unwrap());
++        assert!(queened > stand_pat + 100, "the net should value the queen: {stand_pat} vs {queened}");
+         let board = Board::from_fen("k7/8/4P3/8/8/8/8/4K3 w - - 0 1").unwrap();
+         let mut engine = SearchEngine::new();
+ 
+         let result = engine.search(&board, SearchLimits::depth(2));
+ 
+         assert!(
+-            result.score > 800,
+-            "Quiescence must see the quiet promotion, got {}",
++            result.score > (stand_pat + queened) / 2,
++            "Quiescence must see the quiet promotion, got {} (stand pat {stand_pat}, queen {queened})",
+             result.score
+         );
+     }
