@@ -69,6 +69,19 @@ pub fn format_weights(weights: &EvalWeights) -> String {
     out.push_str(&format_scalar("BISHOP_PAIR_MG", weights.bishop_pair_mg));
     out.push_str(&format_scalar("BISHOP_PAIR_EG", weights.bishop_pair_eg));
 
+    out.push_str(&format_array("KING_ATTACKER_WEIGHT_MG", &weights.king_attacker_weight_mg));
+    out.push_str(&format_array("KING_ATTACKER_WEIGHT_EG", &weights.king_attacker_weight_eg));
+    out.push_str(&format_scalar("KING_ATTACK_VALUE_MG", weights.king_attack_value_mg));
+    out.push_str(&format_scalar("KING_ATTACK_VALUE_EG", weights.king_attack_value_eg));
+    out.push_str(&format_scalar("KING_WEAK_SQUARES_MG", weights.king_weak_squares_mg));
+    out.push_str(&format_scalar("KING_WEAK_SQUARES_EG", weights.king_weak_squares_eg));
+    out.push_str(&format_scalar("KING_NO_ENEMY_QUEEN_MG", weights.king_no_enemy_queen_mg));
+    out.push_str(&format_scalar("KING_NO_ENEMY_QUEEN_EG", weights.king_no_enemy_queen_eg));
+    out.push_str(&format_array("KING_SAFE_CHECK_MG", &weights.king_safe_check_mg));
+    out.push_str(&format_array("KING_SAFE_CHECK_EG", &weights.king_safe_check_eg));
+    out.push_str(&format_scalar("KING_SAFETY_ADJUST_MG", weights.king_safety_adjust_mg));
+    out.push_str(&format_scalar("KING_SAFETY_ADJUST_EG", weights.king_safety_adjust_eg));
+
     out
 }
 
@@ -173,11 +186,25 @@ pub fn fit_k(positions: &[LabeledPosition], weights: &EvalWeights) -> f64 {
 /// then -1, keeping whichever (if any) reduces the dataset's mean
 /// squared error. Repeats full sweeps over every parameter until a
 /// sweep makes no improvement, or `max_sweeps` is reached.
+#[cfg(test)]
 pub fn coordinate_descent(
     positions: &[LabeledPosition],
     initial: &EvalWeights,
     k: f64,
     max_sweeps: usize,
+) -> (EvalWeights, f64) {
+    coordinate_descent_range(positions, initial, k, max_sweeps, 0..lemonate::WEIGHT_COUNT, 1)
+}
+
+/// [`coordinate_descent`] over only the parameters at `range` in `EvalWeights::to_vec`,
+/// trying `+step` and `-step` on each.
+pub fn coordinate_descent_range(
+    positions: &[LabeledPosition],
+    initial: &EvalWeights,
+    k: f64,
+    max_sweeps: usize,
+    range: std::ops::Range<usize>,
+    step: i32,
 ) -> (EvalWeights, f64) {
     let mut params = initial.to_vec();
     let mut best_error = mean_squared_error(positions, &EvalWeights::from_vec(&params), k);
@@ -185,10 +212,10 @@ pub fn coordinate_descent(
     for sweep in 0..max_sweeps {
         let mut improved_this_sweep = false;
 
-        for i in 0..params.len() {
+        for i in range.clone() {
             let original = params[i];
 
-            params[i] = original + 1;
+            params[i] = original + step;
             let mut error = mean_squared_error(positions, &EvalWeights::from_vec(&params), k);
             if error < best_error {
                 best_error = error;
@@ -196,7 +223,7 @@ pub fn coordinate_descent(
                 continue;
             }
 
-            params[i] = original - 1;
+            params[i] = original - step;
             error = mean_squared_error(positions, &EvalWeights::from_vec(&params), k);
             if error < best_error {
                 best_error = error;
@@ -326,6 +353,25 @@ mod tests {
     }
 
     #[test]
+    fn range_descent_leaves_other_weights_alone() {
+        let positions: Vec<_> = (0..6)
+            .map(|i| LabeledPosition {
+                board: Board::from_fen("6k1/5ppp/8/6NQ/8/8/5PPP/6K1 w - - 0 1").unwrap(),
+                result: if i % 2 == 0 { 0.0 } else { 0.5 },
+            })
+            .collect();
+        let range = lemonate::KING_ATTACK_RANGE;
+        let (tuned, _) =
+            coordinate_descent_range(&positions, &EvalWeights::DEFAULT, 1.0, 2, range.clone(), 4);
+        let (a, b) = (tuned.to_vec(), EvalWeights::DEFAULT.to_vec());
+        for i in 0..a.len() {
+            if !range.contains(&i) {
+                assert_eq!(a[i], b[i], "weight {i} outside the range moved");
+            }
+        }
+    }
+
+    #[test]
     fn format_weights_contains_all_const_names() {
         let output = format_weights(&EvalWeights::DEFAULT);
         for name in [
@@ -345,9 +391,10 @@ mod tests {
     #[test]
     fn format_weights_has_expected_line_count() {
         // 12 PST arrays + 10 pawn-structure consts + 8 king-safety
-        // scalars + 8 mobility arrays + 2 bishop-pair scalars = 40 lines.
+        // scalars + 8 mobility arrays + 2 bishop-pair scalars
+        // + 12 king-attack lines = 52 lines.
         let output = format_weights(&EvalWeights::DEFAULT);
-        assert_eq!(output.lines().count(), 40);
+        assert_eq!(output.lines().count(), 52);
     }
 
     #[test]

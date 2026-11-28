@@ -55,7 +55,7 @@ prints the node count and nodes per second; the node count changes only when the
 |---|---|---|
 | Board, move generation | `src/board`, `src/magic`, `src/bitboard` | Magic bitboards, Zobrist hashing, FEN, make/unmake |
 | Search | `src/search` | Iterative deepening, aspiration windows, principal variation search, transposition table (also in quiescence), null move, ProbCut, reverse futility and futility pruning, late move pruning, late move reductions, the improving heuristic, singular extensions, internal iterative reduction, killers and history, quiescence with SEE, draw detection (repetition, 50-move, dead material), time management that adapts to best-move stability, Lazy SMP |
-| Evaluation | `src/eval` | Tapered material and piece-square tables, pawn structure (cached in a pawn table), king safety, mobility, bishop pair, rooks on open files and the 7th rank, side-to-move tempo; drawn material scores 0 |
+| Evaluation | `src/eval` | Tapered material and piece-square tables, pawn structure (cached in a pawn table), king safety (pawn shield, open files and a king attack score), mobility, bishop pair, rooks on open files and the 7th rank, side-to-move tempo; drawn material scores 0 |
 | UCI | `src/uci` | Search runs on a worker thread so `stop` works at any time |
 | Opening book | `src/book` | Polyglot reader and hashing, used when `OwnBook` is on and `BookFile` is set |
 | Tuner | `src/bin/tuner` | Texel tuning of the evaluation weights from a labelled EPD file |

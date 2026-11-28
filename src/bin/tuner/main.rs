@@ -3,19 +3,43 @@ mod optimizer;
 
 use dataset::load_dataset;
 use lemonate::EvalWeights;
-use optimizer::{coordinate_descent, fit_k, format_weights};
+use optimizer::{coordinate_descent_range, fit_k, format_weights};
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
-        eprintln!("usage: tuner <dataset.epd> [max_sweeps]");
+    let mut positional = Vec::new();
+    let mut only: Option<String> = None;
+    let mut step = 1;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--only" => only = Some(args.next().expect("--only needs a group name")),
+            "--step" => {
+                step = args
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&s: &i32| s > 0)
+                    .expect("--step needs a positive integer")
+            }
+            _ => positional.push(arg),
+        }
+    }
+    if positional.is_empty() {
+        eprintln!("usage: tuner <dataset.epd> [max_sweeps] [--only king-attack] [--step N]");
         std::process::exit(1);
     }
-    let dataset_path = &args[1];
-    let max_sweeps: usize = args
-        .get(2)
+    let dataset_path = &positional[0];
+    let max_sweeps: usize = positional
+        .get(1)
         .map(|s| s.parse().expect("max_sweeps must be a non-negative integer"))
         .unwrap_or(50);
+    let range = match only.as_deref() {
+        None => 0..lemonate::WEIGHT_COUNT,
+        Some("king-attack") => lemonate::KING_ATTACK_RANGE,
+        Some(other) => {
+            eprintln!("unknown --only group {other:?}; known: king-attack");
+            std::process::exit(1);
+        }
+    };
 
     eprintln!("loading dataset from {dataset_path}...");
     let positions = load_dataset(dataset_path);
@@ -29,9 +53,11 @@ fn main() {
     let k = fit_k(&positions, &EvalWeights::DEFAULT);
     eprintln!("K = {k:.4}");
 
-    eprintln!("running coordinate descent (max {max_sweeps} sweeps)...");
+    eprintln!(
+        "running coordinate descent on weights {range:?}, step {step} (max {max_sweeps} sweeps)..."
+    );
     let (tuned, final_error) =
-        coordinate_descent(&positions, &EvalWeights::DEFAULT, k, max_sweeps);
+        coordinate_descent_range(&positions, &EvalWeights::DEFAULT, k, max_sweeps, range, step);
     eprintln!("final error: {final_error:.6}");
 
     eprintln!("\n--- paste the following into pst.rs / pawn_structure.rs / king_safety.rs / mobility.rs ---\n");
@@ -41,6 +67,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use optimizer::coordinate_descent;
     use dataset::LabeledPosition;
     use lemonate::Board;
 
@@ -78,7 +105,7 @@ mod tests {
         let output = format_weights(&tuned);
         assert!(output.contains("MG_PAWN_TABLE"));
         assert!(output.contains("QUEEN_MOBILITY_EG"));
-        assert_eq!(output.lines().count(), 40);
+        assert_eq!(output.lines().count(), 52);
     }
 
     #[test]
