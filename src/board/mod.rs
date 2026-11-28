@@ -128,6 +128,16 @@ impl Board {
         self.en_passant_square
     }
 
+    /// True when a `color` pawn stands on a file next to `sq`, on the same rank: after a double
+    /// push to `sq`, that pawn could capture en passant.
+    #[inline]
+    pub(crate) fn pawn_beside(&self, sq: Square, color: Color) -> bool {
+        let pawns = self.piece_bitboard(color, PieceType::Pawn);
+        let (file, rank) = (sq.file(), sq.rank());
+        (file > 0 && pawns.is_set(Square::from_coords(file - 1, rank)))
+            || (file < 7 && pawns.is_set(Square::from_coords(file + 1, rank)))
+    }
+
     pub fn piece_bitboard(&self, color: Color, piece_type: PieceType) -> Bitboard {
         self.piece_bitboards[color as usize][piece_type as usize]
     }

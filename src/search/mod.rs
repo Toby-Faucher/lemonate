@@ -1969,6 +1969,15 @@ mod tests {
     }
 
     #[test]
+    fn threefold_counts_the_position_right_after_a_double_push() {
+        // 1.e4 (nobody can take on e3), then the knights dance twice: the position after
+        // 1.e4 occurs at plies 1, 5 and, after ...Ng1, 9. The first occurrence followed a
+        // double push, so it must hash the same as the later ones.
+        let root = play(&["e2e4", "g8f6", "g1f3", "f6g8", "f3g1", "g8f6", "g1f3", "f6g8"]);
+        assert!(repeats_after(&root, "f3g1"));
+    }
+
+    #[test]
     fn pawn_move_resets_repetition_scope() {
         // The pawn push is irreversible, so earlier positions can never recur.
         let root = play(&["g1f3", "g8f6", "f3g1", "f6g8", "e2e4", "e7e5", "f1c4", "f8c5"]);
