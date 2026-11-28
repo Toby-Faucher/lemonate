@@ -349,10 +349,20 @@ fn king_danger(
     // attacked twice by them.
     let safe = !board.color_bitboard(them) & (!ours.all | (weak & theirs.twice));
 
+    // Slider lookups only when they have a slider that could use them.
     let occupied = board.all_pieces();
+    let queens = theirs.by[PieceType::Queen as usize];
     let knight_threats = ATTACK_TABLE.knight_attacks(king_sq);
-    let bishop_threats = ATTACK_TABLE.bishop_attacks(king_sq, occupied);
-    let rook_threats = ATTACK_TABLE.rook_attacks(king_sq, occupied);
+    let bishop_threats = if (theirs.by[PieceType::Bishop as usize] | queens).is_not_empty() {
+        ATTACK_TABLE.bishop_attacks(king_sq, occupied)
+    } else {
+        Bitboard(0)
+    };
+    let rook_threats = if (theirs.by[PieceType::Rook as usize] | queens).is_not_empty() {
+        ATTACK_TABLE.rook_attacks(king_sq, occupied)
+    } else {
+        Bitboard(0)
+    };
     let checks = [
         (knight_threats & safe & theirs.by[PieceType::Knight as usize]).count_pieces() as i32,
         (bishop_threats & safe & theirs.by[PieceType::Bishop as usize]).count_pieces() as i32,
