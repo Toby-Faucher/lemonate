@@ -95,8 +95,14 @@ def checkout(commit):
 
 
 def rust_env():
-    """Environment for the local cargo. With rustup and no default toolchain, the newest installed one."""
+    """Environment for the local cargo. Both sides of a match must use one compiler, and an old commit has
+    no rust-toolchain.toml, so with rustup the toolchain this checkout resolves to is pinned for every
+    build (or, with none, the newest installed one)."""
     env = dict(os.environ, CARGO_TERM_COLOR="never", CARGO_INCREMENTAL="0", RUSTFLAGS=RUSTFLAGS)
+    if shutil.which("rustup") and "RUSTUP_TOOLCHAIN" not in env:
+        active = sh("rustup", "show", "active-toolchain", cwd=ROOT)
+        if active.returncode == 0 and active.stdout.split():
+            env["RUSTUP_TOOLCHAIN"] = active.stdout.split()[0]
     if sh("rustc", "--version", env=env).returncode and shutil.which("rustup"):
         tcs = [t for t in sh("rustup", "toolchain", "list").stdout.split()
                if t[:1].isdigit() or t.startswith(("stable", "nightly", "beta"))]
