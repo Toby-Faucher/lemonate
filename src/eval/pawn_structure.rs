@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn test_doubled_pawns_detected() {
         // Two white pawns on the e-file (e2 and e4) with black pawns to block passed pawn bonus
-        let board = Board::from_fen("8/4p3/8/8/4P3/8/4P3/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/4p3/8/8/4P3/8/4P3/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let (mg, eg) = eval.evaluate_pawns(
             board.piece_bitboard(Color::White, crate::PieceType::Pawn),
@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn test_tripled_pawns_detected() {
         // Three white pawns on the e-file, black pawn to block passed
-        let board = Board::from_fen("8/4p3/8/4P3/4P3/8/4P3/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/4p3/8/4P3/4P3/8/4P3/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let (mg, eg) = eval.evaluate_pawns(
             board.piece_bitboard(Color::White, crate::PieceType::Pawn),
@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn test_no_doubled_pawns_with_blockers() {
         // Pawns on different files with enemy blockers
-        let board = Board::from_fen("8/p1p1p1p1/8/8/8/8/P1P1P1P1/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/p1p1p1p1/8/8/8/8/P1P1P1P1/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let (mg, eg) = eval.evaluate_pawns(
             board.piece_bitboard(Color::White, crate::PieceType::Pawn),
@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn test_isolated_pawn_detected() {
         // Single pawn on a-file with black pawn blocking
-        let board = Board::from_fen("8/p7/8/8/8/8/P7/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/p7/8/8/8/8/P7/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let (mg, eg) = eval.evaluate_pawns(
             board.piece_bitboard(Color::White, crate::PieceType::Pawn),
@@ -392,7 +392,7 @@ mod tests {
     #[test]
     fn test_not_isolated_with_adjacent_pawn() {
         // Pawns on adjacent files (d2 and e2) with blockers
-        let board = Board::from_fen("8/3pp3/8/8/8/8/3PP3/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/3pp3/8/8/8/8/3PP3/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let (mg, eg) = eval.evaluate_pawns(
             board.piece_bitboard(Color::White, crate::PieceType::Pawn),
@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn test_isolated_pawn_on_h_file() {
         // Single pawn on h-file with blocker
-        let board = Board::from_fen("8/7p/8/8/8/8/7P/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/7p/8/8/8/8/7P/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let (mg, eg) = eval.evaluate_pawns(
             board.piece_bitboard(Color::White, crate::PieceType::Pawn),
@@ -428,7 +428,7 @@ mod tests {
     #[test]
     fn test_passed_pawn_no_blockers() {
         // White pawn on e5, no black pawns
-        let board = Board::from_fen("8/8/8/4P3/8/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/4P3/8/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let sq = Square::from_algebraic("e5").unwrap();
@@ -440,7 +440,7 @@ mod tests {
     #[test]
     fn test_passed_pawn_blocked_by_enemy() {
         // White pawn on e5, black pawn on e6
-        let board = Board::from_fen("8/8/4p3/4P3/8/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/4p3/4P3/8/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let sq = Square::from_algebraic("e5").unwrap();
@@ -452,7 +452,7 @@ mod tests {
     #[test]
     fn test_passed_pawn_blocked_on_adjacent_file() {
         // White pawn on e5, black pawn on d6
-        let board = Board::from_fen("8/8/3p4/4P3/8/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/3p4/4P3/8/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let sq = Square::from_algebraic("e5").unwrap();
@@ -464,7 +464,7 @@ mod tests {
     #[test]
     fn test_passed_pawn_enemy_behind() {
         // White pawn on e5, black pawn on e4 (behind)
-        let board = Board::from_fen("8/8/8/4P3/4p3/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/4P3/4p3/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let sq = Square::from_algebraic("e5").unwrap();
@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn test_passed_pawn_black() {
         // Black pawn on e4, no white pawns
-        let board = Board::from_fen("8/8/8/8/4p3/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/4p3/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let sq = Square::from_algebraic("e4").unwrap();
@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn test_passed_pawn_bonus_by_rank_white() {
         // Passed pawn on 6th rank (eval_rank 5 for white)
-        let board = Board::from_fen("8/8/4P3/8/8/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/4P3/8/8/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let (mg, eg) = eval.evaluate_pawns(
             board.piece_bitboard(Color::White, crate::PieceType::Pawn),
@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn test_connected_pawns_side_by_side() {
         // Pawns on d4 and e4
-        let board = Board::from_fen("8/8/8/8/3PP3/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/3PP3/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let d4 = Square::from_algebraic("d4").unwrap();
@@ -524,7 +524,7 @@ mod tests {
         // Pawn on e4 defended by d3
         // is_connected_pawn checks (file-1, rank) and (file-1, rank-1)
         // e4 checks d4, d3, f4, f3 - d3 is at (3, 2)
-        let board = Board::from_fen("8/8/8/8/4P3/3P4/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/4P3/3P4/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let d3 = Square::from_algebraic("d3").unwrap();
@@ -540,7 +540,7 @@ mod tests {
     #[test]
     fn test_not_connected_pawns() {
         // Pawns on d2 and f2 (not connected - gap between)
-        let board = Board::from_fen("8/8/8/8/8/8/3P1P2/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/8/8/3P1P2/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let d2 = Square::from_algebraic("d2").unwrap();
@@ -557,7 +557,7 @@ mod tests {
         // c3 checks b3, b2, d3, d2 - none present, NOT connected
         // d4 checks c4, c3, e4, e3 - c3 present, CONNECTED
         // e5 checks d5, d4, f5, f4 - d4 present, CONNECTED
-        let board = Board::from_fen("8/8/8/4P3/3P4/2P5/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/4P3/3P4/2P5/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let c3 = Square::from_algebraic("c3").unwrap();
@@ -579,7 +579,7 @@ mod tests {
     fn test_backward_pawn_basic() {
         // White pawn on e3, friendly pawns on d4 and f4 (both ahead)
         // Black pawn on d5 attacks e4 (the stop square)
-        let board = Board::from_fen("8/8/8/3p4/3P1P2/4P3/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/3p4/3P1P2/4P3/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let e3 = Square::from_algebraic("e3").unwrap();
@@ -592,7 +592,7 @@ mod tests {
     #[test]
     fn test_not_backward_when_connected() {
         // Pawn on e4 with pawn on d4 - connected, so not backward
-        let board = Board::from_fen("8/8/8/8/3PP3/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/3PP3/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let e4 = Square::from_algebraic("e4").unwrap();
@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn test_not_backward_when_isolated() {
         // Single isolated pawn - isolated, not backward
-        let board = Board::from_fen("8/8/8/8/4P3/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/4P3/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let e4 = Square::from_algebraic("e4").unwrap();
@@ -618,7 +618,7 @@ mod tests {
     #[test]
     fn test_not_backward_friendly_pawn_behind() {
         // e4 with d3 behind - not backward since d3 is behind e4
-        let board = Board::from_fen("8/8/8/8/4P3/3P4/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/4P3/3P4/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let e4 = Square::from_algebraic("e4").unwrap();
@@ -634,7 +634,7 @@ mod tests {
         // and a white pawn on d4 attacking the e5 stop square.
         // e6 is not defended from behind (black defenders would be on
         // rank 7), so it is backward.
-        let board = Board::from_fen("8/8/4p3/3p4/3P4/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/4p3/3p4/3P4/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
 
         let e6 = Square::from_algebraic("e6").unwrap();
@@ -648,7 +648,7 @@ mod tests {
 
         // Mirror check: white pawn on e3 with adjacent own pawn ahead on d4
         // and black pawn on d5 attacking e4 is also backward (symmetry).
-        let board_w = Board::from_fen("8/8/8/3p4/3P4/4P3/8/8 w - - 0 1").unwrap();
+        let board_w = Board::from_fen_unchecked("8/8/8/3p4/3P4/4P3/8/8 w - - 0 1").unwrap();
         let e3 = Square::from_algebraic("e3").unwrap();
         let our_w = board_w.piece_bitboard(Color::White, crate::PieceType::Pawn);
         let enemy_w = board_w.piece_bitboard(Color::Black, crate::PieceType::Pawn);
@@ -662,7 +662,7 @@ mod tests {
         // Symmetric pawn structure: blocked pawn rows for both sides.
         // Neither side has passed pawns (each pawn is blocked by an enemy
         // pawn), and connected bonuses cancel out, so the score must be 0.
-        let board = Board::from_fen("8/pppppppp/8/8/8/8/PPPPPPPP/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/pppppppp/8/8/8/8/PPPPPPPP/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let score = eval.evaluate(&board);
 
@@ -673,7 +673,7 @@ mod tests {
     fn test_evaluate_white_passed_pawn_advantage() {
         // White has a passed pawn on e6
         // Use a position where the passed pawn advantage is clear
-        let board = Board::from_fen("8/8/4P3/8/8/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/4P3/8/8/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let score = eval.evaluate(&board);
 
@@ -685,7 +685,7 @@ mod tests {
     #[test]
     fn test_evaluate_white_doubled_pawns_disadvantage() {
         // White has doubled pawns on e-file
-        let board = Board::from_fen("8/pppppppp/8/8/4P3/8/PPPPPPPP/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/pppppppp/8/8/4P3/8/PPPPPPPP/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let score = eval.evaluate(&board);
 
@@ -696,7 +696,7 @@ mod tests {
     #[test]
     fn test_evaluate_black_isolated_pawn_disadvantage() {
         // Black has isolated a-pawn, white has all pawns connected
-        let board = Board::from_fen("8/p4ppp/8/8/8/8/PPPPPPPP/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/p4ppp/8/8/8/8/PPPPPPPP/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let score = eval.evaluate(&board);
 
@@ -707,7 +707,7 @@ mod tests {
     #[test]
     fn test_evaluate_complex_position() {
         // Complex position with multiple features
-        let board = Board::from_fen("8/2pp2p1/2p5/P7/3PP3/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/2pp2p1/2p5/P7/3PP3/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let score = eval.evaluate(&board);
 
@@ -720,7 +720,7 @@ mod tests {
     #[test]
     fn test_empty_board() {
         // No pawns at all
-        let board = Board::from_fen("8/8/8/8/8/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/8/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let score = eval.evaluate(&board);
 
@@ -730,7 +730,7 @@ mod tests {
     #[test]
     fn test_single_white_pawn() {
         // Single white pawn - passed and isolated
-        let board = Board::from_fen("8/8/8/8/4P3/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/8/8/8/4P3/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let (mg, eg) = eval.evaluate_pawns(
             board.piece_bitboard(Color::White, crate::PieceType::Pawn),
@@ -748,7 +748,7 @@ mod tests {
     #[test]
     fn test_pawn_on_7th_rank() {
         // White pawn on 7th rank - about to promote
-        let board = Board::from_fen("8/4P3/8/8/8/8/8/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/4P3/8/8/8/8/8/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let (mg, eg) = eval.evaluate_pawns(
             board.piece_bitboard(Color::White, crate::PieceType::Pawn),
@@ -803,7 +803,7 @@ mod tests {
         ];
 
         for fen in fens {
-            let board = Board::from_fen(fen).unwrap();
+            let board = Board::from_fen_unchecked(fen).unwrap();
             let wp = board.piece_bitboard(Color::White, crate::PieceType::Pawn);
             let bp = board.piece_bitboard(Color::Black, crate::PieceType::Pawn);
 
@@ -833,9 +833,9 @@ mod tests {
         // Explicit white-setup vs rank-flipped black-setup pair, evaluated
         // from their respective sides to move (edge a-file + 7th-rank pawn).
         let white_board =
-            Board::from_fen("8/4P3/8/2P5/8/1P6/P7/8 w - - 0 1").unwrap();
+            Board::from_fen_unchecked("8/4P3/8/2P5/8/1P6/P7/8 w - - 0 1").unwrap();
         let black_board =
-            Board::from_fen("8/p7/1p6/8/2p5/8/4p3/8 b - - 0 1").unwrap();
+            Board::from_fen_unchecked("8/p7/1p6/8/2p5/8/4p3/8 b - - 0 1").unwrap();
         let (w_mg, w_eg) = eval.evaluate_pawns(
             white_board.piece_bitboard(Color::White, crate::PieceType::Pawn),
             white_board.piece_bitboard(Color::Black, crate::PieceType::Pawn),
@@ -860,7 +860,7 @@ mod tests {
     fn weighted_default_matches_unweighted() {
         use crate::eval::EvalWeights;
 
-        let board = Board::from_fen("8/4p3/8/8/4P3/8/4P3/8 w - - 0 1").unwrap();
+        let board = Board::from_fen_unchecked("8/4p3/8/8/4P3/8/4P3/8 w - - 0 1").unwrap();
         let eval = PawnStructureEval::new();
         let white_pawns = board.piece_bitboard(Color::White, crate::PieceType::Pawn);
         let black_pawns = board.piece_bitboard(Color::Black, crate::PieceType::Pawn);
@@ -890,7 +890,7 @@ mod tests {
         ];
         let eval = PawnStructureEval::new();
         for (fen, expected) in cases {
-            let board = Board::from_fen(fen).unwrap();
+            let board = Board::from_fen_unchecked(fen).unwrap();
             assert_eq!(eval.evaluate(&board), expected, "mismatch for {}", fen);
         }
     }

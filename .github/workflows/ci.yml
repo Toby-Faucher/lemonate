@@ -31,6 +31,16 @@ jobs:
       - name: Build both binaries
         run: cargo build --release --bins
 
+  deep-perft:
+    name: deep perft
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # Its own job so the main test run stays fast; about 10 s of perft on bawn.
+      - name: Deep perft counts
+        run: cargo test --release --features slow-tests --test perft
+
   rust-debug:
     name: unit tests with overflow checks
     runs-on: ubuntu-latest

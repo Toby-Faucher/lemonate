@@ -67,7 +67,10 @@ cargo test --release            # unit tests, perft, end-to-end UCI tests
 cargo bench --bench perft       # move generation, evaluation and fixed-depth search timings
 ```
 
-- `tests/perft.rs` pins node counts for standard perft positions.
+- `tests/perft.rs` pins node counts for standard perft positions. Deeper counts sit behind the
+  `slow-tests` feature so the main test run stays fast (CI runs them in their own job):
+  `cargo test --release --features slow-tests --test perft`, about 10 s on bawn.
+- `tests/differential/run.sh` compares perft with Stockfish on thousands of book positions.
 - `tests/uci.rs` starts the real binary and checks protocol behaviour: bad input, tiny clocks,
   negative times, illegal moves in `position`.
 - Some book tests look for `bins/Perfect2021.bin`, which is not in the repository; they skip

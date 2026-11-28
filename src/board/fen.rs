@@ -2,11 +2,24 @@ use crate::types::piece::PieceType;
 use crate::{Board, CastlingRights, Color, FenError, Piece, Square};
 use super::zobrist::{zobrist_en_passant_hash, zobrist_side_to_move_hash};
 impl Board {
+    /// Parse a FEN (four to six fields) and check that the position is playable: one king per
+    /// side, no pawns on the back ranks, and the side not to move not in check.
     pub fn from_fen(fen: &str) -> Result<Self, FenError> {
+        Self::parse_fen(fen, true)
+    }
+
+    /// Parse a FEN without the playability checks of [`Board::from_fen`]. For unit tests and
+    /// tools that look at partial boards (pawns only, no kings); never search such a board.
+    pub fn from_fen_unchecked(fen: &str) -> Result<Self, FenError> {
+        Self::parse_fen(fen, false)
+    }
+
+    fn parse_fen(fen: &str, check: bool) -> Result<Self, FenError> {
         let parts: Vec<&str> = fen.split_whitespace().collect();
         // The halfmove clock and fullmove number are optional: EPD-style records and many
         // book and puzzle files stop after the en passant field.
-        if parts.len() != 4 && parts.len() != 6 {
+        // A FEN with only the halfmove clock (five fields) is accepted too, as other engines do.
+        if !(4..=6).contains(&parts.len()) {
             return Err(FenError::InvalidFormat);
         }
 
@@ -28,13 +41,19 @@ impl Board {
             Some(Square::from_algebraic(parts[3])?)
         };
 
-        if parts.len() == 6 {
-            board.halfmove_clock = parts[4].parse().map_err(|_| FenError::InvalidHalfMove)?;
-            board.fullmove_number = parts[5].parse().map_err(|_| FenError::InvalidFullMove)?;
-        } else {
-            board.halfmove_clock = 0;
-            board.fullmove_number = 1;
+        board.halfmove_clock = match parts.get(4) {
+            Some(f) => f.parse().map_err(|_| FenError::InvalidHalfMove)?,
+            None => 0,
+        };
+        board.fullmove_number = match parts.get(5) {
+            Some(f) => f.parse().map_err(|_| FenError::InvalidFullMove)?,
+            None => 1,
+        };
+
+        if check {
+            board.validate_position()?;
         }
+        board.drop_impossible_castling_rights();
 
         // An en passant square only means something when the pawn that just made the double
         // step is really behind it. Move generation trusts the field, so a bogus square would
@@ -68,6 +87,55 @@ impl Board {
         }
 
         Ok(board)
+    }
+
+    /// Reject boards the search cannot play from: a side without exactly one king (the engine
+    /// would answer `bestmove 0000` or crash), pawns on the back ranks, or a king that could be
+    /// captured.
+    fn validate_position(&mut self) -> Result<(), FenError> {
+        for color in [Color::White, Color::Black] {
+            if self.piece_bitboard(color, PieceType::King).count_pieces() != 1 {
+                return Err(FenError::InvalidKingCount);
+            }
+            let back_ranks = self
+                .piece_bitboard(color, PieceType::Pawn)
+                .into_iter()
+                .any(|sq| sq.rank() == 0 || sq.rank() == 7);
+            if back_ranks {
+                return Err(FenError::InvalidPawnRank);
+            }
+        }
+
+        let them = self.side_to_move.opposite();
+        let their_king = self.piece_bitboard(them, PieceType::King).into_iter().next().unwrap();
+        if self.is_square_attacked(their_king, self.side_to_move) {
+            return Err(FenError::OpponentInCheck);
+        }
+        Ok(())
+    }
+
+    /// Castling rights whose king or rook is not on its home square cannot be used. Drop them,
+    /// so the hash matches the same position reached by moves.
+    fn drop_impossible_castling_rights(&mut self) {
+        let has = |board: &Board, sq: &str, piece_type: PieceType, color: Color| {
+            let sq = Square::from_algebraic(sq).unwrap();
+            board.piece_at(sq) == Some(Piece { piece_type, color })
+        };
+        let (wk, bk) = (
+            has(self, "e1", PieceType::King, Color::White),
+            has(self, "e8", PieceType::King, Color::Black),
+        );
+        let rights = [
+            (wk && has(self, "h1", PieceType::Rook, Color::White)),
+            (wk && has(self, "a1", PieceType::Rook, Color::White)),
+            (bk && has(self, "h8", PieceType::Rook, Color::Black)),
+            (bk && has(self, "a8", PieceType::Rook, Color::Black)),
+        ];
+        let cr = &mut self.castling_rights;
+        cr.white_kingside &= rights[0];
+        cr.white_queenside &= rights[1];
+        cr.black_kingside &= rights[2];
+        cr.black_queenside &= rights[3];
     }
 
     fn parse_piece_placement(&mut self, placement: &str) -> Result<(), FenError> {
@@ -116,8 +184,73 @@ mod tests {
     fn fen_without_move_counters_is_accepted() {
         let board = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -").unwrap();
         assert_eq!(board.halfmove_clock(), 0);
-        assert!(Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0").is_err());
-        assert!(Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w").is_err());
+        let five = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 7").unwrap();
+        assert_eq!(five.halfmove_clock(), 7);
+        assert_eq!(five.fullmove_number, 1);
+        assert!(matches!(
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - x"),
+            Err(FenError::InvalidHalfMove)
+        ));
+        assert!(matches!(
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1 9"),
+            Err(FenError::InvalidFormat)
+        ));
+        assert!(matches!(
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w"),
+            Err(FenError::InvalidFormat)
+        ));
+    }
+
+    #[test]
+    fn boards_without_exactly_one_king_per_side_are_rejected() {
+        for fen in [
+            "8/8/8/8/8/8/8/8 w - - 0 1",           // no kings
+            "8/8/8/4k3/8/8/8/8 w - - 0 1",         // no white king
+            "4k3/8/8/8/8/8/8/8 b - - 0 1",         // no white king, black to move
+            "4k3/8/8/8/8/8/8/K3K3 w - - 0 1",      // two white kings
+            "k3k3/8/8/8/8/8/8/4K3 w - - 0 1",      // two black kings
+        ] {
+            assert!(
+                matches!(Board::from_fen(fen), Err(FenError::InvalidKingCount)),
+                "{fen} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn pawns_on_the_back_ranks_are_rejected() {
+        assert!(matches!(
+            Board::from_fen("4k3/8/8/8/8/8/8/P3K3 w - - 0 1"),
+            Err(FenError::InvalidPawnRank)
+        ));
+        assert!(matches!(
+            Board::from_fen("p3k3/8/8/8/8/8/8/4K3 w - - 0 1"),
+            Err(FenError::InvalidPawnRank)
+        ));
+    }
+
+    #[test]
+    fn side_not_to_move_in_check_is_rejected() {
+        // White to move with the black king attacked by the rook: the king could be taken.
+        assert!(matches!(
+            Board::from_fen("4k3/8/8/8/8/8/8/4RK2 w - - 0 1"),
+            Err(FenError::OpponentInCheck)
+        ));
+        // The same board with black to move is an ordinary check.
+        let board = Board::from_fen("4k3/8/8/8/8/8/8/4RK2 b - - 0 1").unwrap();
+        assert!(board.is_in_check());
+    }
+
+    #[test]
+    fn castling_rights_without_king_and_rook_at_home_are_dropped() {
+        let bogus = Board::from_fen("4k3/8/8/8/8/8/8/4K3 w KQkq - 0 1").unwrap();
+        let plain = Board::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        assert_eq!(bogus.castling_rights(), CastlingRights::none());
+        assert_eq!(bogus.position_hash, plain.position_hash);
+        // Only the h1 rook is home: only white kingside survives.
+        let one = Board::from_fen("r3k3/8/8/8/8/8/8/4K2R w KQkq - 0 1").unwrap();
+        let cr = one.castling_rights();
+        assert!(cr.white_kingside && !cr.white_queenside && !cr.black_kingside && cr.black_queenside);
     }
 
     #[test]
