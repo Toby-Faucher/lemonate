@@ -92,10 +92,16 @@ def needs_uci_overlay(commit):
     return "UciEngine" not in git("show", f"{commit}:src/main.rs", check=False)
 
 
+# Paths whose content is compiled into the binary. `nets` holds the NNUE net that src/nnue embeds with
+# include_bytes!: two commits with the same src/ but different nets build different engines. Commits
+# without a `nets` folder hash as before.
+BINARY_PATHS = ("src", "nets", "Cargo.toml", "Cargo.lock", "build.rs", ".cargo", "rust-toolchain.toml",
+                "rust-toolchain")
+
+
 def src_hash(commit):
     """Hash of everything that can change the compiled binary. Doc-only commits share it."""
-    tree = git("ls-tree", commit, "--", "src", "Cargo.toml", "Cargo.lock", "build.rs", ".cargo",
-               "rust-toolchain.toml", "rust-toolchain", check=False)
+    tree = git("ls-tree", commit, "--", *BINARY_PATHS, check=False)
     if needs_uci_overlay(commit):
         tree += "|uci-main-overlay-v1"
     return hashlib.sha1(tree.encode()).hexdigest()[:16]
@@ -198,7 +204,7 @@ def snapshot_worktree():
     files = sorted(f for f in files if f and (ROOT / f).is_file())
     h = hashlib.sha1()
     for f in files:
-        if f.startswith(("src/", "Cargo")) or f in ("build.rs",):
+        if f.split("/", 1)[0] in BINARY_PATHS:
             h.update(f.encode())
             h.update((ROOT / f).read_bytes())
     sh = "wip-" + h.hexdigest()[:12]

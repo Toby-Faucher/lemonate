@@ -54,7 +54,10 @@ git config core.hooksPath bench/hooks   # run it on every push (once per clone)
 REGRESS, and the pre-push hook (`hooks/pre-push`) blocks a push only on 3. A commit whose engine
 source matches the base passes without measuring, and a PASS for the same pair of sources is
 reused, so re-pushing a rebased or reworded commit costs nothing. Typical run on bawn: 6 s to
-build each side (cached by source hash), 10-40 s to measure.
+build each side (cached by source hash), 10-40 s to measure. The source hash covers everything
+compiled into the binary: `src/`, the embedded NNUE net in `nets/`, and the Cargo and toolchain
+files (`BINARY_PATHS` in `bench.py`). Until November 2026 it left out `nets/`, so a commit that
+changed only the net reused the previous net's binary and results.
 
 How it keeps a busy dev box from deciding the verdict:
 
