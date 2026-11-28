@@ -1,0 +1,43 @@
+diff --git a/nets/lemonate-1.nnue b/nets/lemonate-1.nnue
+index 8590e2e..401de35 100644
+Binary files a/nets/lemonate-1.nnue and b/nets/lemonate-1.nnue differ
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 64f4d4e..b47a553 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1738,25 +1738,21 @@ mod tests {
+ 
+     #[test]
+     fn test_quiescence_finds_quiet_promotion() {
+-        // White pawn starts on e6, so no promotion exists at the root.
+-        // At depth 2 (1.e7 <black reply>) quiescence runs with White to
+-        // move and only quiescence can play the quiet promotion e8=Q.
+-        // The score must beat standing pat with the pawn on e7 and come near the
+-        // evaluation with the new queen: above the midpoint of the two.
++        // White to move, no captures anywhere: the only moves quiescence may search are the
++        // quiet promotions of the e7 pawn. With a full window it must search them (more than
++        // the root node), and the score must be at least what promoting to a queen is worth.
++        // (A score threshold alone cannot test this: a good net already rates the pawn on e7
++        // almost as high as the queen.)
++        let mut board = Board::from_fen("8/1k2P3/8/8/8/8/8/4K3 w - - 1 2").unwrap();
+         let net = crate::nnue::Network::embedded();
+-        let stand_pat = net.evaluate(&Board::from_fen("8/1k2P3/8/8/8/8/8/4K3 w - - 1 2").unwrap());
+         let queened = -net.evaluate(&Board::from_fen("4Q3/1k6/8/8/8/8/8/4K3 b - - 0 2").unwrap());
+-        assert!(queened > stand_pat + 100, "the net should value the queen: {stand_pat} vs {queened}");
+-        let board = Board::from_fen("k7/8/4P3/8/8/8/8/4K3 w - - 0 1").unwrap();
+         let mut engine = SearchEngine::new();
++        engine.nnue.reset(&board);
+ 
+-        let result = engine.search(&board, SearchLimits::depth(2));
++        let score = engine.quiescence(&mut board, -INFINITY, INFINITY, 0);
+ 
+-        assert!(
+-            result.score > (stand_pat + queened) / 2,
+-            "Quiescence must see the quiet promotion, got {} (stand pat {stand_pat}, queen {queened})",
+-            result.score
+-        );
++        assert!(engine.stats.qnodes > 1, "quiescence searched no promotion");
++        assert!(score >= queened, "promotion scored {score}, the queen position is worth {queened}");
+     }
+ 
+     #[test]
