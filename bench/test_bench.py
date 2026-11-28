@@ -249,6 +249,37 @@ class Notes(unittest.TestCase):
                 self.assertEqual(bench.previous_check("WORKTREE")["verdict"], "PASS")
 
 
+class SourceHash(unittest.TestCase):
+    """The build cache and the reused check and STS results are keyed by src_hash."""
+
+    def test_a_new_net_changes_the_hash_and_docs_do_not(self):
+        with tempfile.TemporaryDirectory() as d:
+            def g(*a):
+                return subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, text=True).stdout
+            def commit(path, text):
+                (Path(d) / path).parent.mkdir(parents=True, exist_ok=True)
+                (Path(d) / path).write_text(text)
+                g("add", "-A")
+                g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", path)
+                return g("rev-parse", "HEAD").strip()
+            g("init", "-q")
+            base = commit("src/lib.rs", "fn main() {}")
+            net1 = commit("nets/net.nnue", "one")
+            net2 = commit("nets/net.nnue", "two")
+            docs = commit("readme.md", "words")
+            with mock.patch.object(bench, "ROOT", Path(d)):
+                hashes = [bench.src_hash(c) for c in (base, net1, net2, docs)]
+                self.assertEqual(len(set(hashes[:3])), 3, "the net file must be part of the source hash")
+                self.assertEqual(hashes[2], hashes[3], "a docs-only commit keeps its parent's hash")
+                (Path(d) / "nets/net.nnue").write_text("three")
+                with mock.patch.object(bench, "WORK", Path(d) / ".work"):
+                    wip, _ = bench.snapshot_worktree()
+                (Path(d) / "nets/net.nnue").write_text("two")
+                with mock.patch.object(bench, "WORK", Path(d) / ".work2"):
+                    clean, _ = bench.snapshot_worktree()
+                self.assertNotEqual(wip, clean, "an uncommitted net change must change the WORKTREE hash")
+
+
 class Series(unittest.TestCase):
     def test_the_podman_series_keeps_its_hash_and_native_builds_start_their_own(self):
         cfgs = {r["cfg"] for r in bench.read_history() if r.get("env", {}).get("image") == bench.CONFIG["image"]}
