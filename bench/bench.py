@@ -9,6 +9,8 @@ bench/history.jsonl. `report` turns that into an HTML "world record progression"
     bench.py history [--limit N]    build + measure every commit that is not measured yet
     bench.py run REV [REV...]       measure specific revisions (use WORKTREE for the checkout)
     bench.py compare A B            interleaved A/B with a bootstrap confidence interval
+    bench.py check [REV]            pre-push gate: REV vs its main base on many cores, pass/regress
+    bench.py checks [REV]           stored check results (git notes) along the history
     bench.py list                   print the record progression in the terminal
     bench.py report                 write bench/report.html
 
@@ -286,6 +288,30 @@ class Engine:
         self.send("isready")
         return self.read_until("readyok", 15) is not None
 
+    def prepare(self, fen):
+        """Fresh game and position, ready for `go`. Split from `go` so two engines can start together."""
+        self.send("ucinewgame")
+        self.send(f"position fen {fen}")
+        self.send("isready")
+        self._t0 = None
+        return self.read_until("readyok", 10) is not None
+
+    def go(self, go):
+        self._t0 = time.perf_counter()
+        self.send(go)
+
+    def finish(self, cap):
+        if self._t0 is None:
+            return None
+        lines = self.read_until("bestmove", cap)
+        if lines is None:
+            self.send("stop")
+            return None
+        info = parse_info(lines)
+        info["wall_ms"] = (time.perf_counter() - self._t0) * 1000
+        info["bestmove"] = lines[-1].split()[1] if len(lines[-1].split()) > 1 else "?"
+        return info
+
     def search(self, fen, go, cap):
         """Returns dict(wall_ms, nodes, depth, bestmove) or None if it did not finish in `cap` s."""
         self.send("ucinewgame")
@@ -304,6 +330,12 @@ class Engine:
         info["wall_ms"] = wall
         info["bestmove"] = lines[-1].split()[1] if len(lines[-1].split()) > 1 else "?"
         return info
+
+    def cpu_ms(self):
+        """CPU time the engine process has used, including its finished search threads. Unlike wall
+        time it does not grow while another process has the core, so a busy machine adds no bias."""
+        f = Path(f"/proc/{self.proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return (int(f[11]) + int(f[12])) * 1000 / os.sysconf("SC_CLK_TCK")  # utime + stime
 
     def close(self):
         self.send("quit")
@@ -681,6 +713,338 @@ def cmd_compare(args):
               "so 'faster' may mean 'searches less' - check strength with the SPRT gate")
 
 
+# ----------------------------------------------------------------------------- check (pre-push gate)
+#
+# `check` answers one question before a push: is this commit slower than the main it branches
+# from? It builds both natively (no container: the result is a ratio measured in one session, so
+# the toolchain only has to be the same for both sides), then runs interleaved A/B pairs on many
+# cores at once. Each pair runs on one core, so a slow core or a busy neighbour hits both sides.
+# Results go to git notes (refs/notes/bench) on the candidate commit.
+
+NOTES_REF = "refs/notes/bench"
+NATIVE = WORK / "native"
+EXIT_REGRESS = 3  # distinct from 1 (any error), so the pre-push hook blocks only on a measured regression
+
+
+def check_lock():
+    """One check at a time per clone: worktrees share the git dir, and two checks on the same cores
+    would each take twice as long."""
+    import fcntl
+    common = Path(git("rev-parse", "--git-common-dir").strip())
+    if not common.is_absolute():
+        common = ROOT / common
+    f = open(common / "bench-check.lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("waiting for another bench check in this clone to finish...", flush=True)
+        fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def rust_env():
+    """Environment for cargo. With rustup and no default toolchain, use the newest installed one."""
+    env = dict(os.environ, CARGO_TERM_COLOR="never", CARGO_INCREMENTAL="0", RUSTFLAGS=CONFIG["rustflags"])
+    if subprocess.run(["rustc", "--version"], capture_output=True, env=env).returncode != 0 and shutil.which("rustup"):
+        tcs = subprocess.run(["rustup", "toolchain", "list"], capture_output=True, text=True).stdout.split()
+        tcs = [t for t in tcs if t[:1].isdigit() or t.startswith(("stable", "nightly", "beta"))]
+        if tcs:
+            env["RUSTUP_TOOLCHAIN"] = sorted(tcs)[-1]
+    r = subprocess.run(["rustc", "--version"], capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        sys.exit("no working rustc (set RUSTUP_TOOLCHAIN or install one)")
+    return env, r.stdout.strip()
+
+
+def native_build(sh, srcdir, slot, env, jobs):
+    """cargo build --release in its own target dir. Binaries are cached per source hash and toolchain."""
+    out = NATIVE / "bin" / sh
+    if out.exists():
+        return True
+    log = NATIVE / "logs" / f"{sh}.log"
+    target = NATIVE / f"target-{slot}"
+    with open(log, "wb") as lf:
+        # Clean first: `git archive` mtimes can make cargo reuse the previous commit's artifacts (harness v3).
+        subprocess.run(["cargo", "clean", "-p", "lemonate", "--release", "--target-dir", str(target)],
+                       cwd=srcdir, env=env, stdout=lf, stderr=subprocess.STDOUT)
+        built = target / "release" / "lemonate"
+        built.unlink(missing_ok=True)
+        r = subprocess.run(["cargo", "build", "--release", "--bin", "lemonate", "-j", str(jobs),
+                            "--target-dir", str(target)], cwd=srcdir, env=env, stdout=lf, stderr=subprocess.STDOUT)
+    if r.returncode != 0 or not built.exists():
+        return False
+    shutil.copy2(built, out.with_suffix(".tmp"))
+    out.with_suffix(".tmp").rename(out)
+    return True
+
+
+def native_prepare(rev):
+    """(label, commit or None, srchash, srcdir or None). WORKTREE snapshots the checkout."""
+    if rev == "WORKTREE":
+        sh, d = snapshot_worktree()
+        return {"rev": rev, "commit": "WORKTREE", "short": sh[:11], "srchash": sh, "dir": d}
+    c = resolve(rev)
+    return {"rev": rev, "commit": c, "short": c[:7], "srchash": src_hash(c), "dir": None}
+
+
+def native_build_sides(sides, env, rustc):
+    for d in ("bin", "logs", "src"):
+        (NATIVE / d).mkdir(parents=True, exist_ok=True)
+    stamp = NATIVE / "bin" / ".buildenv"
+    benv = f"{rustc}\n{CONFIG['rustflags']}\n"
+    if stamp.exists() and stamp.read_text() != benv:
+        shutil.rmtree(NATIVE / "bin")
+        (NATIVE / "bin").mkdir()
+    stamp.write_text(benv)
+    jobs = max(1, (os.cpu_count() or 2) // len(sides))
+
+    def one(ix):
+        s = sides[ix]
+        if (NATIVE / "bin" / s["srchash"]).exists():
+            return True
+        d = s["dir"]
+        if d is None:
+            d = NATIVE / "src" / s["srchash"]
+            shutil.rmtree(d, ignore_errors=True)
+            extract_commit(s["commit"], d)
+            if needs_uci_overlay(s["commit"]):
+                (d / "src" / "main.rs").write_text(UCI_MAIN)
+        t0 = time.time()
+        ok = native_build(s["srchash"], d, ix, env, jobs)
+        shutil.rmtree(d, ignore_errors=True)
+        print(f"  built {s['rev']} ({s['short']}) {'ok' if ok else 'FAILED'} in {time.time() - t0:.0f}s", flush=True)
+        return ok
+
+    with ThreadPoolExecutor(max_workers=len(sides)) as ex:
+        oks = list(ex.map(one, range(len(sides))))
+    for s, ok in zip(sides, oks):
+        if not ok:
+            sys.exit(f"build failed for {s['rev']}; see {NATIVE / 'logs' / (s['srchash'] + '.log')}")
+
+
+def t_quantile(df, z=1.959964):
+    """Two-sided 95% Student t quantile (Cornish-Fisher expansion; within 0.2% of the table for df >= 5)."""
+    df = max(df, 1)
+    return (z + (z ** 3 + z) / (4 * df) + (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * df ** 2)
+            + (3 * z ** 7 + 19 * z ** 5 + 17 * z ** 3 - 15 * z) / (384 * df ** 3))
+
+
+def check_stats(ratios, tol_pct):
+    """Slowdown of B over A from paired time ratios (B/A), with a 95% CI and a verdict.
+
+    PASS when the whole CI is below the tolerance (B is not slower by `tol_pct` or more), REGRESS
+    when the whole CI is above it, None when undecided. Percentages: +2.0 means B takes 2% longer.
+    """
+    logs = [math.log(r) for r in ratios]
+    n = len(logs)
+    mean = statistics.fmean(logs)
+    se = statistics.stdev(logs) / math.sqrt(n) if n > 1 else float("inf")
+    h = t_quantile(n - 1) * se
+    pct = lambda x: (math.exp(x) - 1) * 100  # noqa: E731
+    est, lo, hi = pct(mean), pct(mean - h), pct(mean + h)
+    verdict = "PASS" if hi < tol_pct else "REGRESS" if lo > tol_pct else None
+    return {"n": n, "est_pct": est, "lo_pct": lo, "hi_pct": hi, "verdict": verdict}
+
+
+def final_verdict(stats, tol_pct):
+    """At the run limit an undecided result fails only if the slowdown is both significant (the CI
+    excludes zero) and larger than the tolerance; noise alone must not block a push."""
+    if stats["verdict"]:
+        return stats["verdict"], False
+    return ("REGRESS" if stats["lo_pct"] > 0 and stats["est_pct"] > tol_pct else "PASS"), True
+
+
+def default_base(cand):
+    """The main commit this one branches from; for a commit already on main, its first parent."""
+    for ref in ("origin/main", "main"):
+        mb = git("merge-base", cand, ref, check=False).strip()
+        if mb:
+            return mb if mb != cand else resolve(cand + "^")
+    sys.exit("cannot find main; pass --base")
+
+
+def read_notes(commit):
+    out = git("notes", "--ref", NOTES_REF, "show", commit, check=False)
+    rows = []
+    for line in out.splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            pass
+    return rows
+
+
+def all_notes():
+    rows = []
+    for line in git("notes", "--ref", NOTES_REF, "list", check=False).splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            rows += read_notes(parts[1])
+    return rows
+
+
+def write_note(commit, row):
+    git("notes", "--ref", NOTES_REF, "append", "-m", json.dumps(row, separators=(",", ":")), commit)
+
+
+def previous_check(cand_commit, limit=200):
+    """Latest stored check on an ancestor of the candidate (first-parent), for the trend line."""
+    if cand_commit == "WORKTREE":
+        cand_commit = "HEAD"
+    else:
+        cand_commit += "^"
+    revs = git("rev-list", "--first-parent", f"--max-count={limit}", cand_commit, check=False).split()
+    noted = {l.split()[1] for l in git("notes", "--ref", NOTES_REF, "list", check=False).splitlines() if len(l.split()) == 2}
+    for r in revs:
+        if r in noted:
+            rows = read_notes(r)
+            if rows:
+                return rows[-1]
+    return None
+
+
+def cmd_check(args):
+    tol = args.tolerance if args.tolerance is not None else CONFIG["check_tolerance_pct"]
+    cand = native_prepare(args.rev)
+    base_rev = args.base or default_base(cand["commit"] if cand["commit"] != "WORKTREE" else resolve("HEAD"))
+    base = native_prepare(base_rev)
+    label = cand['short'] if cand['rev'] == cand['commit'] else f"{cand['rev']} ({cand['short']})"
+    print(f"check: {label} against base {base['short']}, tolerance {tol}%")
+    if base["srchash"] == cand["srchash"]:
+        print("verdict: PASS (no source change against the base)")
+        return 0
+    if args.hook and cand["commit"] != "WORKTREE":
+        for row in all_notes():
+            if (row.get("cand_srchash"), row.get("base_srchash"), row.get("tol_pct")) == (cand["srchash"], base["srchash"], tol) \
+                    and row.get("verdict") == "PASS":
+                print(f"verdict: PASS (same source already checked on {row['cand'][:7]}: {row['est_pct']:+.2f}%)")
+                return 0
+    env, rustc = rust_env()
+    lock = check_lock()  # noqa: F841 (held until the process exits)
+    t0 = time.time()
+    native_build_sides([base, cand], env, rustc)
+    t_build = time.time() - t0
+    cores = args.cores or CONFIG["check_cores"]
+    load = os.getloadavg()[0]
+    print(f"measuring on {len(cores)} cores ({' '.join(f'{x}+{y}' for x, y in cores)}, load {load:.1f}); "
+          f"{args.min_rounds}-{args.max_rounds} rounds of {len(cores)} pairs, depth {CONFIG['depth']}", flush=True)
+    positions = load_suite()
+    cap = CONFIG["cap_s"]
+
+    def start(core):
+        """Four engines per physical core: each side on each of its two hyperthreads."""
+        es = {}
+        for side, s in enumerate((base, cand)):
+            for slot, cpu in enumerate(core):
+                e = Engine(NATIVE / "bin" / s["srchash"], cpu)
+                if not e.handshake():
+                    sys.exit(f"{s['rev']} did not complete the UCI handshake")
+                for fen, _ in positions[:3]:
+                    e.search(fen, "go depth 5", 10)
+                es[side, slot] = e
+        return es
+
+    with ThreadPoolExecutor(max_workers=len(cores)) as ex:
+        workers = list(ex.map(start, cores))
+    rng = random.Random()
+
+    def pair(w):
+        """One suite pass per side, with base and candidate searching each position at the same time on
+        the two hyperthreads of one core. Both see the same clock speed and the same neighbours, so a
+        burst of outside load hits both. Which side gets which hyperthread is drawn per position."""
+        es = workers[w]
+        res = [[0.0, 0, 0.0], [0.0, 0, 0.0]]  # cpu ms, nodes, wall ms
+        cpu0 = {k: e.cpu_ms() for k, e in es.items()}
+        for fen, depth in positions:
+            slot_a = rng.randrange(2)
+            run = [es[0, slot_a], es[1, 1 - slot_a]]
+            # Both clear their hash and set up first, then start in random order: a side that set up
+            # while the other already searched would slow it, and a fixed start order is a bias.
+            if not all(e.prepare(fen) for e in run):
+                return None
+            for e in rng.sample(run, 2):
+                e.go(f"go depth {depth}")
+            for side, e in enumerate(run):
+                r = e.finish(cap)
+                if r is None:
+                    return None
+                res[side][1] += r["nodes"]
+                res[side][2] += r["wall_ms"]
+        # One CPU reading per engine per pass: the clock-tick rounding is paid once, not per position.
+        for (side, _slot), e in es.items():
+            res[side][0] += e.cpu_ms() - cpu0[side, _slot]
+        return res
+
+    samples, stats = [], None
+    t1 = time.time()
+    with ThreadPoolExecutor(max_workers=len(cores)) as ex:
+        for rnd in range(1, args.max_rounds + 1):
+            got = list(ex.map(pair, range(len(cores))))
+            if any(g is None for g in got):
+                sys.exit("an engine did not finish the suite within the cap")
+            samples += got
+            # CPU time per node: equal to the time-to-depth ratio when the search tree is unchanged, and
+            # still a pure speed measure when a search change alters the node count.
+            ratios = [(b[0] / b[1]) / (a[0] / a[1]) for a, b in samples]
+            stats = check_stats(ratios, tol)
+            print(f"  round {rnd}: {stats['n']} pairs, B {stats['est_pct']:+.2f}% "
+                  f"(95% CI {stats['lo_pct']:+.2f} .. {stats['hi_pct']:+.2f})", flush=True)
+            if rnd >= args.min_rounds and stats["verdict"]:
+                break
+    for es in workers:
+        for e in es.values():
+            e.close()
+    verdict, forced = final_verdict(stats, tol)
+    a_ms = statistics.median(a[0] for a, _ in samples)
+    b_ms = statistics.median(b[0] for _, b in samples)
+    a_nodes, b_nodes = samples[0][0][1], samples[0][1][1]
+    deterministic = all(a[1] == a_nodes and b[1] == b_nodes for a, b in samples)
+    row = {
+        "cand": cand["commit"], "base": base["commit"], "cand_srchash": cand["srchash"], "base_srchash": base["srchash"],
+        "verdict": verdict, "forced": forced, "tol_pct": tol,
+        "est_pct": round(stats["est_pct"], 3), "lo_pct": round(stats["lo_pct"], 3), "hi_pct": round(stats["hi_pct"], 3),
+        "pairs": stats["n"], "ratios": [round(r, 4) for r in ratios], "base_ms": round(a_ms, 1), "cand_ms": round(b_ms, 1),
+        "base_wall_ms": round(statistics.median(a[2] for a, _ in samples), 1),
+        "cand_wall_ms": round(statistics.median(b[2] for _, b in samples), 1),
+        "base_nodes": a_nodes, "cand_nodes": b_nodes, "deterministic": deterministic,
+        "ttd_pct": round((b_ms / a_ms - 1) * 100, 3), "build_s": round(t_build), "measure_s": round(time.time() - t1),
+        "cfg": suite_hash(), "measured": int(time.time()),
+        "env": {**env_info(), "pinned_cpu": cores, "rustc": rustc, "load1": round(load, 2)},
+    }
+    print(f"\nbase {base['short']}: {a_ms:.0f} ms CPU, {a_nodes:,} nodes | cand {cand['short']}: {b_ms:.0f} ms CPU, {b_nodes:,} nodes")
+    if a_nodes == b_nodes:
+        print("nodes identical: same search tree, so this is a pure speed change")
+    else:
+        print(f"nodes differ ({(b_nodes / a_nodes - 1) * 100:+.1f}%): the verdict uses time per node; "
+              f"time to depth changed {row['ttd_pct']:+.1f}%. Strength is the SPRT's question.")
+    prev = previous_check(cand["commit"])
+    if prev:
+        print(f"previous check {prev['cand'][:7]} (vs {prev['base'][:7]}): {prev['verdict']} {prev['est_pct']:+.2f}%, "
+              f"{prev['cand_ms']:.0f} ms then vs {b_ms:.0f} ms now (different sessions; the ratio is what counts)")
+    print(f"took {row['build_s']}s to build, {row['measure_s']}s to measure")
+    if cand["commit"] != "WORKTREE" and not args.no_record:
+        write_note(cand["commit"], row)
+        print(f"recorded in git notes ({NOTES_REF}) on {cand['short']}")
+    print(f"verdict: {verdict}{' (undecided at the run limit)' if forced else ''}: "
+          f"CPU time per node {stats['est_pct']:+.2f}% (95% CI {stats['lo_pct']:+.2f} .. {stats['hi_pct']:+.2f}), tolerance {tol}%")
+    return EXIT_REGRESS if verdict == "REGRESS" else 0
+
+
+def cmd_checks(args):
+    """Stored checks along the first-parent history of REV, newest first."""
+    revs = git("rev-list", "--first-parent", f"--max-count={args.limit}", args.rev).split()
+    noted = {l.split()[1] for l in git("notes", "--ref", NOTES_REF, "list", check=False).splitlines() if len(l.split()) == 2}
+    for r in revs:
+        if r not in noted:
+            continue
+        subj = git("log", "-1", "--format=%s", r).strip()
+        for row in read_notes(r):
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["measured"]))
+            print(f"{r[:7]} vs {row['base'][:7]}  {row['verdict']:<7} {row['est_pct']:+6.2f}% "
+                  f"[{row['lo_pct']:+.2f}, {row['hi_pct']:+.2f}]  {row['cand_ms']:>7.0f} ms  {row['pairs']:>3} pairs  {when}  {subj[:50]}")
+
+
+
 # ----------------------------------------------------------------------------- records
 
 
@@ -836,6 +1200,21 @@ def main():
     s.add_argument("b")
     s.add_argument("--runs", type=int, default=8)
     s.set_defaults(fn=cmd_compare)
+    s = sub.add_parser("check", help="pre-push gate: is REV slower than its main base?")
+    s.add_argument("rev", nargs="?", default="HEAD", help="commit to check, or WORKTREE (default HEAD)")
+    s.add_argument("--base", help="baseline revision (default: merge-base with origin/main)")
+    s.add_argument("--tolerance", type=float, help="allowed slowdown in percent (default from config.json)")
+    s.add_argument("--cores", type=lambda v: [[int(c) for c in p.split("+")] for p in v.split(",")],
+                   help="hyperthread pairs of physical cores, e.g. 0+1,2+3 (default from config.json)")
+    s.add_argument("--min-rounds", type=int, default=2)
+    s.add_argument("--max-rounds", type=int, default=6)
+    s.add_argument("--no-record", action="store_true", help="do not write the result to git notes")
+    s.add_argument("--hook", action="store_true", help="reuse an earlier PASS for the same source pair")
+    s.set_defaults(fn=cmd_check)
+    s = sub.add_parser("checks", help="stored check results along the history")
+    s.add_argument("rev", nargs="?", default="HEAD")
+    s.add_argument("--limit", type=int, default=100)
+    s.set_defaults(fn=cmd_checks)
     sub.add_parser("list").set_defaults(fn=cmd_list)
     sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
     s = sub.add_parser("report")
@@ -845,7 +1224,7 @@ def main():
     s.set_defaults(fn=cmd_report)
     args = ap.parse_args()
     sys.path.insert(0, str(BENCH))
-    args.fn(args)
+    sys.exit(args.fn(args) or 0)
 
 
 if __name__ == "__main__":

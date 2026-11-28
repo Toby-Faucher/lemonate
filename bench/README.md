@@ -16,6 +16,51 @@ python3 bench/test_bench.py       # unit tests for the record logic
 
 Python 3 stdlib only. Needs `podman` and `taskset`.
 
+## Before a push: `check`
+
+```bash
+bench/bench.py check              # HEAD against the main commit it branches from
+bench/bench.py check WORKTREE     # uncommitted changes (not recorded)
+bench/bench.py check feat/x --base main~3 --tolerance 2
+bench/bench.py checks             # stored results along HEAD's history, newest first
+git config core.hooksPath bench/hooks   # run it on every push (once per clone)
+```
+
+`check` answers one question: is this commit slower than its base? It exits 0 for PASS and 3 for
+REGRESS, and the pre-push hook (`hooks/pre-push`) blocks a push only on 3. A commit whose engine
+source matches the base passes without measuring, and a PASS for the same pair of sources is
+reused, so re-pushing a rebased or reworded commit costs nothing. Typical run on bawn: 6 s to
+build each side (cached by source hash), 10-40 s to measure.
+
+How it keeps a busy dev box from deciding the verdict:
+
+- **No container, one session.** Both sides are built with the local cargo into `.work/native/` and
+  measured together, so only their ratio matters. Absolute numbers are not comparable with
+  `history.jsonl`, which uses the pinned container.
+- **Same core, same moment.** Each of the 8 P-cores in `check_cores` runs base and candidate at
+  the same time on its two hyperthreads, position by position; which side gets which hyperthread
+  and which starts first are drawn at random. Clock speed and neighbours' load hit both sides.
+- **CPU time, not wall time.** Each side is timed by the CPU time its process used (from
+  `/proc`), which does not grow while another process has the core.
+- **Time per node.** The ratio is CPU time per node. It equals the time-to-depth ratio when the
+  node counts match (pure speed change); when a search change alters the tree, it still measures
+  only speed. Whether the new tree is better is the SPRT's question.
+- **Sequential stop.** Rounds of 8 pairs (one suite pass per side per core) run until the 95%
+  confidence interval of the slowdown is entirely below the tolerance (PASS) or entirely above it
+  (REGRESS), 2 to 6 rounds. Undecided at 6 rounds, it fails only if the slowdown is significant
+  (interval above zero) and its estimate is over the tolerance.
+
+Measured on bawn at load 10-15: an identical binary reads +0.03% (95% CI -0.12 .. +0.18) after
+16 pairs, and per-pair noise is about 0.35%. Sharing a core compresses slowdowns: a spin loop that
+costs 22% measured one side at a time reads +12% here, and the 1% tolerance is roughly 2% single-threaded. That
+is the right scale for SPRT matches, which also run on loaded hyperthreads.
+
+Results are git notes on the candidate commit, under `refs/notes/bench`, one JSON line per run
+(verdict, interval, per-pair ratios, CPU ms, nodes, base commit, rustc, load). Notes keep each result
+on its exact commit without adding commits or merge conflicts. Every worktree on bawn sees them at
+once, and the hook merges and pushes the ref so they reach GitHub. Read one with
+`git notes --ref bench show <commit>`, or use `git log --notes=bench`.
+
 ## Strength: SPRT matches on chess-test
 
 `bench/sprt.py` queues cutechess matches with the same settings as the research gate (they are

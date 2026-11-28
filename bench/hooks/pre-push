@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Speed gate before every push: `bench/bench.py check` on each pushed branch tip, against the main
+# commit it branches from. Only a measured regression blocks the push; a tip with no engine change
+# passes at once, and a check that cannot run (no toolchain, not bawn) warns and lets the push go.
+#
+# Enable once per clone:  git config core.hooksPath bench/hooks
+# Skip once:              LEMONATE_BENCH=skip git push   (or git push --no-verify)
+set -u
+remote="$1"
+if [ "${LEMONATE_BENCH:-}" = skip ]; then
+  echo "bench check: skipped (LEMONATE_BENCH=skip)" >&2
+  exit 0
+fi
+root=$(git rev-parse --show-toplevel)
+# The cores in bench/config.json are bawn's; elsewhere the numbers would mean nothing.
+if [ "$(uname -n)" != bawn ] && [ "${LEMONATE_BENCH:-}" != force ]; then
+  echo "bench check: skipped, not on bawn (LEMONATE_BENCH=force to run anyway)" >&2
+  exit 0
+fi
+zero=0000000000000000000000000000000000000000
+blocked=0
+recorded=0
+while read -r _lref lsha rref _rsha; do
+  [ "$lsha" = "$zero" ] && continue                 # deleting a branch
+  case "$rref" in refs/heads/*) ;; *) continue ;; esac # tags, notes
+  python3 "$root/bench/bench.py" check "$lsha" --hook </dev/null
+  case $? in
+    0) recorded=1 ;;
+    3) blocked=1 ;;
+    *) echo "bench check: could not run for ${lsha:0:7}; pushing anyway" >&2 ;;
+  esac
+done
+if [ $blocked = 1 ]; then
+  echo "bench check: REGRESS, push blocked. Fix it, or push anyway with LEMONATE_BENCH=skip git push" >&2
+  exit 1
+fi
+# Share the results: merge the remote's notes, then push ours. Best effort, never blocks.
+if [ $recorded = 1 ] && git rev-parse -q --verify refs/notes/bench >/dev/null; then
+  if git fetch -q "$remote" +refs/notes/bench:refs/notes/bench-remote 2>/dev/null; then
+    git notes --ref bench merge -q -s cat_sort_uniq refs/notes/bench-remote >/dev/null 2>&1
+  fi
+  git push -q --no-verify "$remote" refs/notes/bench 2>/dev/null ||
+    echo "bench check: could not push refs/notes/bench (results stay local)" >&2
+fi
+exit 0

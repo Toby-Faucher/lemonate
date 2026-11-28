@@ -150,5 +150,36 @@ class EloFit(unittest.TestCase):
         self.assertEqual(elo.parse_log("Finished game 1 (sf1500 vs sf1800): 1-0 {x}\n"), {})
 
 
+class Check(unittest.TestCase):
+    def test_t_quantile_matches_the_table(self):
+        for df, t in ((5, 2.571), (15, 2.131), (30, 2.042), (1000, 1.962)):
+            self.assertAlmostEqual(bench.t_quantile(df), t, delta=0.01)
+
+    def test_identical_sides_pass(self):
+        st = bench.check_stats([1.0, 1.002, 0.998, 1.001, 0.999] * 4, 1.0)
+        self.assertEqual(st["verdict"], "PASS")
+        self.assertAlmostEqual(st["est_pct"], 0.0, places=1)
+        self.assertLess(st["lo_pct"], 0)
+        self.assertGreater(st["hi_pct"], 0)
+
+    def test_clear_slowdown_regresses(self):
+        st = bench.check_stats([1.03, 1.031, 1.029, 1.032, 1.028] * 4, 1.0)
+        self.assertEqual(st["verdict"], "REGRESS")
+        self.assertAlmostEqual(st["est_pct"], 3.0, places=1)
+
+    def test_ci_straddling_the_tolerance_is_undecided(self):
+        st = bench.check_stats([0.99, 1.03, 1.00, 1.02], 1.0)
+        self.assertIsNone(st["verdict"])
+
+    def test_one_pair_never_decides(self):
+        self.assertIsNone(bench.check_stats([1.5], 1.0)["verdict"])
+
+    def test_undecided_at_the_limit_fails_only_when_significant(self):
+        # Slower than the tolerance but the CI includes zero: noise must not block a push.
+        self.assertEqual(bench.final_verdict({"verdict": None, "est_pct": 1.4, "lo_pct": -0.2}, 1.0), ("PASS", True))
+        self.assertEqual(bench.final_verdict({"verdict": None, "est_pct": 1.4, "lo_pct": 0.3}, 1.0), ("REGRESS", True))
+        self.assertEqual(bench.final_verdict({"verdict": "PASS"}, 1.0), ("PASS", False))
+
+
 if __name__ == "__main__":
     unittest.main()
