@@ -14,13 +14,14 @@ use crate::search::{
 use crate::types::Color;
 
 use super::protocol::{
-    clamp_hash_mb, clamp_overhead_ms, format_bestmove, format_info, format_uci_id, parse_command, parse_uci_move,
+    clamp_hash_mb, clamp_overhead_ms, format_bestmove, format_final_info, format_info, format_uci_id, parse_command,
+    parse_uci_move, StreamedInfo,
     GoParams, UciCommand, HASH_DEFAULT_MB, OVERHEAD_DEFAULT_MS,
 };
 
 use std::io::{self, BufRead, Write};
 use std::sync::{
-    Arc, atomic::{AtomicBool, Ordering}, mpsc,
+    Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -52,9 +53,21 @@ fn run_bench(depth: u8, hash_mb: usize) -> (u64, u128) {
         let mut board = Board::from_fen(fen).expect("bench FEN is valid");
         board.enable_history();
         let mut engine = SearchEngine::with_hash_size(hash_mb);
-        nodes += engine.search(&board, SearchLimits::depth(depth)).stats.nodes;
+        nodes += engine.search(&board, SearchLimits::depth(depth)).stats.total_nodes();
     }
     (nodes, start.elapsed().as_millis())
+}
+
+/// Print the `info` line that ends a search, unless it would only repeat the last streamed one.
+fn write_final_info(
+    stdout: &mut io::Stdout,
+    result: &SearchResult,
+    elapsed_ms: u128,
+    streamed: Option<&StreamedInfo>,
+) {
+    if let Some(line) = format_final_info(result, elapsed_ms, streamed) {
+        let _ = writeln!(stdout, "{}", line);
+    }
 }
 
 /// Result sent back by the search worker thread.
@@ -62,6 +75,8 @@ struct WorkerResult {
     engine: SearchEngine,
     result: SearchResult,
     elapsed_ms: u128,
+    /// The last `info` line streamed while the search ran, if any.
+    streamed: Option<StreamedInfo>,
 }
 
 /// A search currently running on the worker thread.
@@ -131,7 +146,7 @@ impl UciEngine {
 
     /// Signal the worker to stop and wait for it, reclaiming the engine.
     /// Returns the search result if the worker produced one.
-    fn stop_search(&mut self) -> Option<(SearchResult, u128)> {
+    fn stop_search(&mut self) -> Option<(SearchResult, u128, Option<StreamedInfo>)> {
         self.active.as_ref()?;
         if let Some(active) = &self.active {
             active.stop.store(true, Ordering::Relaxed);
@@ -145,16 +160,16 @@ impl UciEngine {
         self.join_worker();
         worker.map(|w| {
             self.engine = Some(w.engine);
-            (w.result, w.elapsed_ms)
+            (w.result, w.elapsed_ms, w.streamed)
         })
     }
 
     /// Stop a running search because another command replaces it, and still answer the `go` that
     /// started it: a GUI that sent `go` and then `position` without `stop` waits for that bestmove.
     fn abort_search(&mut self) {
-        if let Some((result, elapsed_ms)) = self.stop_search() {
+        if let Some((result, elapsed_ms, streamed)) = self.stop_search() {
             let mut stdout = io::stdout();
-            let _ = writeln!(stdout, "{}", format_info(&result, elapsed_ms));
+            write_final_info(&mut stdout, &result, elapsed_ms, streamed.as_ref());
             self.write_bestmove(&mut stdout, result.best_move);
         }
     }
@@ -283,7 +298,7 @@ impl UciEngine {
             Poll::Done(worker) => {
                 self.join_worker();
                 self.engine = Some(worker.engine);
-                let _ = writeln!(stdout, "{}", format_info(&worker.result, worker.elapsed_ms));
+                write_final_info(stdout, &worker.result, worker.elapsed_ms, worker.streamed.as_ref());
                 self.write_bestmove(stdout, worker.result.best_move);
             }
             Poll::Dead => {
@@ -506,11 +521,14 @@ impl UciEngine {
 
         // Stream every finished iteration to the GUI while the search is still running.
         let started = Instant::now();
+        let streamed = Arc::new(Mutex::new(None::<StreamedInfo>));
+        let sink_streamed = Arc::clone(&streamed);
         limits = limits.with_info_sink(InfoSink::new(move |result: &SearchResult| {
             let line = format_info(result, started.elapsed().as_millis());
             let mut out = io::stdout().lock();
             let _ = writeln!(out, "{}", line);
             let _ = out.flush();
+            *sink_streamed.lock().unwrap_or_else(|e| e.into_inner()) = Some(StreamedInfo::of(result));
         }));
 
         // Resolve UCI searchmoves strings to legal moves now; the engine
@@ -547,7 +565,6 @@ impl UciEngine {
             .name("lemonate-search".to_string())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let start = Instant::now();
                 // Threads == 1 keeps the exact historical path
                 // (private TT, no SMP machinery).
                 let (engine, result) = match shared_tt {
@@ -560,11 +577,14 @@ impl UciEngine {
                         (engine, result)
                     }
                 };
-                let elapsed_ms = start.elapsed().as_millis();
+                // Same clock as the streamed info lines, so the final `time` never runs backwards.
+                let elapsed_ms = started.elapsed().as_millis();
+                let streamed = streamed.lock().unwrap_or_else(|e| e.into_inner()).take();
                 let _ = result_tx.send(WorkerResult {
                     engine,
                     result,
                     elapsed_ms,
+                    streamed,
                 });
             });
         let handle = match spawned {
@@ -610,8 +630,8 @@ impl UciEngine {
 
     /// Handle "stop" command: halt the search and report the best move so far.
     fn handle_stop(&mut self, stdout: &mut io::Stdout) {
-        if let Some((result, elapsed_ms)) = self.stop_search() {
-            let _ = writeln!(stdout, "{}", format_info(&result, elapsed_ms));
+        if let Some((result, elapsed_ms, streamed)) = self.stop_search() {
+            write_final_info(stdout, &result, elapsed_ms, streamed.as_ref());
             self.write_bestmove(stdout, result.best_move);
         }
         // No active search: ignore, per UCI spec.
