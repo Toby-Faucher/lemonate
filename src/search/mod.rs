@@ -672,14 +672,14 @@ impl SearchEngine {
             return self.quiescence(board, alpha, beta, ply);
         }
 
-        self.stats.nodes += 1;
-        self.time_manager.add_nodes(1);
-
         // Enforce node limit exactly (the periodic check below can
-        // overshoot by up to 2047 nodes).
+        // overshoot by up to 2047 nodes). Checked before counting: a node
+        // that only sees the limit and returns is not searched.
         if self.time_manager.limit_reached() {
             return 0;
         }
+        self.stats.nodes += 1;
+        self.time_manager.add_nodes(1);
 
         // Check for maximum ply.
         if ply >= MAX_DEPTH {
@@ -1094,13 +1094,12 @@ impl SearchEngine {
         beta: i32,
         ply: u8,
     ) -> i32 {
-        self.stats.qnodes += 1;
-        self.time_manager.add_nodes(1);
-
-        // Enforce node limit exactly.
+        // Enforce node limit exactly, before counting this node.
         if self.time_manager.limit_reached() {
             return 0;
         }
+        self.stats.qnodes += 1;
+        self.time_manager.add_nodes(1);
 
         // Update selective depth.
         if ply > self.stats.seldepth {
@@ -1726,6 +1725,19 @@ mod tests {
             "Search must respect node limit, used {}",
             total
         );
+    }
+
+    #[test]
+    fn node_limit_is_never_exceeded_at_any_budget() {
+        // One budget can land under the limit by luck; nodes that were entered only to see the
+        // limit and return must not count.
+        let board = Board::starting_position();
+        for limit in (3000..9000).step_by(37) {
+            let mut engine = SearchEngine::new();
+            let result = engine.search(&board, SearchLimits::infinite().with_nodes(limit));
+            let total = result.stats.total_nodes();
+            assert!(total <= limit, "go nodes {limit} searched {total}");
+        }
     }
 
     #[test]
