@@ -45,14 +45,18 @@ const BENCH_FENS: [&str; 14] = [
     "r1b2rk1/2q1bppp/p2p1n2/np2p3/3NP3/1BN1BP2/PPP3PP/R2Q1RK1 w - - 0 12",
 ];
 
-/// Search every bench position to `depth` with a fresh engine. Returns (nodes, elapsed ms).
+/// Search every bench position to `depth` from a cleared engine. Returns (nodes, elapsed ms).
+///
+/// One engine is reused and `new_game` clears it between positions, which searches exactly
+/// like a fresh engine per position without allocating a new table each time.
 fn run_bench(depth: u8, hash_mb: usize) -> (u64, u128) {
     let start = Instant::now();
     let mut nodes = 0;
+    let mut engine = SearchEngine::with_hash_size(hash_mb);
     for fen in BENCH_FENS {
         let mut board = Board::from_fen(fen).expect("bench FEN is valid");
         board.enable_history();
-        let mut engine = SearchEngine::with_hash_size(hash_mb);
+        engine.new_game();
         nodes += engine.search(&board, SearchLimits::depth(depth)).stats.total_nodes();
     }
     (nodes, start.elapsed().as_millis())
@@ -605,7 +609,7 @@ impl UciEngine {
         });
     }
 
-    /// Handle "bench" command: fixed-depth search of [`BENCH_FENS`], single thread, fresh TT each.
+    /// Handle "bench" command: fixed-depth search of [`BENCH_FENS`], single thread, cleared TT each.
     fn handle_bench(&mut self, depth: Option<u8>, stdout: &mut io::Stdout) {
         self.abort_search();
         let depth = depth.unwrap_or(BENCH_DEPTH).clamp(1, MAX_DEPTH);
@@ -710,5 +714,19 @@ mod tests {
     fn bench_is_deterministic() {
         assert_eq!(run_bench(2, 1).0, run_bench(2, 1).0);
         assert!(run_bench(2, 1).0 > 0);
+    }
+
+    #[test]
+    fn bench_with_a_reused_engine_matches_fresh_engines() {
+        // `new_game` must leave nothing behind that steers the next search.
+        let depth = 5;
+        let mut fresh = 0;
+        for fen in BENCH_FENS {
+            let mut board = Board::from_fen(fen).unwrap();
+            board.enable_history();
+            let mut engine = SearchEngine::with_hash_size(1);
+            fresh += engine.search(&board, SearchLimits::depth(depth)).stats.total_nodes();
+        }
+        assert_eq!(run_bench(depth, 1).0, fresh);
     }
 }
