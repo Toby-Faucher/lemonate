@@ -100,7 +100,9 @@ impl BookManager {
         file.read_to_end(&mut bytes)?;
 
         self.entries = bytes
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .map(|buf| BookEntry {
                 key: u64::from_be_bytes(buf[0..8].try_into().unwrap()),
                 raw_move: u16::from_be_bytes(buf[8..10].try_into().unwrap()),
@@ -200,7 +202,7 @@ impl BookManager {
         }
 
         // Sort by weight descending
-        moves.sort_by(|a, b| b.1.cmp(&a.1));
+        moves.sort_by_key(|&(_, weight)| std::cmp::Reverse(weight));
         moves
     }
 }
@@ -361,7 +363,7 @@ mod tests {
         let result = manager.load(TEST_BOOK_PATH);
         assert!(result.is_ok(), "Failed to load book: {:?}", result.err());
         assert!(manager.is_loaded());
-        assert!(manager.len() > 0);
+        assert!(!manager.is_empty());
         println!("Loaded {} book entries", manager.len());
     }
 

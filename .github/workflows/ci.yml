@@ -21,8 +21,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      # Installs the toolchain pinned in rust-toolchain.toml.
       - name: Toolchain
-        run: rustc --version && cargo --version
+        run: rustup toolchain install && rustc --version && cargo --version
       # Release mode: the search tests and perft are far too slow in debug.
       # No target-cpu flags here: the runner's CPU is not the one the engine is tuned for.
       - name: Test (unit, perft, end-to-end UCI)
@@ -36,20 +37,23 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install && rustc --version
       # The release profile turns off overflow checks and debug_assert!, so this is the only run
       # in which an arithmetic overflow or a broken assertion can fail a test.
       - name: Test (unit tests, debug profile)
         run: cargo test --lib
 
   clippy:
-    name: clippy (report only)
+    name: clippy
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Not a gate yet: the existing warnings are being cleared after the open experiment branches land.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - run: cargo clippy --all-targets
+      # Clippy comes from the toolchain pinned in rust-toolchain.toml, so new lints arrive only with a bump.
+      - name: Toolchain
+        run: rustup toolchain install && cargo clippy --version
+      - run: cargo clippy --all-targets -- -D warnings
 
   bench-tooling:
     name: bench tooling

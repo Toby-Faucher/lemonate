@@ -732,13 +732,9 @@ mod tests {
         let mut tt = TranspositionTable::new(1);
 
         let hash1: u64 = 0x123456789ABCDEF0;
-        // Create a hash that maps to the same index but is different.
-        let hash2: u64 = hash1 ^ ((tt.len() as u64) << 1);
-
         tt.store(hash1, 100, 5, EntryType::Exact, None);
 
-        // hash2 may or may not collide depending on table size.
-        // But if we probe with hash1, we should get the correct entry.
+        // Probing with hash1 returns the entry stored under hash1.
         let entry = tt.probe(hash1).unwrap();
         assert_eq!(entry.hash, hash1);
         assert_eq!(entry.score, 100);

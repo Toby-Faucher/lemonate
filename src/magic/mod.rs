@@ -271,10 +271,10 @@ mod tests {
     #[test]
     fn hardcoded_rook_magics_are_collision_free() {
         let magics = init_rook_magics();
-        for idx in 0..64 {
+        for (idx, m) in magics.iter().enumerate() {
             let sq = Square::from_index(idx);
             assert!(
-                is_valid_magic(sq, magics[idx].mask, magics[idx].magic, true),
+                is_valid_magic(sq, m.mask, m.magic, true),
                 "rook magic for square {idx} collides"
             );
         }
@@ -283,10 +283,10 @@ mod tests {
     #[test]
     fn hardcoded_bishop_magics_are_collision_free() {
         let magics = init_bishop_magics();
-        for idx in 0..64 {
+        for (idx, m) in magics.iter().enumerate() {
             let sq = Square::from_index(idx);
             assert!(
-                is_valid_magic(sq, magics[idx].mask, magics[idx].magic, false),
+                is_valid_magic(sq, m.mask, m.magic, false),
                 "bishop magic for square {idx} collides"
             );
         }

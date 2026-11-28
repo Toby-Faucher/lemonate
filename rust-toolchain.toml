@@ -1,0 +1,7 @@
+# Pinned so CI, bawn and the rooms agree on rustc and clippy (new clippy releases add lints,
+# and clippy -D warnings is a CI gate). Bump in its own PR, with the clippy fixes it needs.
+# A cargo without rustup (the nix one) ignores this file; Cargo.toml's rust-version is the floor.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy"]
+profile = "minimal"

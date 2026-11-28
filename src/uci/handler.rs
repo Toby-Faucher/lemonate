@@ -132,9 +132,7 @@ impl UciEngine {
     /// Signal the worker to stop and wait for it, reclaiming the engine.
     /// Returns the search result if the worker produced one.
     fn stop_search(&mut self) -> Option<(SearchResult, u128)> {
-        if self.active.is_none() {
-            return None;
-        }
+        self.active.as_ref()?;
         if let Some(active) = &self.active {
             active.stop.store(true, Ordering::Relaxed);
         }
@@ -164,12 +162,12 @@ impl UciEngine {
     /// Join the worker thread and clear the active search.
     /// If the worker died, install a fresh engine so the handler stays usable.
     fn join_worker(&mut self) {
-        if let Some(mut active) = self.active.take() {
-            if let Some(handle) = active.handle.take() {
-                if handle.join().is_err() && self.engine.is_none() {
-                    self.engine = Some(SearchEngine::new());
-                }
-            }
+        if let Some(mut active) = self.active.take()
+            && let Some(handle) = active.handle.take()
+            && handle.join().is_err()
+            && self.engine.is_none()
+        {
+            self.engine = Some(SearchEngine::new());
         }
     }
 
@@ -268,13 +266,13 @@ impl UciEngine {
         enum Poll {
             Idle,
             Busy,
-            Done(WorkerResult),
+            Done(Box<WorkerResult>),
             Dead,
         }
         let poll = match &self.active {
             None => Poll::Idle,
             Some(active) => match active.result_rx.try_recv() {
-                Ok(worker) => Poll::Done(worker),
+                Ok(worker) => Poll::Done(Box::new(worker)),
                 Err(mpsc::TryRecvError::Empty) => Poll::Busy,
                 Err(mpsc::TryRecvError::Disconnected) => Poll::Dead,
             },
@@ -322,19 +320,19 @@ impl UciEngine {
     fn handle_setoption(&mut self, name: &str, value: Option<String>, stdout: &mut io::Stdout) {
         match name.to_lowercase().as_str() {
             "hash" => {
-                if let Some(v) = value {
-                    if let Ok(requested) = v.trim().parse::<usize>() {
-                        // Stay inside the advertised range: an absurd value
-                        // would abort the process on allocation failure.
-                        let size_mb = clamp_hash_mb(requested);
-                        let mut engine = self.take_engine();
-                        engine.set_hash_size(size_mb);
-                        self.engine = Some(engine);
-                        self.hash_mb = size_mb;
-                        // The shared table is rebuilt lazily at the new size
-                        // (no search is running, so no worker holds it).
-                        self.shared_tt = None;
-                    }
+                if let Some(v) = value
+                    && let Ok(requested) = v.trim().parse::<usize>()
+                {
+                    // Stay inside the advertised range: an absurd value
+                    // would abort the process on allocation failure.
+                    let size_mb = clamp_hash_mb(requested);
+                    let mut engine = self.take_engine();
+                    engine.set_hash_size(size_mb);
+                    self.engine = Some(engine);
+                    self.hash_mb = size_mb;
+                    // The shared table is rebuilt lazily at the new size
+                    // (no search is running, so no worker holds it).
+                    self.shared_tt = None;
                 }
             }
             "move overhead" => {
@@ -371,13 +369,13 @@ impl UciEngine {
                 }
             }
             "threads" => {
-                if let Some(v) = value {
-                    if let Ok(n) = v.parse::<usize>() {
-                        self.abort_search();
-                        self.num_threads = n.clamp(1, 256);
-                        if self.num_threads == 1 {
-                            self.shared_tt = None;
-                        }
+                if let Some(v) = value
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    self.abort_search();
+                    self.num_threads = n.clamp(1, 256);
+                    if self.num_threads == 1 {
+                        self.shared_tt = None;
                     }
                 }
             }
@@ -482,12 +480,12 @@ impl UciEngine {
             || params.nodes.is_some()
             || params.mate.is_some()
             || !params.searchmoves.is_empty();
-        if self.own_book && !analysis {
-            if let Some(mv) = self.book_move() {
-                let _ = writeln!(stdout, "info string book move");
-                self.write_bestmove(stdout, Some(mv));
-                return;
-            }
+        if self.own_book && !analysis
+            && let Some(mv) = self.book_move()
+        {
+            let _ = writeln!(stdout, "info string book move");
+            self.write_bestmove(stdout, Some(mv));
+            return;
         }
 
         let stop = Arc::new(AtomicBool::new(false));

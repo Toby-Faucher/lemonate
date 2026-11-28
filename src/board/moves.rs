@@ -295,8 +295,8 @@ impl Board {
                 | self.piece_bitboard(color, PieceType::Pawn)
                 | self.piece_bitboard(color, PieceType::Rook)
                 | self.piece_bitboard(color, PieceType::Queen);
-            knights = knights | self.piece_bitboard(color, PieceType::Knight);
-            bishops = bishops | self.piece_bitboard(color, PieceType::Bishop);
+            knights |= self.piece_bitboard(color, PieceType::Knight);
+            bishops |= self.piece_bitboard(color, PieceType::Bishop);
         }
         if heavy.is_empty() { Some((knights, bishops)) } else { None }
     }
@@ -621,18 +621,18 @@ impl Board {
                     let f8 = Square::from_coords(5, 7);
                     let g8 = Square::from_coords(6, 7);
 
-                    if !self.all_pieces.is_set(f8) && !self.all_pieces.is_set(g8) {
-                        if !self.is_square_attacked(f8, Color::White)
-                            && !self.is_square_attacked(g8, Color::White)
-                        {
-                            moves.push(Move {
-                                from,
-                                to: g8,
-                                move_type: MoveType::Castle,
-                                piece,
-                                captured: None,
-                            });
-                        }
+                    if !self.all_pieces.is_set(f8)
+                        && !self.all_pieces.is_set(g8)
+                        && !self.is_square_attacked(f8, Color::White)
+                        && !self.is_square_attacked(g8, Color::White)
+                    {
+                        moves.push(Move {
+                            from,
+                            to: g8,
+                            move_type: MoveType::Castle,
+                            piece,
+                            captured: None,
+                        });
                     }
                 }
 
@@ -645,18 +645,16 @@ impl Board {
                     if !self.all_pieces.is_set(d8)
                         && !self.all_pieces.is_set(c8)
                         && !self.all_pieces.is_set(b8)
+                        && !self.is_square_attacked(d8, Color::White)
+                        && !self.is_square_attacked(c8, Color::White)
                     {
-                        if !self.is_square_attacked(d8, Color::White)
-                            && !self.is_square_attacked(c8, Color::White)
-                        {
-                            moves.push(Move {
-                                from,
-                                to: c8,
-                                move_type: MoveType::Castle,
-                                piece,
-                                captured: None,
-                            });
-                        }
+                        moves.push(Move {
+                            from,
+                            to: c8,
+                            move_type: MoveType::Castle,
+                            piece,
+                            captured: None,
+                        });
                     }
                 }
             }
@@ -716,20 +714,20 @@ impl Board {
         }
 
         // En passant capture
-        if let Some(ep_square) = self.en_passant_square {
-            if attacks.is_set(ep_square) {
-                let captured_pawn = Piece {
-                    piece_type: PieceType::Pawn,
-                    color: color.opposite(),
-                };
-                moves.push(Move {
-                    from,
-                    to: ep_square,
-                    move_type: MoveType::EnPassant,
-                    piece,
-                    captured: Some(captured_pawn),
-                });
-            }
+        if let Some(ep_square) = self.en_passant_square
+            && attacks.is_set(ep_square)
+        {
+            let captured_pawn = Piece {
+                piece_type: PieceType::Pawn,
+                color: color.opposite(),
+            };
+            moves.push(Move {
+                from,
+                to: ep_square,
+                move_type: MoveType::EnPassant,
+                piece,
+                captured: Some(captured_pawn),
+            });
         }
 
         // Single pawn push

@@ -301,17 +301,17 @@ impl TimeManager {
         }
 
         // Check shared stop signal from another thread.
-        if let Some(signal) = &self.stop_signal {
-            if signal.load(Ordering::Relaxed) {
-                return true;
-            }
+        if let Some(signal) = &self.stop_signal
+            && signal.load(Ordering::Relaxed)
+        {
+            return true;
         }
 
         // Check node limit.
-        if let Some(limit) = self.node_limit {
-            if self.nodes_searched >= limit {
-                return true;
-            }
+        if let Some(limit) = self.node_limit
+            && self.nodes_searched >= limit
+        {
+            return true;
         }
 
         // Check hard time limit.
@@ -343,10 +343,10 @@ impl TimeManager {
             return false;
         }
 
-        if let Some(signal) = &self.stop_signal {
-            if signal.load(Ordering::Relaxed) {
-                return false;
-            }
+        if let Some(signal) = &self.stop_signal
+            && signal.load(Ordering::Relaxed)
+        {
+            return false;
         }
 
         if !self.use_time_limit {
