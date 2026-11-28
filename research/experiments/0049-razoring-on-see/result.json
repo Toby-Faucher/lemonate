@@ -1,0 +1,42 @@
+{
+  "baseline_commit": "5cc156b352022bfde15375cc68d02a8f2a403d50",
+  "candidate_commit": "d8d7585af915e0cc024823aff94ab6b9bce27a7b",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "fail"
+  },
+  "sprt": {
+    "games": 4022,
+    "wins": 1262,
+    "losses": 1255,
+    "draws": 1505,
+    "elo": 0.6,
+    "elo_err": 7.96,
+    "llr": -0.57,
+    "verdict": "inconclusive",
+    "penta": [
+      149,
+      479,
+      775,
+      432,
+      176
+    ],
+    "nelo": 0.82,
+    "nelo_err": 10.74,
+    "wall_s": 7603,
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      0,
+      5
+    ],
+    "game_cap": 16000
+  },
+  "status": "inconclusive",
+  "reason": "stopped at a fixed budget of about 4000 games: no gain shown on top of SEE pruning (#78); not merged"
+}
