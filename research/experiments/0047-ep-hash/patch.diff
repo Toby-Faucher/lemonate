@@ -1,0 +1,152 @@
+diff --git a/src/board/fen.rs b/src/board/fen.rs
+index 1aca38e..73c46dc 100644
+--- a/src/board/fen.rs
++++ b/src/board/fen.rs
+@@ -70,7 +70,10 @@ impl Board {
+                     board.piece_at(Square::from_index(behind)),
+                     Some(Piece { piece_type: PieceType::Pawn, color }) if color == pawn_color
+                 );
+-            if !valid {
++            // Like make_move, keep the square only when a pawn of the side to move can capture
++            // onto it, so the hash matches the same position reached by moves.
++            let capturable = valid && board.pawn_beside(Square::from_index(behind), board.side_to_move);
++            if !capturable {
+                 board.en_passant_square = None;
+             }
+         }
+@@ -284,10 +287,22 @@ mod tests {
+ 
+     #[test]
+     fn test_fen_hash_distinguishes_en_passant() {
++        // Black's d4 pawn can take on e3, so the square is part of the position.
++        let with_ep =
++            Board::from_fen("rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1").unwrap();
++        let without_ep =
++            Board::from_fen("rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1").unwrap();
++        assert_ne!(with_ep.position_hash, without_ep.position_hash);
++    }
++
++    #[test]
++    fn en_passant_square_nobody_can_capture_is_dropped() {
++        // After 1.e4 no black pawn stands beside e4: e3 is not part of the position.
+         let with_ep =
+             Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1").unwrap();
+         let without_ep =
+             Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1").unwrap();
+-        assert_ne!(with_ep.position_hash, without_ep.position_hash);
++        assert_eq!(with_ep.en_passant_square(), None);
++        assert_eq!(with_ep.position_hash, without_ep.position_hash);
+     }
+ }
+diff --git a/src/board/make_move.rs b/src/board/make_move.rs
+index ccd57ac..b82d819 100644
+--- a/src/board/make_move.rs
++++ b/src/board/make_move.rs
+@@ -335,10 +335,15 @@ impl Board {
+                 } else {
+                     mv.from.rank() - 1
+                 };
+-                self.en_passant_square = Some(Square::from_coords(mv.from.file(), ep_rank));
+-
+-                // XOR in new en passant to hash
+-                self.position_hash ^= zobrist_en_passant_hash(Some(mv.from.file()));
++                // Only record (and hash) the square when an enemy pawn can actually capture
++                // there. Otherwise the same position reached without the double push would get
++                // a different hash: transpositions miss the TT and repetitions go unseen.
++                if self.pawn_beside(mv.to, mv.piece.color.opposite()) {
++                    self.en_passant_square = Some(Square::from_coords(mv.from.file(), ep_rank));
++                    self.position_hash ^= zobrist_en_passant_hash(Some(mv.from.file()));
++                } else {
++                    self.en_passant_square = None;
++                }
+             } else {
+                 self.en_passant_square = None;
+             }
+@@ -473,6 +478,46 @@ mod tests {
+         assert_eq!(board.position_hash, initial_hash);
+     }
+ 
++    fn play(fen: &str, moves: &[&str]) -> Board {
++        let mut board = Board::from_fen(fen).unwrap();
++        for m in moves {
++            let mv = board
++                .generate_legal_moves()
++                .into_iter()
++                .find(|mv| crate::uci::move_to_uci(mv) == *m)
++                .unwrap_or_else(|| panic!("no legal move {m}"));
++            assert!(board.make_move(mv));
++        }
++        board
++    }
++
++    const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
++
++    #[test]
++    fn double_push_nobody_can_capture_sets_no_en_passant() {
++        // 1.e4 Nf6 2.Nf3 and 1.Nf3 Nf6 2.e4 reach the same position.
++        let a = play(START, &["e2e4", "g8f6", "g1f3"]);
++        let b = play(START, &["g1f3", "g8f6", "e2e4"]);
++        assert_eq!(b.en_passant_square(), None);
++        assert_eq!(a.position_hash(), b.position_hash());
++        let fen = Board::from_fen("rnbqkb1r/pppppppp/5n2/8/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2");
++        assert_eq!(b.position_hash(), fen.unwrap().position_hash());
++    }
++
++    #[test]
++    fn double_push_beside_an_enemy_pawn_sets_en_passant() {
++        // 1.e4 d5 2.e5 f5: the e5 pawn can take on f6.
++        let board = play(START, &["e2e4", "d7d5", "e4e5", "f7f5"]);
++        let ep = board.en_passant_square().expect("f6 should be the en passant square");
++        assert_eq!((ep.file(), ep.rank()), (5, 5));
++        assert!(board
++            .generate_legal_moves()
++            .iter()
++            .any(|m| m.move_type == MoveType::EnPassant));
++        let no_ep = Board::from_fen("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq - 0 3");
++        assert_ne!(board.position_hash(), no_ep.unwrap().position_hash());
++    }
++
+     #[test]
+     fn test_unmake_empty_history() {
+         let mut board = Board::new();
+diff --git a/src/board/mod.rs b/src/board/mod.rs
+index 6bbdd6b..aef84bb 100644
+--- a/src/board/mod.rs
++++ b/src/board/mod.rs
+@@ -128,6 +128,16 @@ impl Board {
+         self.en_passant_square
+     }
+ 
++    /// True when a `color` pawn stands on a file next to `sq`, on the same rank: after a double
++    /// push to `sq`, that pawn could capture en passant.
++    #[inline]
++    pub(crate) fn pawn_beside(&self, sq: Square, color: Color) -> bool {
++        let pawns = self.piece_bitboard(color, PieceType::Pawn);
++        let (file, rank) = (sq.file(), sq.rank());
++        (file > 0 && pawns.is_set(Square::from_coords(file - 1, rank)))
++            || (file < 7 && pawns.is_set(Square::from_coords(file + 1, rank)))
++    }
++
+     pub fn piece_bitboard(&self, color: Color, piece_type: PieceType) -> Bitboard {
+         self.piece_bitboards[color as usize][piece_type as usize]
+     }
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 5e2836f..cac09bd 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1968,6 +1968,15 @@ mod tests {
+         assert!(!repeats_after(&root, "f6g8"));
+     }
+ 
++    #[test]
++    fn threefold_counts_the_position_right_after_a_double_push() {
++        // 1.e4 (nobody can take on e3), then the knights dance twice: the position after
++        // 1.e4 occurs at plies 1, 5 and, after ...Ng1, 9. The first occurrence followed a
++        // double push, so it must hash the same as the later ones.
++        let root = play(&["e2e4", "g8f6", "g1f3", "f6g8", "f3g1", "g8f6", "g1f3", "f6g8"]);
++        assert!(repeats_after(&root, "f3g1"));
++    }
++
+     #[test]
+     fn pawn_move_resets_repetition_scope() {
+         // The pawn push is irreversible, so earlier positions can never recur.
