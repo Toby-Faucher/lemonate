@@ -175,6 +175,7 @@ After that, the net scores its own self-play data.
 | net 3 (0052) | 55.3M, 25.4M of them scored by the pilot net | 25 | 812 / 9938 | **+353.5 ± 46.7, H1 in 424 games** |
 | net 4 (0053) | 50.2M, all net-scored: 24.8M by net 3, 25.4M by the pilot | 25 | 820 / 10042 | **+154.6 ± 26.8, H1 in 450 games** |
 | 512 wide (0056) | net 4's data + 4M later positions | 25 | 800 / 9981 | -3.5 ± 8.9, stopped at 4000 games |
+| net 5 (0058) | 54.2M: 30.0M by net 4, 24.2M by net 3 | 25 | 880 / 10589 | **+105.1 ± 24.2, H1 in 538 games** |
 
 More data from the same teacher did nothing (net 2a); data scored by the first net did a lot
 (net 3). The net learns its teacher's judgement, so each net should score the data for the next.
@@ -186,4 +187,5 @@ left out. Main with net 3 rated 2057 ± 52 against Stockfish 15.1 (`bench/elo.js
 before NNUE.
 
 A wider hidden layer (512, 0056) on net 4's data did not gain: at about 50M positions the extra
-capacity does not pay for its cost. The generations stay at 256; net 5 trains on data scored by net 4.
+capacity does not pay for its cost. The generations stay at 256. Net 5, on data scored by net 4 and net 3, gained +105: each generation
+still gains, by less each time (+353, +155, +105).
