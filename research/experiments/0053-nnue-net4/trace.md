@@ -28,3 +28,10 @@ net 3's: not comparable).
 ## Tests
 
 `cargo test --release` with AVX2: all pass. `cargo clippy --all-targets -D warnings`: clean.
+
+## Speed
+
+`bench.py check` vs 5cb784d: CPU time per node +4.6% (95% CI +3.4 .. +5.7, REGRESS at the 1%
+tolerance), nodes to depth -10.4%, time to depth -6.5%. Only the net changed, so the per-node cost
+moves with the tree's mix of positions (as in 0052); each depth is reached sooner. Pushed with
+`LEMONATE_BENCH=skip`.
