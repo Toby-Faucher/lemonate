@@ -32,3 +32,10 @@ positions.
 ## Tests
 
 `cargo test --release` with AVX2: all pass. `cargo clippy --all-targets -D warnings`: clean.
+
+## Speed
+
+`bench.py check` vs c36d7a4: CPU time per node +5.1% (95% CI +4.3 .. +5.9, REGRESS at the 1%
+tolerance), nodes to depth -19.8%, time to depth -16.0%. Only the net changed (same architecture
+and code), so the cost per node moves with the tree's mix of positions, not with the evaluation's
+cost; the search reaches each depth sooner. Pushed with `LEMONATE_BENCH=skip`.
