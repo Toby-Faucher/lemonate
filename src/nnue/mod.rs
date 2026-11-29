@@ -336,6 +336,74 @@ fn update(net: &Network, prev: &Accumulator, e: &mut Entry) {
 mod tests {
     use super::*;
 
+    /// Largest (or, with `sign = -1`, smallest) total one side's pieces can add to hidden neuron
+    /// `n` seen from `persp`: one king, at most 15 other pieces, at most 8 pawns (ranks 2-7),
+    /// 10 knights, bishops or rooks and 9 queens (promotions). Greedy is exact for these
+    /// per-type caps under one total cap.
+    fn extreme_side_sum(net: &Network, persp: Color, side: Color, n: usize, sign: i32) -> i32 {
+        let piece = |pt| Piece { piece_type: pt, color: side };
+        let row = |pt, sq: usize| {
+            sign * i32::from(net.feature_weights[feature(persp, piece(pt), Square::from_index(sq))][n])
+        };
+        let king = (0..64).map(|sq| row(PieceType::King, sq)).max().unwrap();
+        let mut others: Vec<(i32, PieceType)> = Vec::new();
+        for pt in [PieceType::Pawn, PieceType::Knight, PieceType::Bishop, PieceType::Rook, PieceType::Queen] {
+            let squares = if pt == PieceType::Pawn { 8..56 } else { 0..64 };
+            others.extend(squares.map(|sq| (row(pt, sq), pt)).filter(|(v, _)| *v > 0));
+        }
+        others.sort_by_key(|(v, _)| std::cmp::Reverse(*v));
+        let cap = |pt| match pt {
+            PieceType::Pawn => 8,
+            PieceType::Queen => 9,
+            _ => 10,
+        };
+        let (mut total, mut taken, mut per_type) = (king, 0, [0; 6]);
+        for (v, pt) in others {
+            if taken == 15 {
+                break;
+            }
+            if per_type[pt as usize] < cap(pt) {
+                per_type[pt as usize] += 1;
+                taken += 1;
+                total += v;
+            }
+        }
+        sign * total
+    }
+
+    /// The accumulators add and subtract i16 rows with wrapping arithmetic, which gives the
+    /// right answer only when the true sum fits i16. Check that it does for every position the
+    /// piece limits allow, for every neuron of the embedded net.
+    #[test]
+    fn accumulators_cannot_overflow_i16() {
+        let net = Network::embedded();
+        let mut worst = (0, 0);
+        for persp in [Color::White, Color::Black] {
+            for n in 0..HIDDEN {
+                let bias = i32::from(net.feature_bias[n]);
+                let side = |c, sign| extreme_side_sum(net, persp, c, n, sign);
+                let hi = bias + side(Color::White, 1) + side(Color::Black, 1);
+                let lo = bias + side(Color::White, -1) + side(Color::Black, -1);
+                worst = (worst.0.max(hi), worst.1.min(lo));
+            }
+        }
+        assert!(
+            worst.0 <= i32::from(i16::MAX) && worst.1 >= i32::from(i16::MIN),
+            "accumulator range {worst:?} does not fit i16"
+        );
+    }
+
+    /// The output layer computes `(c * w) as i16 * c` with `c` in 0..=QA, then sums 2 * HIDDEN
+    /// of those in i32: neither step may overflow, whatever the accumulators hold.
+    #[test]
+    fn output_layer_cannot_overflow() {
+        let net = Network::embedded();
+        let max_w = net.output_weights.iter().map(|w| i32::from(*w).abs()).max().unwrap();
+        assert!(QA * max_w <= i32::from(i16::MAX), "QA * |w| = {} overflows i16", QA * max_w);
+        let worst: i64 = net.output_weights.iter().map(|w| i64::from(QA * QA) * i64::from(*w).abs()).sum();
+        assert!(worst <= i64::from(i32::MAX), "the output sum can reach {worst}");
+    }
+
     #[test]
     fn screlu_dot_matches_scalar() {
         let mut x = [0i16; HIDDEN];
