@@ -37,7 +37,7 @@ pub use history::HistoryTable;
 pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{is_good_capture, see, order_captures_into, MoveOrderer, ScoredMove, MAX_MOVES};
 pub use smp::{parallel_search, MAX_THREADS};
-pub use time_manager::{InfoSink, SearchLimits, TimeControl, TimeManager};
+pub use time_manager::{InfoSink, Ponder, SearchLimits, TimeControl, TimeManager};
 pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTable};
 
 use crate::board::{Move, MoveType};
@@ -218,6 +218,20 @@ pub struct SearchResult {
     pub pv: Vec<Move>,
     /// Search statistics.
     pub stats: SearchStats,
+    /// With `MultiPV` above 1: the best root moves, best first (`lines[0]` is the line above).
+    /// Empty for a normal search.
+    pub lines: Vec<PvLine>,
+}
+
+/// One root move's line in a `MultiPV` search.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PvLine {
+    /// Depth this line was searched to (an iteration cut short keeps the previous one's).
+    pub depth: u8,
+    /// Score from the side to move's perspective.
+    pub score: i32,
+    /// The line, starting with its root move.
+    pub pv: Vec<Move>,
 }
 
 /// The main search engine.
@@ -255,6 +269,10 @@ pub struct SearchEngine {
     /// Static eval at each ply of the line being searched (`NO_EVAL` when in check), used to
     /// tell whether the side to move is improving on its position two plies ago.
     eval_stack: [i32; PV_SIZE + 2],
+    /// Root moves to search and report per iteration (UCI `MultiPV`).
+    multipv: usize,
+    /// MultiPV lines of the last finished iteration.
+    prev_lines: Vec<PvLine>,
 }
 
 impl SearchEngine {
@@ -276,6 +294,8 @@ impl SearchEngine {
             path_root: 0,
             info_sink: None,
             eval_stack: [NO_EVAL; PV_SIZE + 2],
+            multipv: 1,
+            prev_lines: Vec::new(),
         }
     }
 
@@ -397,6 +417,8 @@ impl SearchEngine {
         // Store root move restriction (UCI searchmoves).
         self.root_moves = limits.root_moves.clone();
         self.info_sink = limits.info_sink.clone();
+        self.multipv = limits.multipv.max(1);
+        self.prev_lines.clear();
 
         // Age history table for fresh search.
         self.history.age();
@@ -436,6 +458,8 @@ impl SearchEngine {
         // Store root move restriction (UCI searchmoves).
         self.root_moves = limits.root_moves.clone();
         self.info_sink = limits.info_sink.clone();
+        self.multipv = limits.multipv.max(1);
+        self.prev_lines.clear();
 
         // Age history table for fresh search.
         self.history.age();
@@ -532,6 +556,9 @@ impl SearchEngine {
             } else {
                 self.extract_pv(&mut board, depth)
             };
+            if self.multipv > 1 {
+                result.lines = self.search_other_lines(&mut board, depth, &result);
+            }
             result.stats = self.stats.clone();
             result.stats.hashfull = self.tt_hashfull();
 
@@ -566,6 +593,85 @@ impl SearchEngine {
         }
 
         result
+    }
+
+    /// MultiPV: after the normal search of `depth` found `best` (line 1), search the root again
+    /// without the moves already reported, once per further line. Returns every line, best
+    /// first. A line the clock cut short keeps its result from the previous iteration.
+    ///
+    /// Line 1 is the normal search, so `MultiPV 1` searches exactly the same tree as before.
+    fn search_other_lines(&mut self, board: &mut Board, depth: u8, best: &SearchResult) -> Vec<PvLine> {
+        let previous = std::mem::take(&mut self.prev_lines);
+        let base = self.root_moves.clone();
+        let mut candidates = board.generate_legal_moves();
+        if let Some(r) = &base
+            && candidates.iter().any(|mv| r.iter().any(|rm| is_same_move(rm, mv)))
+        {
+            candidates.retain(|mv| r.iter().any(|rm| is_same_move(rm, mv)));
+        }
+
+        let mut lines = vec![PvLine { depth, score: best.score, pv: best.pv.clone() }];
+        let mut reported: Vec<Move> = best.best_move.into_iter().collect();
+        let mut stopped = false;
+        while lines.len() < self.multipv {
+            let rest: Vec<Move> = candidates
+                .iter()
+                .copied()
+                .filter(|mv| !reported.iter().any(|r| is_same_move(r, mv)))
+                .collect();
+            if rest.is_empty() {
+                break;
+            }
+            let first = rest[0];
+            let previous_score = previous
+                .iter()
+                .find(|l| l.pv.first().is_some_and(|m| rest.iter().any(|r| is_same_move(r, m))))
+                .map(|l| l.score);
+            self.root_moves = Some(rest);
+            self.pv_len = [0; PV_SIZE];
+            let (score, mv) = match previous_score {
+                Some(s) if depth >= ASPIRATION_MIN_DEPTH && !is_mate_score(s) => {
+                    self.aspiration_search(board, depth, s)
+                }
+                _ => {
+                    let score = self.negamax(board, depth as i32, -INFINITY, INFINITY, 0, None);
+                    (score, self.pv_first_move())
+                }
+            };
+            if self.should_stop() {
+                stopped = true;
+                break;
+            }
+            let pv = if self.pv_len[0] > 0 {
+                self.pv[0][..self.pv_len[0] as usize].to_vec()
+            } else {
+                vec![mv.unwrap_or(first)]
+            };
+            reported.push(pv[0]);
+            lines.push(PvLine { depth, score, pv });
+        }
+        self.root_moves = base;
+
+        // Lines 2.. in score order; line 1 stays the normal search's choice.
+        lines[1..].sort_by_key(|l| std::cmp::Reverse(l.score));
+        if stopped {
+            for line in previous {
+                if lines.len() >= self.multipv {
+                    break;
+                }
+                if line.pv.first().is_some_and(|m| !reported.iter().any(|r| is_same_move(r, m))) {
+                    reported.push(line.pv[0]);
+                    lines.push(line);
+                }
+            }
+        }
+        // The root entry now holds the last line's move; put line 1 back for the next iteration.
+        if let Some(mv) = best.best_move {
+            let hash = board.position_hash();
+            self.tt_store(hash, best.score, depth, EntryType::Exact, Some(mv), None);
+        }
+        self.prev_lines = lines.clone();
+        lines
     }
 
     /// Aspiration window search.
@@ -1818,6 +1924,45 @@ mod tests {
 
         assert_eq!(best.from, only_e4.from);
         assert_eq!(best.to, only_e4.to);
+    }
+
+    #[test]
+    fn multipv_one_searches_the_same_tree_and_reports_no_lines() {
+        let board = Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4").unwrap();
+        let plain = SearchEngine::with_hash_size(1).search(&board, SearchLimits::depth(7));
+        let one = SearchEngine::with_hash_size(1).search(&board, SearchLimits::depth(7).with_multipv(1));
+        assert_eq!(plain.stats.total_nodes(), one.stats.total_nodes());
+        assert_eq!(plain.pv, one.pv);
+        assert!(one.lines.is_empty());
+    }
+
+    #[test]
+    fn multipv_lines_are_distinct_and_led_by_the_best_move() {
+        // Scholar's mate threat: Qxf7# is the only mate, so it leads by far.
+        let board = Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4").unwrap();
+        let result = SearchEngine::with_hash_size(1).search(&board, SearchLimits::depth(5).with_multipv(4));
+        assert_eq!(result.lines.len(), 4);
+        assert_eq!(result.lines[0].pv, result.pv);
+        assert_eq!(result.lines[0].pv.first().copied(), result.best_move);
+        assert!(is_mate_score(result.lines[0].score), "{:?}", result.lines[0]);
+        let firsts: Vec<Move> = result.lines.iter().map(|l| l.pv[0]).collect();
+        for (i, a) in firsts.iter().enumerate() {
+            assert!(!firsts[i + 1..].contains(a), "repeated root move in {firsts:?}");
+        }
+        assert!(result.lines[1..].windows(2).all(|w| w[0].score >= w[1].score), "{:?}", result.lines);
+        assert!(result.lines[1..].iter().all(|l| l.score < result.lines[0].score));
+    }
+
+    #[test]
+    fn multipv_respects_searchmoves() {
+        use crate::uci::parse_uci_move;
+        let board = Board::starting_position();
+        let legal = board.generate_legal_moves();
+        let allowed: Vec<Move> = ["e2e4", "d2d4"].iter().map(|m| parse_uci_move(m, &legal).unwrap()).collect();
+        let result = SearchEngine::with_hash_size(1)
+            .search(&board, SearchLimits::depth(4).with_multipv(3).with_root_moves(allowed.clone()));
+        assert_eq!(result.lines.len(), 2, "{:?}", result.lines);
+        assert!(result.lines.iter().all(|l| allowed.contains(&l.pv[0])));
     }
 
     #[test]

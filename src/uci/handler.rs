@@ -9,14 +9,14 @@
 use crate::board::{Board, Move, MoveType};
 use crate::book::BookManager;
 use crate::search::{
-    parallel_search, InfoSink, SearchEngine, SearchLimits, SearchResult, SharedTT, MAX_DEPTH,
+    parallel_search, InfoSink, Ponder, SearchEngine, SearchLimits, SearchResult, SharedTT, MAX_DEPTH,
 };
 use crate::types::Color;
 
 use super::protocol::{
     clamp_hash_mb, clamp_overhead_ms, format_bestmove, format_final_info, format_info, format_uci_id, parse_command,
     parse_uci_move, StreamedInfo,
-    GoParams, UciCommand, HASH_DEFAULT_MB, OVERHEAD_DEFAULT_MS,
+    GoParams, UciCommand, HASH_DEFAULT_MB, MULTIPV_MAX, OVERHEAD_DEFAULT_MS,
 };
 
 use std::io::{self, BufRead, Write};
@@ -90,6 +90,10 @@ struct ActiveSearch {
     stop: Arc<AtomicBool>,
     result_rx: mpsc::Receiver<WorkerResult>,
     handle: Option<thread::JoinHandle<()>>,
+    /// Set for `go ponder`: no `bestmove` until `ponderhit` or `stop`.
+    ponder: Option<Arc<Ponder>>,
+    /// A ponder search that finished before `ponderhit` or `stop` keeps its result here.
+    held: Option<WorkerResult>,
 }
 
 /// UCI engine handler.
@@ -117,6 +121,8 @@ pub struct UciEngine {
     own_book: bool,
     /// `Move Overhead` option: milliseconds per move reserved for GUI latency.
     move_overhead_ms: u64,
+    /// `MultiPV` option: root moves reported per iteration.
+    multipv: usize,
 }
 
 impl UciEngine {
@@ -137,6 +143,7 @@ impl UciEngine {
             book: BookManager::new(),
             own_book: false,
             move_overhead_ms: OVERHEAD_DEFAULT_MS,
+            multipv: 1,
         }
     }
 
@@ -157,8 +164,8 @@ impl UciEngine {
         }
         // The worker polls the flag every 2048 nodes and between
         // iterations, so this blocks only briefly.
-        let worker = match &self.active {
-            Some(active) => active.result_rx.recv().ok(),
+        let worker = match &mut self.active {
+            Some(active) => active.held.take().or_else(|| active.result_rx.recv().ok()),
             None => None,
         };
         self.join_worker();
@@ -174,7 +181,7 @@ impl UciEngine {
         if let Some((result, elapsed_ms, streamed)) = self.stop_search() {
             let mut stdout = io::stdout();
             write_final_info(&mut stdout, &result, elapsed_ms, streamed.as_ref());
-            self.write_bestmove(&mut stdout, result.best_move);
+            self.write_bestmove(&mut stdout, &result);
         }
     }
 
@@ -266,7 +273,7 @@ impl UciEngine {
             }
             UciCommand::Go(params) => self.handle_go(params, stdout),
             UciCommand::Stop => self.handle_stop(stdout),
-            UciCommand::PonderHit => {} // Not implemented.
+            UciCommand::PonderHit => self.handle_ponderhit(stdout),
             UciCommand::Bench(depth) => self.handle_bench(depth, stdout),
             UciCommand::Quit => return false,
             UciCommand::Unknown(cmd) => {
@@ -288,9 +295,15 @@ impl UciEngine {
             Done(Box<WorkerResult>),
             Dead,
         }
-        let poll = match &self.active {
+        let poll = match &mut self.active {
             None => Poll::Idle,
+            Some(active) if active.held.is_some() => Poll::Busy,
             Some(active) => match active.result_rx.try_recv() {
+                // A ponder search may not answer before `ponderhit` or `stop`.
+                Ok(worker) if active.ponder.as_ref().is_some_and(|p| p.is_pondering()) => {
+                    active.held = Some(worker);
+                    Poll::Busy
+                }
                 Ok(worker) => Poll::Done(Box::new(worker)),
                 Err(mpsc::TryRecvError::Empty) => Poll::Busy,
                 Err(mpsc::TryRecvError::Disconnected) => Poll::Dead,
@@ -303,19 +316,24 @@ impl UciEngine {
                 self.join_worker();
                 self.engine = Some(worker.engine);
                 write_final_info(stdout, &worker.result, worker.elapsed_ms, worker.streamed.as_ref());
-                self.write_bestmove(stdout, worker.result.best_move);
+                self.write_bestmove(stdout, &worker.result);
             }
             Poll::Dead => {
                 self.join_worker();
-                self.write_bestmove(stdout, None);
+                self.write_bestmove(stdout, &SearchResult::default());
             }
         }
     }
 
+    /// Write a search's bestmove line, with its ponder move when the PV has a reply.
+    fn write_bestmove(&self, stdout: &mut io::Stdout, result: &SearchResult) {
+        self.write_move(stdout, result.best_move, &result.pv);
+    }
+
     /// Write a bestmove line (with `0000` fallback when there is no move).
-    fn write_bestmove(&self, stdout: &mut io::Stdout, mv: Option<crate::board::Move>) {
+    fn write_move(&self, stdout: &mut io::Stdout, mv: Option<Move>, pv: &[Move]) {
         if let Some(mv) = mv {
-            let _ = writeln!(stdout, "{}", format_bestmove(&mv));
+            let _ = writeln!(stdout, "{}", format_bestmove(&mv, pv));
         } else {
             // No legal moves - output a placeholder.
             let _ = writeln!(stdout, "bestmove 0000");
@@ -387,6 +405,13 @@ impl UciEngine {
                     }
                 }
             }
+            "multipv" => {
+                if let Some(Ok(n)) = value.map(|v| v.trim().parse::<usize>()) {
+                    self.multipv = n.clamp(1, MULTIPV_MAX);
+                }
+            }
+            // The GUI tells us it may send `go ponder`; nothing to set up.
+            "ponder" => {}
             "threads" => {
                 if let Some(v) = value
                     && let Ok(n) = v.parse::<usize>()
@@ -503,20 +528,26 @@ impl UciEngine {
             && let Some(mv) = self.book_move()
         {
             let _ = writeln!(stdout, "info string book move");
-            self.write_bestmove(stdout, Some(mv));
+            self.write_move(stdout, Some(mv), &[]);
             return;
         }
 
         let stop = Arc::new(AtomicBool::new(false));
         let mut limits = self
             .go_params_to_limits(&params, Arc::clone(&stop))
-            .with_overhead(self.move_overhead_ms);
+            .with_overhead(self.move_overhead_ms)
+            .with_multipv(self.multipv);
+        let ponder = params.ponder.then(|| Arc::new(Ponder::new()));
+        if let Some(p) = &ponder {
+            limits = limits.with_ponder(Arc::clone(p));
+        }
 
         let side_has_clock = match self.board.side_to_move() {
             Color::White => params.wtime.is_some(),
             Color::Black => params.btime.is_some(),
         };
         let endless = params.infinite
+            || params.ponder
             || (params.depth.is_none()
                 && params.mate.is_none()
                 && params.movetime.is_none()
@@ -596,7 +627,7 @@ impl UciEngine {
             Err(e) => {
                 // Out of threads or memory: answer instead of aborting the process mid-game.
                 let _ = writeln!(stdout, "info string cannot start the search thread: {e}");
-                self.write_bestmove(stdout, self.board.generate_legal_moves().first().copied());
+                self.write_move(stdout, self.board.generate_legal_moves().first().copied(), &[]);
                 return;
             }
         };
@@ -606,6 +637,8 @@ impl UciEngine {
             stop,
             result_rx,
             handle: Some(handle),
+            ponder,
+            held: None,
         });
     }
 
@@ -636,9 +669,24 @@ impl UciEngine {
     fn handle_stop(&mut self, stdout: &mut io::Stdout) {
         if let Some((result, elapsed_ms, streamed)) = self.stop_search() {
             write_final_info(stdout, &result, elapsed_ms, streamed.as_ref());
-            self.write_bestmove(stdout, result.best_move);
+            self.write_bestmove(stdout, &result);
         }
         // No active search: ignore, per UCI spec.
+    }
+
+    /// Handle "ponderhit": the opponent played the move we pondered on. The search goes on as
+    /// a normal timed search from now; one that already finished answers at once.
+    fn handle_ponderhit(&mut self, stdout: &mut io::Stdout) {
+        let Some(active) = &mut self.active else { return };
+        let Some(ponder) = &active.ponder else { return };
+        ponder.hit();
+        active.endless = false;
+        if let Some(worker) = active.held.take() {
+            self.join_worker();
+            self.engine = Some(worker.engine);
+            write_final_info(stdout, &worker.result, worker.elapsed_ms, worker.streamed.as_ref());
+            self.write_bestmove(stdout, &worker.result);
+        }
     }
 
     /// Convert GoParams to SearchLimits.

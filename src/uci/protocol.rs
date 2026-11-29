@@ -3,7 +3,10 @@
 //! Handles parsing UCI commands from stdin and formatting responses.
 
 use crate::board::{Move, MoveType};
-use crate::search::{is_mate_score, mate_in, SearchResult};
+use crate::search::{is_mate_score, mate_in, PvLine, SearchResult};
+
+/// Advertised `MultiPV` option range.
+pub const MULTIPV_MAX: usize = 256;
 use crate::types::{PieceType, Square};
 
 /// Advertised `Hash` option range, in MB.
@@ -309,49 +312,67 @@ pub fn format_uci_id() -> String {
     output.push_str("option name Clear Hash type button\n");
     output.push_str("option name OwnBook type check default false\n");
     output.push_str("option name BookFile type string default <empty>\n");
+    output.push_str(&format!("option name MultiPV type spin default 1 min 1 max {}\n", MULTIPV_MAX));
+    output.push_str("option name Ponder type check default false\n");
     output.push('\n');
     output.push_str("uciok");
     output
 }
 
-/// Format UCI info string from search result.
-pub fn format_info(result: &SearchResult, elapsed_ms: u128) -> String {
-    let mut info = format!(
-        "info depth {} seldepth {}",
-        result.depth, result.stats.seldepth
-    );
-
-    // Format score.
-    if is_mate_score(result.score) {
-        if let Some(moves) = mate_in(result.score) {
-            let mate_moves = if result.score > 0 {
-                moves
-            } else {
-                -moves
-            };
-            info.push_str(&format!(" score mate {}", mate_moves));
-        } else {
-            info.push_str(&format!(" score cp {}", result.score));
+/// UCI score text: `cp N` or `mate N`.
+fn format_score(score: i32) -> String {
+    match mate_in(score) {
+        Some(moves) if is_mate_score(score) => {
+            format!("mate {}", if score > 0 { moves } else { -moves })
         }
-    } else {
-        info.push_str(&format!(" score cp {}", result.score));
+        _ => format!("cp {}", score),
     }
+}
 
-    // Nodes and NPS.
+/// One `info` line: depth, score, counters, then the optional `multipv` index and the PV.
+fn format_info_line(
+    result: &SearchResult,
+    elapsed_ms: u128,
+    depth: u8,
+    score: i32,
+    multipv: Option<usize>,
+    pv: &[Move],
+) -> String {
+    let mut info = format!(
+        "info depth {} seldepth {} score {}",
+        depth,
+        result.stats.seldepth,
+        format_score(score)
+    );
     info.push_str(&format!(" nodes {}", result.stats.total_nodes()));
     info.push_str(&format!(" nps {}", result.stats.nps(elapsed_ms)));
     info.push_str(&format!(" hashfull {}", result.stats.hashfull));
     info.push_str(&format!(" time {}", elapsed_ms));
-
-    // Principal variation.
-    if !result.pv.is_empty() {
+    if let Some(k) = multipv {
+        info.push_str(&format!(" multipv {}", k));
+    }
+    if !pv.is_empty() {
         info.push_str(" pv");
-        for mv in &result.pv {
+        for mv in pv {
             info.push_str(&format!(" {}", move_to_uci(mv)));
         }
     }
-
     info
+}
+
+/// Format the UCI `info` output for a search result: one line, or with `MultiPV` one line per
+/// root move (`multipv 1`, `multipv 2`, ...), joined by newlines.
+pub fn format_info(result: &SearchResult, elapsed_ms: u128) -> String {
+    if result.lines.is_empty() {
+        return format_info_line(result, elapsed_ms, result.depth, result.score, None, &result.pv);
+    }
+    result
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format_info_line(result, elapsed_ms, l.depth, l.score, Some(i + 1), &l.pv))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// What the last streamed `info` line of a search said: enough to tell whether the final result
@@ -361,6 +382,7 @@ pub struct StreamedInfo {
     pub depth: u8,
     pub score: i32,
     pub pv: Vec<Move>,
+    pub lines: Vec<PvLine>,
     pub nodes: u64,
 }
 
@@ -370,6 +392,7 @@ impl StreamedInfo {
             depth: result.depth,
             score: result.score,
             pv: result.pv.clone(),
+            lines: result.lines.clone(),
             nodes: result.stats.total_nodes(),
         }
     }
@@ -386,7 +409,10 @@ pub fn format_final_info(
 ) -> Option<String> {
     match last {
         Some(last)
-            if last.depth == result.depth && last.score == result.score && last.pv == result.pv =>
+            if last.depth == result.depth
+                && last.score == result.score
+                && last.pv == result.pv
+                && last.lines == result.lines =>
         {
             (result.stats.total_nodes() > last.nodes).then(|| {
                 format!(
@@ -402,9 +428,14 @@ pub fn format_final_info(
     }
 }
 
-/// Format bestmove response.
-pub fn format_bestmove(mv: &Move) -> String {
-    format!("bestmove {}", move_to_uci(mv))
+/// Format bestmove response, with the expected reply as `ponder` when the PV has one.
+pub fn format_bestmove(mv: &Move, pv: &[Move]) -> String {
+    match pv {
+        [first, reply, ..] if first == mv => {
+            format!("bestmove {} ponder {}", move_to_uci(mv), move_to_uci(reply))
+        }
+        _ => format!("bestmove {}", move_to_uci(mv)),
+    }
 }
 
 /// Convert a Move to UCI notation (e.g., "e2e4", "e7e8q").
@@ -532,6 +563,36 @@ mod tests {
         let older = StreamedInfo::of(&result_at(7, 25, 90, 40));
         assert_eq!(format_final_info(&r, 40, Some(&older)), Some(format_info(&r, 40)));
         assert_eq!(format_final_info(&r, 40, None), Some(format_info(&r, 40)));
+    }
+
+    #[test]
+    fn bestmove_names_the_pv_reply_as_ponder_move() {
+        use crate::Board;
+        let board = Board::starting_position();
+        let legal = board.generate_legal_moves();
+        let e4 = parse_uci_move("e2e4", &legal).unwrap();
+        let mut after = board.clone();
+        after.make_move(e4);
+        let e5 = parse_uci_move("e7e5", &after.generate_legal_moves()).unwrap();
+        assert_eq!(format_bestmove(&e4, &[e4, e5]), "bestmove e2e4 ponder e7e5");
+        assert_eq!(format_bestmove(&e4, &[e4]), "bestmove e2e4");
+        assert_eq!(format_bestmove(&e4, &[]), "bestmove e2e4");
+        // A PV that does not start with the move played says nothing about the reply.
+        assert_eq!(format_bestmove(&e5, &[e4, e5]), "bestmove e7e5");
+    }
+
+    #[test]
+    fn multipv_info_has_one_line_per_root_move() {
+        let mut r = result_at(9, 40, 100, 0);
+        r.lines = vec![
+            crate::search::PvLine { depth: 9, score: 40, pv: vec![] },
+            crate::search::PvLine { depth: 8, score: -15, pv: vec![] },
+        ];
+        let text = format_info(&r, 10);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].starts_with("info depth 9 ") && lines[0].contains(" score cp 40 ") && lines[0].ends_with(" multipv 1"), "{text}");
+        assert!(lines[1].starts_with("info depth 8 ") && lines[1].contains(" score cp -15 ") && lines[1].ends_with(" multipv 2"), "{text}");
     }
 
     #[test]
