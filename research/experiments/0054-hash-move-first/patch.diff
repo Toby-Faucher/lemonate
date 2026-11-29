@@ -1,0 +1,226 @@
+diff --git a/src/board/moves.rs b/src/board/moves.rs
+index b8a551a..ef249d3 100644
+--- a/src/board/moves.rs
++++ b/src/board/moves.rs
+@@ -205,6 +205,32 @@ impl Board {
+         true
+     }
+ 
++    /// True if `mv` is exactly one of the moves [`Board::generate_legal_moves_into`] would
++    /// produce here (same squares, type, piece and captured piece), without generating them
++    /// all: only the moving piece's moves are generated, into `scratch`.
++    ///
++    /// For a move from somewhere else (a transposition-table hash move, which may come from a
++    /// colliding position), so anything at all may be passed in.
++    pub fn is_legal_generated(&mut self, mv: Move, scratch: &mut Vec<Move>) -> bool {
++        if mv.piece.color != self.side_to_move || self.piece_at(mv.from) != Some(mv.piece) {
++            return false;
++        }
++        scratch.clear();
++        match mv.piece.piece_type {
++            PieceType::Pawn => self.generate_pawn_moves(mv.from, scratch),
++            PieceType::Knight => self.generate_knight_moves(mv.from, scratch),
++            PieceType::Bishop => self.generate_bishop_moves(mv.from, scratch),
++            PieceType::Rook => self.generate_rook_moves(mv.from, scratch),
++            PieceType::Queen => self.generate_queen_moves(mv.from, scratch),
++            PieceType::King => self.generate_king_moves(mv.from, scratch),
++        }
++        if !scratch.contains(&mv) {
++            return false;
++        }
++        let ctx = self.legality_context();
++        self.is_legal_with(mv, ctx)
++    }
++
+     /// Legality test via do/undo on `self` (no clone). Must agree exactly
+     /// with [`Board::is_legal_move`].
+     fn is_legal_move_fast(&mut self, mv: Move) -> bool {
+@@ -983,6 +1009,46 @@ mod tests {
+         }
+     }
+ 
++    /// `is_legal_generated` accepts exactly the generated legal moves: every move of every
++    /// position is tried in every other position, so foreign, stale and illegal moves all occur.
++    #[test]
++    fn is_legal_generated_matches_the_generator() {
++        let fens = [
++            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
++            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
++            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
++            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
++            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
++            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
++            "4k3/8/8/q1pP1K2/8/8/8/8 w - c6 0 1",
++            "8/8/8/8/k2Pp2Q/8/8/3K4 b - d3 0 1",
++            "4k3/8/8/8/8/8/4q3/4K3 w - - 0 1",
++            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
++            "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1",
++            "r3k2r/8/8/8/8/8/5r2/R3K2R w KQkq - 0 1",
++            "2k5/3rP3/8/8/8/8/8/4K3 w - - 0 1",
++            "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 1",
++        ];
++        let boards: Vec<Board> = fens.iter().map(|f| Board::from_fen(f).unwrap()).collect();
++        let mut all: Vec<Move> = Vec::new();
++        for b in &boards {
++            all.extend(b.generate_pseudo_legal_moves());
++            all.extend(Board { side_to_move: b.side_to_move.opposite(), ..b.clone() }.generate_pseudo_legal_moves());
++        }
++        let mut scratch = Vec::new();
++        for (b, fen) in boards.iter().zip(fens) {
++            let mut board = b.clone();
++            let legal = board.generate_legal_moves();
++            for &mv in &all {
++                assert_eq!(
++                    board.is_legal_generated(mv, &mut scratch),
++                    legal.contains(&mv),
++                    "{mv:?} in {fen}"
++                );
++            }
++        }
++    }
++
+     /// The fast legality filter (pins computed once per node) must give exactly the moves of the
+     /// make-a-copy reference, in the same order, in positions built to break shortcuts.
+     #[test]
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 3d439f3..ec5f119 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -844,24 +844,25 @@ impl SearchEngine {
+             }
+         }
+ 
+-        // Generate legal moves into the per-ply reusable buffer.
+         if self.move_buffers.len() <= ply as usize {
+             self.move_buffers.resize_with(ply as usize + 1, Vec::new);
+         }
+-        {
+-            let buf = &mut self.move_buffers[ply as usize];
+-            board.generate_legal_moves_into(buf);
+ 
+-            // Check for checkmate or stalemate.
+-            if buf.is_empty() {
+-                return if board.is_in_check() {
+-                    // Checkmate - return negative mate score.
+-                    -MATE_SCORE + ply as i32
+-                } else {
+-                    // Stalemate.
+-                    0
+-                };
++        // A legal hash move is searched before any other move is generated: when it cuts, the
++        // node never generates or scores the rest. It also proves the side to move is neither
++        // mated nor stalemated. Not at the root (`searchmoves`, MultiPV) and not in a singular
++        // verification, which excludes exactly that move.
++        let hash_first = hash_move.filter(|&hm| {
++            ply > 0
++                && excluded.is_none()
++                && board.is_legal_generated(hm, &mut self.move_buffers[ply as usize])
++        });
++        let mut generated = false;
++        if hash_first.is_none() {
++            if let Some(score) = self.generate_moves(board, ply) {
++                return score;
+             }
++            generated = true;
+         }
+ 
+         // Static evaluation for pruning decisions. Every use is guarded by `!in_check`, so it is
+@@ -929,7 +930,8 @@ impl SearchEngine {
+             && entry.depth as i32 >= depth - SINGULAR_DEPTH_MARGIN
+             && entry.entry_type != EntryType::UpperBound
+             && !is_mate_score(entry.score)
+-            && self.move_buffers[ply as usize].iter().any(|m| is_same_move(m, &hm))
++            && (hash_first.is_some()
++                || self.move_buffers[ply as usize].iter().any(|m| is_same_move(m, &hm)))
+         {
+             let tt_score = TranspositionTable::adjust_score_for_retrieval(entry.score, ply);
+             let singular_beta = tt_score - SINGULAR_BETA_MARGIN * depth;
+@@ -955,22 +957,24 @@ impl SearchEngine {
+             && !in_check
+             && depth >= PROBCUT_MIN_DEPTH
+             && beta.abs() < MATE_SCORE - MAX_DEPTH as i32
++            && {
++                // ProbCut tries the captures, so it needs the move list.
++                if !generated {
++                    self.generate_moves(board, ply);
++                    generated = true;
++                }
++                true
++            }
+             && let Some(score) = self.probcut(board, depth, beta, ply)
+         {
+             return score;
+         }
+ 
+-        // Create move orderer over a stack buffer (no heap allocation).
+-        // Killer moves are copied out so the loop can use &mut tables.
+-        // The orderer copies the move list; all borrows end here.
+-        let killer_moves = self.killers.get_killers(ply);
+-        let mut orderer = MoveOrderer::new(
+-            board,
+-            &self.move_buffers[ply as usize],
+-            hash_move,
+-            killer_moves,
+-            &self.history,
+-        );
++        // The rest of the moves are generated and ordered only once the hash move (if searched
++        // first) has failed to cut. The orderer is a stack buffer (no heap allocation) holding
++        // copies of the moves and killers, so the loop can use &mut tables.
++        let mut orderer: Option<MoveOrderer> = None;
++        let mut pending_hash = hash_first;
+ 
+         // Enforce UCI `searchmoves` restriction at the root.
+         // Pre-scan (instead of filtering a collected Vec): if nothing legal
+@@ -1004,7 +1008,33 @@ impl SearchEngine {
+             && static_eval + self.futility_margin(depth) <= alpha;
+ 
+         // Search moves.
+-        while let Some(mv) = orderer.next(board) {
++        loop {
++            let mv = if let Some(hm) = pending_hash.take() {
++                hm
++            } else {
++                if orderer.is_none() {
++                    if !generated {
++                        self.generate_moves(board, ply);
++                        generated = true;
++                    }
++                    let killer_moves = self.killers.get_killers(ply);
++                    orderer = Some(MoveOrderer::new(
++                        board,
++                        &self.move_buffers[ply as usize],
++                        hash_move,
++                        killer_moves,
++                        &self.history,
++                    ));
++                }
++                match orderer.as_mut().and_then(|o| o.next(board)) {
++                    Some(mv) => mv,
++                    None => break,
++                }
++            };
++            // The orderer still ranks the hash move first; it was already searched.
++            if orderer.is_some() && hash_first == Some(mv) {
++                continue;
++            }
+             // Root restriction (pre-scanned above): skipped moves don't count.
+             if restriction_active {
+                 let ok = match &restriction {
+@@ -1464,6 +1494,17 @@ impl SearchEngine {
+         None
+     }
+ 
++    /// Generate this node's legal moves into its per-ply buffer. Returns the node's score when
++    /// there are none: mated or stalemated.
++    fn generate_moves(&mut self, board: &mut Board, ply: u8) -> Option<i32> {
++        let buf = &mut self.move_buffers[ply as usize];
++        board.generate_legal_moves_into(buf);
++        if !buf.is_empty() {
++            return None;
++        }
++        Some(if board.is_in_check() { -MATE_SCORE + ply as i32 } else { 0 })
++    }
++
+     /// Check if null move pruning is allowed in this position.
+     fn can_null_move(&self, board: &Board, _ply: u8) -> bool {
+         // Don't do null move if we only have pawns (zugzwang danger).

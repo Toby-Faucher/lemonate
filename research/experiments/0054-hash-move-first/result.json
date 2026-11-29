@@ -1,0 +1,43 @@
+{
+  "baseline_commit": "c282a69c585f7d1ecbff78f052eea09ba3f0fce3",
+  "candidate_commit": "681f12a70a0953803718e48b54863ac84ccc0598",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "pass"
+  },
+  "sprt": {
+    "games": 2896,
+    "wins": 929,
+    "losses": 840,
+    "draws": 1127,
+    "elo": 10.68,
+    "elo_err": 8.88,
+    "llr": 2.96,
+    "verdict": "H1",
+    "penta": [
+      82,
+      318,
+      582,
+      361,
+      105
+    ],
+    "nelo": 15.24,
+    "nelo_err": 12.65,
+    "wall_s": 5230,
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      -4.0,
+      1.0
+    ],
+    "game_cap": 16000,
+    "budget": 4000
+  },
+  "status": "accepted",
+  "reason": "SPRT bounds [-4.0, 1.0] run with bench/sprt.py, not research/scripts/gate.sh"
+}
