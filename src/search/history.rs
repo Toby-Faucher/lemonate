@@ -170,7 +170,10 @@ pub struct ContinuationHistory {
 
 impl ContinuationHistory {
     pub fn new() -> Self {
-        Self { table: Box::new([[0; 12 * 64]; 12 * 64]) }
+        // Built on the heap: `Box::new([[0; N]; N])` makes the 2.4 MB array on the stack first in
+        // debug builds, which overflows a test or search thread's stack.
+        let rows = vec![[0; 12 * 64]; 12 * 64].into_boxed_slice();
+        Self { table: rows.try_into().expect("12 * 64 rows") }
     }
 
     pub fn clear(&mut self) {
