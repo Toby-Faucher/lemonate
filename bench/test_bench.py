@@ -249,6 +249,28 @@ class Notes(unittest.TestCase):
                 self.assertEqual(bench.previous_check("WORKTREE")["verdict"], "PASS")
 
 
+class EloAnchors(unittest.TestCase):
+    def test_anchors_are_parsed_sorted_and_checked_against_stockfish_range(self):
+        self.assertEqual(elo.parse_anchors(None), elo.ANCHORS)
+        self.assertEqual(elo.parse_anchors("2850,2100, 2400,2700"), (2100, 2400, 2700, 2850))
+        for bad in ("2100,3000", "1000", "x,2100"):
+            with self.assertRaises(SystemExit):
+                elo.parse_anchors(bad)
+
+    def test_the_gauntlet_plays_the_chosen_anchors_and_old_metas_keep_the_default(self):
+        cmd = elo.gauntlet_cmd("e", "sf", "b.epd", "g.pgn", 4, (2100, 2850))
+        self.assertIn("name=sf2100", cmd)
+        self.assertIn("option.UCI_Elo=2850", cmd)
+        self.assertNotIn("sf1500", cmd)
+        fc = elo.fastchess_gauntlet_cmd("fastchess", "e", "sf", "b.epd", "g.pgn", (2700, 2850))
+        self.assertEqual(fc[1:5], ["-tournament", "gauntlet", "-seeds", "1"])
+        self.assertIn("name=sf2850", fc)
+        self.assertIn("option.UCI_Elo=2700", fc)
+        self.assertIn(f"timemargin={elo.TIME_MARGIN_MS}", fc)
+        self.assertEqual(elo.anchors_of({}), elo.ANCHORS)
+        self.assertEqual(elo.anchors_of({"anchors": [2400, 2700]}), (2400, 2700))
+
+
 class SourceHash(unittest.TestCase):
     """The build cache and the reused check and STS results are keyed by src_hash."""
 
