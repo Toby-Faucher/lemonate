@@ -14,6 +14,7 @@
 use crate::board::{Board, Move, MoveType};
 use crate::types::{Piece, PieceType, Square};
 
+use super::large_buffer::LargeBuffer;
 use super::MATE_SCORE;
 
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -158,7 +159,7 @@ fn keep_eval(existing: &TranspositionEntry, hash: u64, eval: Option<i32>) -> i16
 /// The transposition table storing searched positions.
 pub struct TranspositionTable {
     /// The hash table entries.
-    entries: Vec<TranspositionEntry>,
+    entries: LargeBuffer<TranspositionEntry>,
     /// Number of entries (must be power of 2).
     size: usize,
     /// Mask for efficient index calculation (size - 1).
@@ -179,7 +180,7 @@ impl TranspositionTable {
         let size = size.max(MIN_TABLE_SIZE);
 
         Self {
-            entries: vec![TranspositionEntry::default(); size],
+            entries: LargeBuffer::new(size, TranspositionEntry::default),
             size,
             mask: size - 1,
             current_age: 0,
@@ -188,7 +189,7 @@ impl TranspositionTable {
 
     /// Clear all entries in the table.
     pub fn clear(&mut self) {
-        for entry in &mut self.entries {
+        for entry in self.entries.iter_mut() {
             *entry = TranspositionEntry::default();
         }
         self.current_age = 0;
@@ -365,7 +366,9 @@ impl TranspositionTable {
         let size = num_entries.next_power_of_two() >> 1;
         let size = size.max(MIN_TABLE_SIZE);
 
-        self.entries = vec![TranspositionEntry::default(); size];
+        // Free the old table first: both at once could need twice the memory.
+        self.entries = LargeBuffer::new(1, TranspositionEntry::default);
+        self.entries = LargeBuffer::new(size, TranspositionEntry::default);
         self.size = size;
         self.mask = size - 1;
         self.current_age = 0;
@@ -614,7 +617,7 @@ impl SharedEntry {
 /// which only cost a little search work. The table size is fixed at construction; resizing
 /// means building a new table (done while no search is running).
 pub struct SharedTT {
-    entries: Box<[SharedEntry]>,
+    entries: LargeBuffer<SharedEntry>,
     mask: usize,
     /// Search age, counted modulo `1 << AGE_BITS`.
     age: AtomicU8,
@@ -633,7 +636,7 @@ impl SharedTT {
         let size = size.max(MIN_TABLE_SIZE);
 
         Self {
-            entries: (0..size).map(|_| SharedEntry::new()).collect(),
+            entries: LargeBuffer::new(size, SharedEntry::new),
             mask: size - 1,
             age: AtomicU8::new(0),
         }
