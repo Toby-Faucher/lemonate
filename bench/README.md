@@ -198,11 +198,13 @@ stages, so run the tests yourself.
 ## Absolute strength: Elo against Stockfish
 
 An SPRT says one version beats another; it never says how strong either is. `bench/elo.py` rates
-versions on a fixed scale by playing each against Stockfish 15.1 limited to four `UCI_Elo` levels
-(1500, 1800, 2100, 2400; 100 games each, 10+0.1, the research book):
+versions on a fixed scale by playing each against Stockfish 15.1 limited to `UCI_Elo` levels
+(by default 1500, 1800, 2100, 2400; 100 games each, 10+0.1, the research book). A stronger version
+needs higher anchors, up to Stockfish's maximum of 2850: `--anchors 2100,2400,2700,2850`.
 
 ```bash
 bench/elo.py start            # the speed record holders plus main and the PVS branch (or pass revisions)
+bench/elo.py start main --runner bawn --anchors 2100,2400,2700,2850   # one version, higher anchors
 bench/elo.py status           # games played and a provisional rating per version
 bench/elo.py collect          # write finished versions to bench/elo.jsonl
 bench/bench.py report         # the report gets an "Elo vs Stockfish" tab with its own record line
@@ -211,7 +213,10 @@ bench/bench.py report         # the report gets an "Elo vs Stockfish" tab with i
 A version's rating R solves `sum n * E(R - anchor) = sum score` over its games, and the error shown
 is the 95% interval from the games' own variance. A version that loses or wins every game lies
 outside the anchors and is not recorded. Jobs alternate between the two machines and queue on the
-same locks as the SPRT matches.
+same locks as the SPRT matches. On bawn the gauntlet is played by the pinned fastchess, against
+Stockfish 15.1 built from `bench/stockfish.nix` (tag `sf_15.1` and its default net, both pinned by
+hash), with the same CPUs and `nice` as an SPRT; until November 2026 it was cutechess in a podman
+container, which bawn's agent user no longer has.
 
 The scale is Stockfish 15.1's `UCI_Elo` (range 1350-2850), the same one the earlier calibration on
 `chess-test` used. It is not CCRL or FIDE, so read the numbers against each other, not as an official
