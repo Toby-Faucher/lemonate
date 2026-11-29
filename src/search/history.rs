@@ -12,6 +12,14 @@
 use crate::board::Move;
 use crate::types::Color;
 
+/// Gravity update of one history value: `bonus` (negative for a penalty) pulls it toward
+/// +-MAX_HISTORY_SCORE, less the closer it already is.
+#[inline]
+fn gravity(value: &mut i32, bonus: i32) {
+    *value += bonus - *value * bonus.abs() / MAX_HISTORY_SCORE;
+    *value = (*value).clamp(-MAX_HISTORY_SCORE, MAX_HISTORY_SCORE);
+}
+
 /// Maximum history score before scaling.
 pub const MAX_HISTORY_SCORE: i32 = 16384;
 
@@ -131,6 +139,70 @@ impl HistoryTable {
     }
 }
 
+/// A moved piece and where it went: the context of continuation history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PieceTo(u16);
+
+impl PieceTo {
+    /// Index into a [`PieceToScores`] row.
+    #[inline]
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    #[inline]
+    pub fn of(mv: &Move) -> Self {
+        let piece = mv.piece.color as usize * 6 + mv.piece.piece_type as usize;
+        Self((piece * 64 + mv.to.index()) as u16)
+    }
+}
+
+/// Scores of every (piece, to) as a reply to one earlier (piece, to).
+pub type PieceToScores = [i32; 12 * 64];
+
+/// Continuation history: how well a quiet move did as a reply to the move one ply earlier, or
+/// as the follow-up to our own move two plies earlier. Indexed by the earlier move's
+/// [`PieceTo`], then the move's own. Ordering by it finds the natural answer to the last move
+/// (recapture-like quiets, a knight that returns, the push that meets a pawn lever).
+pub struct ContinuationHistory {
+    table: Box<[PieceToScores; 12 * 64]>,
+}
+
+impl ContinuationHistory {
+    pub fn new() -> Self {
+        // Built on the heap: `Box::new([[0; N]; N])` makes the 2.4 MB array on the stack first in
+        // debug builds, which overflows a test or search thread's stack.
+        let rows = vec![[0; 12 * 64]; 12 * 64].into_boxed_slice();
+        Self { table: rows.try_into().expect("12 * 64 rows") }
+    }
+
+    pub fn clear(&mut self) {
+        self.table.iter_mut().for_each(|row| row.fill(0));
+    }
+
+    /// The scores of replies to `prev`.
+    #[inline]
+    pub fn row(&self, prev: PieceTo) -> &PieceToScores {
+        &self.table[prev.0 as usize]
+    }
+
+    /// `best` caused a cutoff after `prev`; the quiets in `failed` were tried before it.
+    pub fn update(&mut self, prev: PieceTo, best: &Move, failed: &[Move], depth: i32) {
+        let row = &mut self.table[prev.0 as usize];
+        let bonus = history_bonus(depth);
+        gravity(&mut row[PieceTo::of(best).0 as usize], bonus);
+        for mv in failed.iter().filter(|m| *m != best) {
+            gravity(&mut row[PieceTo::of(mv).0 as usize], -bonus);
+        }
+    }
+}
+
+impl Default for ContinuationHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Default for HistoryTable {
     fn default() -> Self {
         Self::new()
@@ -140,6 +212,25 @@ impl Default for HistoryTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuation_history_rewards_the_reply_and_penalises_the_rest_after_that_move_only() {
+        let prev = PieceTo::of(&make_move("e2", "e4", PieceType::Pawn));
+        let other_prev = PieceTo::of(&make_move("d2", "d4", PieceType::Pawn));
+        let best = make_move("g1", "f3", PieceType::Knight);
+        let failed = make_move("b1", "c3", PieceType::Knight);
+        let mut ch = ContinuationHistory::new();
+        ch.update(prev, &best, &[failed, best], 6);
+        assert!(ch.row(prev)[PieceTo::of(&best).index()] > 0);
+        assert!(ch.row(prev)[PieceTo::of(&failed).index()] < 0);
+        assert!(ch.row(other_prev).iter().all(|&v| v == 0));
+        for _ in 0..1000 {
+            ch.update(prev, &best, &[], 20);
+        }
+        assert!(ch.row(prev)[PieceTo::of(&best).index()] <= MAX_HISTORY_SCORE);
+        ch.clear();
+        assert!(ch.row(prev).iter().all(|&v| v == 0));
+    }
     use crate::board::MoveType;
     use crate::types::{Piece, PieceType, Square};
 
