@@ -1,0 +1,16 @@
+diff --git a/nets/lemonate-1.nnue b/nets/lemonate-1.nnue
+index bd5716f..f6daabf 100644
+Binary files a/nets/lemonate-1.nnue and b/nets/lemonate-1.nnue differ
+diff --git a/src/nnue/mod.rs b/src/nnue/mod.rs
+index 89a7750..151a3c9 100644
+--- a/src/nnue/mod.rs
++++ b/src/nnue/mod.rs
+@@ -18,7 +18,7 @@ use std::sync::LazyLock;
+ /// Input features: 2 colours (own, other) x 6 piece types x 64 squares.
+ pub const INPUTS: usize = 768;
+ /// Hidden neurons per side.
+-pub const HIDDEN: usize = 256;
++pub const HIDDEN: usize = 512;
+ /// Quantisation of the feature weights and accumulators: 1.0 is stored as QA.
+ pub const QA: i32 = 255;
+ /// Quantisation of the output weights.
