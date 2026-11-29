@@ -134,25 +134,26 @@ mod tests {
         assert_eq!(DROPS.load(Ordering::Relaxed), 300);
     }
 
-    /// With THP available (`always` or `madvise`), a 64 MB buffer is backed by huge pages.
+    /// With THP available (`always` or `madvise`), a 64 MB buffer's mapping is eligible for huge
+    /// pages: the kernel took the advice. Whether it actually finds free 2 MB pages depends on how
+    /// fragmented memory is (on a loaded machine it may find none), so that is not asserted.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_large_table_gets_huge_pages_when_the_kernel_offers_them() {
+    fn a_large_table_is_eligible_for_huge_pages_when_the_kernel_offers_them() {
         let thp = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").unwrap_or_default();
         let offered = thp.contains("[always]") || thp.contains("[madvise]");
         let buf = LargeBuffer::new(64 * 1024 * 1024 / 8, || 1u64);
-        let huge_kb = anon_huge_kb(buf.as_ptr() as usize);
+        let eligible = smaps_field(buf.as_ptr() as usize, "THPeligible:");
+        assert_eq!(eligible, Some(u64::from(offered)), "THP {thp:?}");
         if offered {
-            // Fragmented memory can deny some huge pages, but not all of them.
-            assert!(huge_kb >= 2048, "THP {thp:?}: no huge page in a 64 MB table");
-        } else {
-            assert_eq!(huge_kb, 0, "THP {thp:?}");
+            assert_eq!(buf.as_ptr() as usize % HUGE_PAGE, 0);
         }
     }
 
-    /// `AnonHugePages` of the mapping in /proc/self/smaps that contains `addr`, in kB.
+    /// A numeric field (e.g. `AnonHugePages:`, `THPeligible:`) of the mapping in /proc/self/smaps
+    /// that contains `addr`, without its unit.
     #[cfg(target_os = "linux")]
-    fn anon_huge_kb(addr: usize) -> u64 {
+    fn smaps_field(addr: usize, field: &str) -> Option<u64> {
         let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read smaps");
         let mut inside = false;
         for line in smaps.lines() {
@@ -161,10 +162,10 @@ mod tests {
                 && let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
             {
                 inside = (lo..hi).contains(&addr);
-            } else if inside && let Some(kb) = line.strip_prefix("AnonHugePages:") {
-                return kb.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+            } else if inside && let Some(v) = line.strip_prefix(field) {
+                return v.trim().trim_end_matches("kB").trim().parse().ok();
             }
         }
-        0
+        None
     }
 }
