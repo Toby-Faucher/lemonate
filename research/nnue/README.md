@@ -165,3 +165,19 @@ own score was also +4.00 or more.
 Net #2 on more data: bawn batch 2 and batch-pool job nnue2 are generating with main's datagen,
 which now includes the king attack term. Then: more epochs, and a check of the WDL share (0.25).
 After that, the net scores its own self-play data.
+
+## Net 2a and net 3: what made the difference
+
+| | data | epochs | STS 100k (solved / points) | SPRT vs the net on main |
+|---|---|---|---|---|
+| pilot (0050) | 8.5M, hand-crafted scores | 20 | 666 / 8494 | +234.2 ± 38.1 vs the hand-crafted eval |
+| net 2a (0051) | 14.9M, hand-crafted scores | 40 | 642 / 8348 | +2.8 ± 9.3, stopped at 4000 games |
+| net 3 (0052) | 55.3M, 25.4M of them scored by the pilot net | 25 | 812 / 9938 | **+353.5 ± 46.7, H1 in 424 games** |
+
+More data from the same teacher did nothing (net 2a); data scored by the first net did a lot
+(net 3). The net learns its teacher's judgement, so each net should score the data for the next.
+0052's match ran on a heavily loaded bawn (load 58-80; see its trace), so the size of the gain is
+less certain than the error bar says; the verdict is not in doubt.
+
+Next: data scored by net 3 (bawn and the pool switch to main's engine once net 3 merges), then net 4
+on that. A wider hidden layer (512) is worth a test once the data stops being the limit.
