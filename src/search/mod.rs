@@ -34,7 +34,7 @@ mod smp;
 mod time_manager;
 mod transposition;
 
-pub use history::HistoryTable;
+pub use history::{ContinuationHistory, HistoryTable, PieceTo};
 pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{is_good_capture, see, order_captures_into, MoveOrderer, ScoredMove, MAX_MOVES};
 pub use smp::{parallel_search, MAX_THREADS};
@@ -126,6 +126,9 @@ pub const LMP_MAX_DEPTH: i32 = 4;
 
 /// Late move pruning: quiet moves tried before the rest are skipped is `LMP_BASE + depth^2`.
 pub const LMP_BASE: usize = 3;
+
+/// Continuation scores used where there is no earlier move (root, after a null move).
+static NO_CONTINUATION: history::PieceToScores = [0; 12 * 64];
 
 /// Marks a ply whose static eval is unusable (side to move in check).
 const NO_EVAL: i32 = i32::MIN;
@@ -254,6 +257,11 @@ pub struct SearchEngine {
     killers: KillerMoveTable,
     /// History heuristic table.
     history: HistoryTable,
+    /// Continuation history (replies to the moves one and two plies back).
+    continuation: ContinuationHistory,
+    /// The move made at each ply of the searched line, as continuation-history context
+    /// (`None` for a null move).
+    played: [Option<PieceTo>; PV_SIZE + 2],
     /// NNUE accumulators along the line being searched.
     nnue: NnueStack,
     /// Time manager.
@@ -293,6 +301,8 @@ impl SearchEngine {
             shared: None,
             killers: KillerMoveTable::new(),
             history: HistoryTable::new(),
+            continuation: ContinuationHistory::new(),
+            played: [None; PV_SIZE + 2],
             nnue: NnueStack::new(MAX_DEPTH as usize + 2),
             time_manager: TimeManager::default(),
             stats: SearchStats::default(),
@@ -327,6 +337,7 @@ impl SearchEngine {
         self.tt.clear();
         self.killers.clear();
         self.history.clear();
+        self.continuation.clear();
         self.stats.reset();
         self.pv_len = [0; PV_SIZE];
         for buf in &mut self.move_buffers {
@@ -1045,12 +1056,15 @@ impl SearchEngine {
                         generated = true;
                     }
                     let killer_moves = self.killers.get_killers(ply);
+                    let context = self.continuation_context(ply);
+                    let rows = context.map(|c| c.map_or(&NO_CONTINUATION, |p| self.continuation.row(p)));
                     orderer = Some(MoveOrderer::new(
                         board,
                         &self.move_buffers[ply as usize],
                         hash_move,
                         killer_moves,
                         &self.history,
+                        &rows,
                     ));
                 }
                 match orderer.as_mut().and_then(|o| o.next(board)) {
@@ -1097,6 +1111,7 @@ impl SearchEngine {
             // Make the move (unchecked: it comes from this position's
             // legal set, already validated during generation).
             let undo = self.make(board, mv);
+            self.played[ply as usize] = Some(PieceTo::of(&mv));
 
             // Futility pruning - skip quiet moves that can't raise alpha.
             // Never prune moves that give check: they are tactical even
@@ -1458,6 +1473,7 @@ impl SearchEngine {
         let leaving = board.position_hash();
         board.make_null_move();
         self.path.push(leaving);
+        self.played[ply as usize] = None;
 
         // Search with reduced depth.
         let reduction = NULL_MOVE_REDUCTION + depth / 6;
@@ -1500,6 +1516,7 @@ impl SearchEngine {
             .collect();
         for mv in captures {
             let undo = self.make(board, mv);
+            self.played[ply as usize] = Some(PieceTo::of(&mv));
             self.path.push(hash);
             let score = -self.negamax(
                 board,
@@ -1591,6 +1608,18 @@ impl SearchEngine {
 
         // Update history heuristic.
         self.history.update(color, mv, quiets_tried, depth);
+
+        // And the continuation history of the moves one and two plies back.
+        for prev in self.continuation_context(ply).into_iter().flatten() {
+            self.continuation.update(prev, mv, quiets_tried, depth);
+        }
+    }
+
+    /// The moves one and two plies before `ply` on the searched line, where there were any.
+    #[inline]
+    fn continuation_context(&self, ply: u8) -> [Option<PieceTo>; 2] {
+        let back = |n: u8| ply.checked_sub(n).and_then(|p| self.played[p as usize]);
+        [back(1), back(2)]
     }
 
     /// Extract principal variation from the transposition table.
