@@ -4,6 +4,8 @@ import argparse
 import contextlib
 import io
 import json
+import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -161,11 +163,15 @@ class Names(unittest.TestCase):
 class LocalState(unittest.TestCase):
     """status_many reads a local (bawn) match from its directory: finished + rc decide the state."""
 
-    def state(self, files):
+    def state(self, files, alive=False):
         with tempfile.TemporaryDirectory() as t:
             d = Path(t)
             for name, text in files.items():
                 (d / name).write_text(text)
+            # A live process whose command line names the match directory, like the match's shell.
+            proc = subprocess.Popen(["bash", "-c", "sleep 30", t]) if alive else None
+            if proc:
+                (d / "pid").write_text(str(proc.pid))
             old = sprt.WORK
             sprt.WORK = d
             try:
@@ -174,12 +180,21 @@ class LocalState(unittest.TestCase):
                 return sprt.status_many(["m"])[0]
             finally:
                 sprt.WORK = old
+                if proc:
+                    proc.kill()
+                    proc.wait()
 
     def test_queued_running_finished(self):
         self.assertEqual(self.state({})["state"], "QUEUED")
-        self.assertEqual(self.state({"started": "x"})["state"], "RUNNING")
+        self.assertEqual(self.state({"started": "x"}, alive=True)["state"], "RUNNING")
         done = self.state({"started": "x", "finished": "finished=1 rc=0\n", "log": LOG})
         self.assertEqual((done["state"], done["verdict"]), ("FINISHED", "H1"))
+
+    def test_started_with_no_process_left_is_stopped(self):
+        # Killed from outside, shell included: no `finished` file, and the pid it wrote is gone.
+        r = self.state({"started": "started=100", "pid": "999999999", "log": FC_CAP.split("Finished")[0]})
+        self.assertEqual(r["state"], "STOPPED")
+        self.assertIsNone(r["verdict"])
 
     def test_crash_is_failed_not_inconclusive(self):
         r = self.state({"started": "x", "finished": "finished=1 rc=137\n"})
@@ -312,6 +327,28 @@ class PauseResume(unittest.TestCase):
         self.assertEqual(done["verdict"], "inconclusive (game cap reached)")
         self.assertIsNotNone(done["wall_s"])
         self.assertIn("Results of new vs old", (self.rdir / "log").read_text())  # the log was appended, not reset
+
+    def test_a_match_killed_from_outside_reads_stopped_and_resumes(self):
+        self.launch()
+        self.until(lambda r: r["games"] >= 20)
+        # Kill the match's shell outright (so nothing writes `finished`), then interrupt fastchess, which
+        # saves its score as it would on any SIGINT.
+        fc = sprt.fastchess_pid(self.rdir, "sprt/m[/ ;]")
+        for pid in sprt.match_pids("sprt/m[/ ;]"):
+            if pid != fc:
+                os.kill(pid, signal.SIGKILL)
+        os.kill(fc, signal.SIGINT)
+        self.assertTrue(sprt.wait_gone("sprt/m[/ ;]", 10))
+        stopped = sprt.status_one("m")
+        self.assertEqual(stopped["state"], "STOPPED")
+        self.assertFalse((self.rdir / "finished").exists())
+        self.assertIsNotNone(stopped["wall_s"])
+        with self.assertRaises(SystemExit):  # `wait` says so instead of polling forever
+            quiet(sprt.wait, name="m")
+        quiet(sprt.resume, name="m", max_games=None)
+        done = self.until(lambda r: r["state"] == "FINISHED")
+        self.assertGreaterEqual(done["games"], stopped["games"])
+        self.assertEqual((done["games"], sum(done["penta"])), (200, 100))
 
     def test_budget_stops_cleanly_and_resume_extends_it(self):
         self.meta.update(budget=40, rounds=20)
