@@ -629,13 +629,17 @@ mod tests {
         let ponder = Arc::new(Ponder::new());
         let limits = SearchLimits::movetime(20).with_ponder(Arc::clone(&ponder));
         let mut tm = TimeManager::new(&limits);
-        tm.start();
-        thread::sleep(Duration::from_millis(40));
+        // The search started 40 ms ago: twice its movetime.
+        tm.start_time = Instant::now() - Duration::from_millis(40);
         assert!(!tm.should_stop() && tm.can_start_iteration(), "time ran while pondering");
         ponder.hit();
         assert!(!tm.should_stop(), "the clock must start at ponderhit, not at go");
-        thread::sleep(Duration::from_millis(40));
-        assert!(tm.should_stop());
+
+        // The same search 40 ms after its ponderhit.
+        let late = Arc::new(Ponder::new());
+        let _ = late.hit_at.set(Instant::now() - Duration::from_millis(40));
+        let limits = SearchLimits::movetime(20).with_ponder(late);
+        assert!(TimeManager::new(&limits).should_stop());
     }
 
     #[test]

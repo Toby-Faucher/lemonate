@@ -495,17 +495,28 @@ impl Engine {
 
     /// Lines printed until one starts with `marker` (included), or None after `within`.
     fn until(&self, marker: &str, within: Duration) -> Option<Vec<String>> {
+        self.until_line(|l| l.starts_with(marker), within)
+    }
+
+    /// Lines printed until one satisfies `done` (included), or None after `within`.
+    fn until_line(&self, done: impl Fn(&str) -> bool, within: Duration) -> Option<Vec<String>> {
         let deadline = Instant::now() + within;
         let mut lines = Vec::new();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let line = self.rx.recv_timeout(left).ok()?;
-            let done = line.starts_with(marker);
+            let stop = done(&line);
             lines.push(line);
-            if done {
+            if stop {
                 return Some(lines);
             }
         }
+    }
+
+    /// Everything printed before the engine answers `isready`: what it said up to now.
+    fn drain(&mut self) -> Vec<String> {
+        self.send("isready");
+        self.until("readyok", Duration::from_secs(5)).expect("no readyok")
     }
 }
 
@@ -582,9 +593,14 @@ fn ponder_waits_for_ponderhit_then_plays_on_the_clock() {
     e.send("uci");
     e.until("uciok", Duration::from_secs(5)).unwrap();
     e.send("position startpos moves e2e4");
-    // A 1 s clock would end a normal search within ~250 ms; pondering ignores it.
+    // A 1 s clock would end a normal search within ~250 ms; pondering ignores it. Wait until
+    // the search reports a full second spent, then check that no bestmove came.
     e.send("go ponder wtime 1000 btime 1000");
-    assert!(e.until("bestmove", Duration::from_millis(800)).is_none(), "answered while pondering");
+    let spent = e
+        .until_line(|l| info_field(l, "time").is_some_and(|t| t >= 1000), Duration::from_secs(20))
+        .expect("the ponder search ended or went quiet");
+    assert!(!spent.iter().any(|l| l.starts_with("bestmove")), "answered while pondering: {spent:?}");
+    assert!(!e.drain().iter().any(|l| l.starts_with("bestmove")), "answered while pondering");
     let hit = Instant::now();
     e.send("ponderhit");
     let out = e.until("bestmove", Duration::from_secs(5)).expect("no bestmove after ponderhit");
@@ -598,7 +614,7 @@ fn stop_ends_a_ponder_search_with_a_bestmove() {
     let mut e = Engine::start();
     e.send("position startpos");
     e.send("go ponder wtime 1000 btime 1000");
-    thread::sleep(Duration::from_millis(300));
+    e.until("info depth", Duration::from_secs(5)).expect("the search did not start");
     e.send("stop");
     let out = e.until("bestmove", Duration::from_secs(2)).expect("no bestmove after stop");
     assert_ne!(bestmove(&out), Some("0000"));
@@ -610,7 +626,11 @@ fn a_ponder_search_that_finishes_early_waits_for_ponderhit() {
     e.send("position startpos");
     // Depth 2 finishes at once, but a ponder search must not answer before ponderhit.
     e.send("go ponder depth 2 wtime 1000 btime 1000");
-    assert!(e.until("bestmove", Duration::from_millis(500)).is_none(), "answered while pondering");
+    let out = e.until("info depth 2", Duration::from_secs(5)).expect("depth 2 never finished");
+    let mut out = [out, e.drain()].concat();
+    // `readyok` can overtake the worker's result by a hair; a second round trip settles it.
+    out.extend(e.drain());
+    assert!(!out.iter().any(|l| l.starts_with("bestmove")), "answered while pondering: {out:?}");
     e.send("ponderhit");
     let out = e.until("bestmove", Duration::from_secs(2)).expect("held result never came");
     assert_ne!(bestmove(&out), Some("0000"));
