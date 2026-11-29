@@ -26,6 +26,7 @@
 //! └── TimeManager               - Time allocation and termination
 //! ```
 
+mod correction;
 mod history;
 mod killer_moves;
 mod large_buffer;
@@ -52,6 +53,7 @@ use crate::board::BoardState;
 use crate::board::{Move, MoveType};
 use crate::nnue::NnueStack;
 use crate::types::PieceType;
+use correction::CorrectionHistory;
 use params::tp;
 use std::sync::Arc;
 
@@ -268,6 +270,8 @@ pub struct SearchEngine {
     /// The move made at each ply of the searched line, as continuation-history context
     /// (`None` for a null move).
     played: [Option<PieceTo>; PV_SIZE + 2],
+    /// Learnt static-eval corrections per pawn structure.
+    correction: CorrectionHistory,
     /// NNUE accumulators along the line being searched.
     nnue: NnueStack,
     /// Time manager.
@@ -312,6 +316,7 @@ impl SearchEngine {
             history: HistoryTable::new(),
             continuation: ContinuationHistory::new(),
             played: [None; PV_SIZE + 2],
+            correction: CorrectionHistory::new(),
             nnue: NnueStack::new(MAX_DEPTH as usize + 2),
             time_manager: TimeManager::default(),
             stats: SearchStats::default(),
@@ -348,6 +353,7 @@ impl SearchEngine {
         self.killers.clear();
         self.history.clear();
         self.continuation.clear();
+        self.correction.clear();
         self.stats.reset();
         self.pv_len = [0; PV_SIZE];
         for buf in &mut self.move_buffers {
@@ -982,15 +988,21 @@ impl SearchEngine {
         // Static evaluation for pruning decisions. Every use is guarded by `!in_check`, so it is
         // not computed in check (`NO_EVAL`), and an eval stored with the TT entry is reused.
         let in_check = board.is_in_check();
-        let static_eval = if in_check {
+        let raw_eval = if in_check {
             NO_EVAL
         } else {
             hash_entry
                 .and_then(|e| e.static_eval())
                 .unwrap_or_else(|| self.static_eval(board))
         };
-        // Stored with this node's TT entry so the next visit can skip the evaluation.
-        let tt_eval = (!in_check).then_some(static_eval);
+        // The raw eval is stored with this node's TT entry so the next visit can skip the
+        // evaluation; pruning uses it corrected by the pawn-structure correction history.
+        let tt_eval = (!in_check).then_some(raw_eval);
+        let static_eval = if in_check {
+            NO_EVAL
+        } else {
+            self.corrected_eval(board, raw_eval)
+        };
 
         // Improving: the static eval is higher than it was two plies ago, so this side is
         // doing better than the line suggested. Pruning can be a little bolder when it is
@@ -1358,6 +1370,11 @@ impl SearchEngine {
                             );
                         }
 
+                        // A quiet cutoff above the eval says the eval was too low.
+                        if excluded.is_none() && !in_check && !is_tactical && score > static_eval {
+                            self.correction.update(board, depth, score, raw_eval);
+                        }
+
                         // Store in TT with adjusted mate score (not from a verification search).
                         if excluded.is_none() {
                             let stored_score =
@@ -1386,6 +1403,15 @@ impl SearchEngine {
         };
 
         if excluded.is_none() {
+            // Learn from a result whose bound points the right way: an exact score, or an
+            // upper bound below the eval. Not when a capture was best (the eval of a position
+            // with a capture pending says little about its pawn structure).
+            let quiet_best = best_move.is_none_or(|m| !self.is_tactical(&m));
+            let consistent = entry_type == EntryType::Exact || best_score < static_eval;
+            if !in_check && quiet_best && consistent && best_score > -INFINITY {
+                self.correction.update(board, depth, best_score, raw_eval);
+            }
+
             let stored_score = TranspositionTable::adjust_score_for_storage(best_score, ply);
             self.tt_store(
                 hash,
@@ -1451,14 +1477,19 @@ impl SearchEngine {
         // stand pat and every use below is guarded, so the eval is skipped; an eval stored
         // with the TT entry is reused.
         let in_check = board.is_in_check();
-        let stand_pat = if in_check {
+        let raw_eval = if in_check {
             -INFINITY
         } else {
             tt_entry
                 .and_then(|e| e.static_eval())
                 .unwrap_or_else(|| self.static_eval(board))
         };
-        let tt_eval = (!in_check).then_some(stand_pat);
+        let tt_eval = (!in_check).then_some(raw_eval);
+        let stand_pat = if in_check {
+            -INFINITY
+        } else {
+            self.corrected_eval(board, raw_eval)
+        };
 
         if !in_check {
             if stand_pat >= beta {
@@ -1843,6 +1874,16 @@ impl SearchEngine {
             return 0;
         }
         self.nnue.evaluate(board)
+    }
+
+    /// `raw` (the static eval of `board`) with the correction history applied. Drawn material
+    /// stays exactly 0.
+    #[inline]
+    fn corrected_eval(&self, board: &Board, raw: i32) -> i32 {
+        if raw == 0 && board.is_drawn_material() {
+            return 0;
+        }
+        self.correction.correct(board, raw)
     }
 
     /// Seed the repetition path with the game history since the last irreversible move.
