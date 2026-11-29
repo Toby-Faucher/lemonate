@@ -1,0 +1,1 @@
+{"commit":"0a50d4fc1a66a6cfb1a3435dbbb59452f6200d40","srchash":"c6aff30ccb432dc5","suite":"311cce93c8f5","subset":"full","positions":1500,"nodes":100000,"solved":819,"points":10099,"max_points":15000,"by_theme":[713,621,700,739,740,788,651,563,517,793,612,681,658,751,572],"hash_mb":16,"wall_s":16.8,"jobs":18,"rustc":"rustc 1.99.1 (58cf8f9c3 2026-10-13)","measured":1795945040}
