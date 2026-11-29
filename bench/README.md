@@ -200,7 +200,9 @@ stages, so run the tests yourself.
 An SPRT says one version beats another; it never says how strong either is. `bench/elo.py` rates
 versions on a fixed scale by playing each against Stockfish 15.1 limited to `UCI_Elo` levels
 (by default 1500, 1800, 2100, 2400; 100 games each, 10+0.1, the research book). A stronger version
-needs higher anchors, up to Stockfish's maximum of 2850: `--anchors 2100,2400,2700,2850`.
+needs higher anchors, up to Stockfish's maximum of 2850: `--anchors 2100,2400,2700,2850`. Pick anchors
+around the expected rating: main with NNUE net 3 (83e5267) rated 2057 +/- 52 and scored 1 point of 100
+against both 2700 and 2850, so those two told little; 1800, 2100, 2400, 2700 would have been better.
 
 ```bash
 bench/elo.py start            # the speed record holders plus main and the PVS branch (or pass revisions)
@@ -216,7 +218,9 @@ outside the anchors and is not recorded. Jobs alternate between the two machines
 same locks as the SPRT matches. On bawn the gauntlet is played by the pinned fastchess, against
 Stockfish 15.1 built from `bench/stockfish.nix` (tag `sf_15.1` and its default net, both pinned by
 hash), with the same CPUs and `nice` as an SPRT; until November 2026 it was cutechess in a podman
-container, which bawn's agent user no longer has.
+container, which bawn's agent user no longer has. fastchess forgives clock overruns up to 500 ms
+(`TIME_MARGIN_MS`): on a busy bawn (load ~55) the first run with no margin had Stockfish lose 224 of
+400 games on time (lemonate none), which rated main at a meaningless 2680.
 
 The scale is Stockfish 15.1's `UCI_Elo` (range 1350-2850), the same one the earlier calibration on
 `chess-test` used. It is not CCRL or FIDE, so read the numbers against each other, not as an official

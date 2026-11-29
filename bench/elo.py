@@ -36,6 +36,11 @@ ANCHORS = (1500, 1800, 2100, 2400)  # default; `start --anchors` picks others pe
 # Stockfish 15.1 accepts UCI_Elo in this range.
 UCI_ELO_RANGE = (1350, 2850)
 ROUNDS = 50  # x 2 games = 100 games per anchor
+# Overruns forgiven on bawn. The first fastchess gauntlet (83e5267, load ~55) lost no games on time for
+# lemonate but 224 of 400 for Stockfish 15.1 (median overrun 37 ms, max 368 ms): with a zero margin the
+# rating measured Stockfish's clock handling on a busy machine. Same margin for both sides; it changes
+# neither engine's time allocation.
+TIME_MARGIN_MS = 500
 STOCKFISH = "/usr/games/stockfish"  # on chess-test; copied to the local runner
 # Speed record holders plus the engine as it stands, so the Elo chart lines up with the speed one.
 DEFAULT_REVS = ["320c2ef", "a2108c3", "22f7923", "0ad4a98", "67dec33", "b8d1daf", "3b9c655", "main", "exp/0015-pvs"]
@@ -152,7 +157,7 @@ def fastchess_gauntlet_cmd(fastchess, engine, stockfish, book, pgn, anchors=ANCH
         cmd += ["-engine", f"name=sf{a}", f"cmd={stockfish}", "option.UCI_LimitStrength=true",
                 f"option.UCI_Elo={a}", "option.Threads=1", "option.Hash=64"]
     return cmd + [
-        "-each", "proto=uci", f"tc={sprt.RESEARCH['match']['tc']}",
+        "-each", "proto=uci", f"tc={sprt.RESEARCH['match']['tc']}", f"timemargin={TIME_MARGIN_MS}",
         "-games", "2", "-repeat", "-rounds", str(ROUNDS), "-concurrency", str(sprt.FC["concurrency"]),
         "-openings", f"file={book}", "format=epd", "order=random",
         "-resign", "movecount=3", "score=400", "-draw", "movenumber=40", "movecount=8", "score=10",

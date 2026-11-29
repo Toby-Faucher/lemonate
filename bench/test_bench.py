@@ -266,6 +266,7 @@ class EloAnchors(unittest.TestCase):
         self.assertEqual(fc[1:5], ["-tournament", "gauntlet", "-seeds", "1"])
         self.assertIn("name=sf2850", fc)
         self.assertIn("option.UCI_Elo=2700", fc)
+        self.assertIn(f"timemargin={elo.TIME_MARGIN_MS}", fc)
         self.assertEqual(elo.anchors_of({}), elo.ANCHORS)
         self.assertEqual(elo.anchors_of({"anchors": [2400, 2700]}), (2400, 2700))
 
