@@ -194,3 +194,9 @@ capacity does not pay for its cost. The generations stay at 256. Each generation
 Net 6 also made the search grow a much larger tree to the same depth (+23% nodes, see 0061). The
 pruning margins were set with the hand-crafted evaluation's scale, so retuning them for the net is
 the next candidate, along with more data per generation.
+
+Ratings against Stockfish 15.1 (`bench/elo.jsonl`): 1819 ± 38 before NNUE, 2057 ± 52 with net 3,
+2328 ± 40 with net 5, 2323 ± 43 with net 6 (plus double singular extensions). Net 6's +43 and the
+search change's +17 in self-play do not show against Stockfish at this resolution (±40): self-play
+gains between close versions shrink against a different opponent, and these gauntlets cannot see
+less than about 50 points.
