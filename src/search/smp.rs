@@ -140,6 +140,7 @@ pub fn parallel_search(
         depth: winner.depth,
         pv: winner.pv.clone(),
         stats: winner.stats.clone(),
+        lines: winner.lines.clone(),
     };
     // Aggregate node statistics across workers; seldepth is the max.
     for (_, r) in collected.iter().skip(1) {

@@ -44,9 +44,13 @@ go movetime 1000
 | `Clear Hash` | button | | Empties the transposition table |
 | `OwnBook` | check | false | Answer timed `go` commands from the book while it has a legal move; analysis (`infinite`, `depth`, `nodes`, `mate`, `searchmoves`) always searches |
 | `BookFile` | string | empty | Path to a Polyglot `.bin` book; loading it reports an error if it is missing or empty |
+| `MultiPV` | spin, 1-256 | 1 | Root moves to report per iteration, one `info ... multipv k` line each; 1 searches exactly as before |
+| `Ponder` | check | false | Tells the engine the GUI may send `go ponder`; pondering works either way |
 
 `go` understands `depth`, `nodes`, `movetime`, `mate`, `wtime/btime/winc/binc/movestogo`,
-`infinite` and `searchmoves`. `bench [depth]` searches 14 built-in positions to a fixed depth and
+`infinite`, `searchmoves` and `ponder`. A ponder search ignores the clock until `ponderhit`, then
+plays on the clock from that moment; it answers only after `ponderhit` or `stop`. `bestmove` names
+the expected reply as `ponder <move>` when the PV has one. `bench [depth]` searches 14 built-in positions to a fixed depth and
 prints the node count and nodes per second; the node count changes only when the search does.
 
 ## What is in it

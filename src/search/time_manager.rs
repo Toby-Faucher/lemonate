@@ -9,7 +9,7 @@
 //! - Allow early termination when best move is stable
 
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -35,6 +35,35 @@ impl InfoSink {
 impl std::fmt::Debug for InfoSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("InfoSink")
+    }
+}
+
+/// Shared state of a `go ponder` search. While pondering, the clock does not run: the search
+/// goes on until `ponderhit` or `stop`. `ponderhit` turns it into a normal timed search whose
+/// clock starts at that moment, since that is when the GUI starts our clock.
+#[derive(Debug, Default)]
+pub struct Ponder {
+    hit_at: OnceLock<Instant>,
+}
+
+impl Ponder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The opponent played the expected move: start the clock now.
+    pub fn hit(&self) {
+        let _ = self.hit_at.set(Instant::now());
+    }
+
+    /// True until [`hit`](Self::hit) is called.
+    pub fn is_pondering(&self) -> bool {
+        self.hit_at.get().is_none()
+    }
+
+    /// Time since `ponderhit`, zero while still pondering.
+    fn clock(&self) -> Duration {
+        self.hit_at.get().map_or(Duration::ZERO, |t| t.elapsed())
     }
 }
 
@@ -107,6 +136,10 @@ pub struct SearchLimits {
     pub overhead_ms: u64,
     /// Called after every completed iteration, for streaming `info` lines (optional).
     pub info_sink: Option<InfoSink>,
+    /// Number of best root moves to search and report (UCI `MultiPV`); 1 is a normal search.
+    pub multipv: usize,
+    /// Set for `go ponder`: time limits wait for `ponderhit` (optional).
+    pub ponder: Option<Arc<Ponder>>,
 }
 
 impl SearchLimits {
@@ -120,6 +153,8 @@ impl SearchLimits {
             stop_signal: None,
             overhead_ms: 0,
             info_sink: None,
+            multipv: 1,
+            ponder: None,
         }
     }
 
@@ -133,6 +168,8 @@ impl SearchLimits {
             stop_signal: None,
             overhead_ms: 0,
             info_sink: None,
+            multipv: 1,
+            ponder: None,
         }
     }
 
@@ -146,6 +183,8 @@ impl SearchLimits {
             stop_signal: None,
             overhead_ms: 0,
             info_sink: None,
+            multipv: 1,
+            ponder: None,
         }
     }
 
@@ -163,6 +202,8 @@ impl SearchLimits {
             stop_signal: None,
             overhead_ms: 0,
             info_sink: None,
+            multipv: 1,
+            ponder: None,
         }
     }
 
@@ -201,6 +242,18 @@ impl SearchLimits {
         self.stop_signal = Some(signal);
         self
     }
+
+    /// Search and report the `n` best root moves (at least 1).
+    pub fn with_multipv(mut self, n: usize) -> Self {
+        self.multipv = n.max(1);
+        self
+    }
+
+    /// Ponder: keep searching without a clock until `ponder.hit()`.
+    pub fn with_ponder(mut self, ponder: Arc<Ponder>) -> Self {
+        self.ponder = Some(ponder);
+        self
+    }
 }
 
 impl Default for SearchLimits {
@@ -233,6 +286,8 @@ pub struct TimeManager {
     dynamic_soft: bool,
     /// Shared stop flag set by another thread (UCI `stop`).
     stop_signal: Option<Arc<AtomicBool>>,
+    /// `go ponder` state: the time limits count from `ponderhit`.
+    ponder: Option<Arc<Ponder>>,
 }
 
 impl TimeManager {
@@ -280,6 +335,7 @@ impl TimeManager {
             use_time_limit,
             dynamic_soft: matches!(limits.time_control, TimeControl::GameClock { .. }),
             stop_signal: limits.stop_signal.clone(),
+            ponder: limits.ponder.clone(),
         }
     }
 
@@ -315,7 +371,7 @@ impl TimeManager {
         }
 
         // Check hard time limit.
-        if self.use_time_limit && self.elapsed() >= self.hard_limit {
+        if self.use_time_limit && self.clock() >= self.hard_limit {
             return true;
         }
 
@@ -354,7 +410,7 @@ impl TimeManager {
         }
 
         // Use soft limit for iteration decisions.
-        self.elapsed() < self.soft_limit
+        self.clock() < self.soft_limit
     }
 
     /// Signal that the search should stop immediately.
@@ -377,6 +433,16 @@ impl TimeManager {
     #[inline]
     pub fn elapsed(&self) -> Duration {
         self.start_time.elapsed()
+    }
+
+    /// Time the limits count: since the start, or since `ponderhit` for a ponder search
+    /// (zero while still pondering, so no time limit fires).
+    #[inline]
+    fn clock(&self) -> Duration {
+        match &self.ponder {
+            None => self.elapsed(),
+            Some(p) => p.clock(),
+        }
     }
 
     /// Get elapsed time in milliseconds.
@@ -548,6 +614,7 @@ impl Default for TimeManager {
             use_time_limit: false,
             dynamic_soft: false,
             stop_signal: None,
+            ponder: None,
         }
     }
 }
@@ -556,6 +623,24 @@ impl Default for TimeManager {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn a_ponder_search_has_no_clock_until_ponderhit() {
+        let ponder = Arc::new(Ponder::new());
+        let limits = SearchLimits::movetime(20).with_ponder(Arc::clone(&ponder));
+        let mut tm = TimeManager::new(&limits);
+        // The search started 40 ms ago: twice its movetime.
+        tm.start_time = Instant::now() - Duration::from_millis(40);
+        assert!(!tm.should_stop() && tm.can_start_iteration(), "time ran while pondering");
+        ponder.hit();
+        assert!(!tm.should_stop(), "the clock must start at ponderhit, not at go");
+
+        // The same search 40 ms after its ponderhit.
+        let late = Arc::new(Ponder::new());
+        let _ = late.hit_at.set(Instant::now() - Duration::from_millis(40));
+        let limits = SearchLimits::movetime(20).with_ponder(late);
+        assert!(TimeManager::new(&limits).should_stop());
+    }
 
     #[test]
     fn test_fixed_depth_no_time_limit() {

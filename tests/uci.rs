@@ -458,3 +458,187 @@ fn a_line_that_is_not_utf8_does_not_end_the_engine() {
     assert!(out.contains("readyok"), "engine quit early:\n{out}");
     assert!(out.lines().any(|l| l.starts_with("bestmove ")), "no bestmove in:\n{out}");
 }
+
+/// An engine driven line by line, for tests where timing between commands matters.
+struct Engine {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    rx: mpsc::Receiver<String>,
+}
+
+impl Engine {
+    fn start() -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lemonate"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn engine");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, stdin, rx }
+    }
+
+    fn send(&mut self, line: &str) {
+        writeln!(self.stdin, "{line}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    /// Lines printed until one starts with `marker` (included), or None after `within`.
+    fn until(&self, marker: &str, within: Duration) -> Option<Vec<String>> {
+        self.until_line(|l| l.starts_with(marker), within)
+    }
+
+    /// Lines printed until one satisfies `done` (included), or None after `within`.
+    fn until_line(&self, done: impl Fn(&str) -> bool, within: Duration) -> Option<Vec<String>> {
+        let deadline = Instant::now() + within;
+        let mut lines = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self.rx.recv_timeout(left).ok()?;
+            let stop = done(&line);
+            lines.push(line);
+            if stop {
+                return Some(lines);
+            }
+        }
+    }
+
+    /// Everything printed before the engine answers `isready`: what it said up to now.
+    fn drain(&mut self) -> Vec<String> {
+        self.send("isready");
+        self.until("readyok", Duration::from_secs(5)).expect("no readyok")
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, "quit");
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The text after `key` in an info line, up to the next space.
+fn info_word<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let mut words = line.split_whitespace();
+    words.find(|w| *w == key)?;
+    words.next()
+}
+
+#[test]
+fn multipv_reports_distinct_root_moves_per_depth() {
+    let out = run("setoption name MultiPV value 3\nposition startpos\ngo depth 6\n", 1);
+    for depth in 1..=6 {
+        let lines: Vec<&String> = out
+            .iter()
+            .filter(|l| l.starts_with("info depth ") && info_word(l, "depth") == Some(&depth.to_string()))
+            .collect();
+        let ranks: Vec<&str> = lines.iter().filter_map(|l| info_word(l, "multipv")).collect();
+        assert_eq!(ranks, ["1", "2", "3"], "depth {depth}: {lines:?}");
+        let mut firsts: Vec<&str> = lines.iter().filter_map(|l| info_word(l, "pv")).collect();
+        firsts.dedup();
+        firsts.sort();
+        firsts.dedup();
+        assert_eq!(firsts.len(), 3, "depth {depth}: root moves repeat: {lines:?}");
+    }
+    // `bestmove` is the first line's move.
+    let last_first = out
+        .iter()
+        .rfind(|l| info_word(l, "multipv") == Some("1"))
+        .and_then(|l| info_word(l, "pv"))
+        .unwrap();
+    assert_eq!(bestmove(&out), Some(last_first), "{out:?}");
+}
+
+#[test]
+fn multipv_above_the_legal_move_count_reports_every_move() {
+    // White king on a1, black king and rooks: the white king has exactly one legal move.
+    let out = run(
+        "setoption name MultiPV value 5\nposition fen k7/8/8/8/8/8/1r6/K6r w - - 0 1\ngo depth 3\n",
+        1,
+    );
+    let depth3: Vec<&String> = out.iter().filter(|l| info_word(l, "depth") == Some("3")).collect();
+    assert!(!depth3.is_empty(), "{out:?}");
+    assert!(depth3.iter().all(|l| info_word(l, "multipv") == Some("1")), "{depth3:?}");
+}
+
+#[test]
+fn multipv_one_prints_no_multipv_field() {
+    let out = run("position startpos\ngo depth 4\n", 1);
+    assert!(out.iter().all(|l| !l.contains(" multipv ")), "{out:?}");
+}
+
+#[test]
+fn bestmove_carries_a_ponder_move_from_the_pv() {
+    let out = run("position startpos\ngo depth 6\n", 1);
+    let line = out.iter().find(|l| l.starts_with("bestmove")).unwrap();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(words.len(), 4, "{line}");
+    assert_eq!(words[2], "ponder", "{line}");
+}
+
+#[test]
+fn ponder_waits_for_ponderhit_then_plays_on_the_clock() {
+    let mut e = Engine::start();
+    e.send("uci");
+    e.until("uciok", Duration::from_secs(5)).unwrap();
+    e.send("position startpos moves e2e4");
+    // A 1 s clock would end a normal search within ~250 ms; pondering ignores it. Wait until
+    // the search reports a full second spent, then check that no bestmove came.
+    e.send("go ponder wtime 1000 btime 1000");
+    let spent = e
+        .until_line(|l| info_field(l, "time").is_some_and(|t| t >= 1000), Duration::from_secs(20))
+        .expect("the ponder search ended or went quiet");
+    assert!(!spent.iter().any(|l| l.starts_with("bestmove")), "answered while pondering: {spent:?}");
+    assert!(!e.drain().iter().any(|l| l.starts_with("bestmove")), "answered while pondering");
+    let hit = Instant::now();
+    e.send("ponderhit");
+    let out = e.until("bestmove", Duration::from_secs(5)).expect("no bestmove after ponderhit");
+    assert!(hit.elapsed() < Duration::from_secs(1), "the clock did not start at ponderhit");
+    let mv = bestmove(&out).unwrap();
+    assert!(matches!(mv.as_bytes()[1], b'7' | b'8'), "expected a Black move, got {mv}");
+}
+
+#[test]
+fn stop_ends_a_ponder_search_with_a_bestmove() {
+    let mut e = Engine::start();
+    e.send("position startpos");
+    e.send("go ponder wtime 1000 btime 1000");
+    e.until("info depth", Duration::from_secs(5)).expect("the search did not start");
+    e.send("stop");
+    let out = e.until("bestmove", Duration::from_secs(2)).expect("no bestmove after stop");
+    assert_ne!(bestmove(&out), Some("0000"));
+}
+
+#[test]
+fn a_ponder_search_that_finishes_early_waits_for_ponderhit() {
+    let mut e = Engine::start();
+    e.send("position startpos");
+    // Depth 2 finishes at once, but a ponder search must not answer before ponderhit.
+    e.send("go ponder depth 2 wtime 1000 btime 1000");
+    let out = e.until("info depth 2", Duration::from_secs(5)).expect("depth 2 never finished");
+    let mut out = [out, e.drain()].concat();
+    // `readyok` can overtake the worker's result by a hair; a second round trip settles it.
+    out.extend(e.drain());
+    assert!(!out.iter().any(|l| l.starts_with("bestmove")), "answered while pondering: {out:?}");
+    e.send("ponderhit");
+    let out = e.until("bestmove", Duration::from_secs(2)).expect("held result never came");
+    assert_ne!(bestmove(&out), Some("0000"));
+}
+
+#[test]
+fn multipv_and_ponder_are_advertised() {
+    let out = run_until("uci\n", "uciok", 1);
+    assert!(out.iter().any(|l| l == "option name MultiPV type spin default 1 min 1 max 256"), "{out:?}");
+    assert!(out.iter().any(|l| l == "option name Ponder type check default false"), "{out:?}");
+}
