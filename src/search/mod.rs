@@ -28,6 +28,7 @@
 
 mod history;
 mod killer_moves;
+mod large_buffer;
 mod move_ordering;
 mod smp;
 mod time_manager;
