@@ -205,6 +205,32 @@ impl Board {
         true
     }
 
+    /// True if `mv` is exactly one of the moves [`Board::generate_legal_moves_into`] would
+    /// produce here (same squares, type, piece and captured piece), without generating them
+    /// all: only the moving piece's moves are generated, into `scratch`.
+    ///
+    /// For a move from somewhere else (a transposition-table hash move, which may come from a
+    /// colliding position), so anything at all may be passed in.
+    pub fn is_legal_generated(&mut self, mv: Move, scratch: &mut Vec<Move>) -> bool {
+        if mv.piece.color != self.side_to_move || self.piece_at(mv.from) != Some(mv.piece) {
+            return false;
+        }
+        scratch.clear();
+        match mv.piece.piece_type {
+            PieceType::Pawn => self.generate_pawn_moves(mv.from, scratch),
+            PieceType::Knight => self.generate_knight_moves(mv.from, scratch),
+            PieceType::Bishop => self.generate_bishop_moves(mv.from, scratch),
+            PieceType::Rook => self.generate_rook_moves(mv.from, scratch),
+            PieceType::Queen => self.generate_queen_moves(mv.from, scratch),
+            PieceType::King => self.generate_king_moves(mv.from, scratch),
+        }
+        if !scratch.contains(&mv) {
+            return false;
+        }
+        let ctx = self.legality_context();
+        self.is_legal_with(mv, ctx)
+    }
+
     /// Legality test via do/undo on `self` (no clone). Must agree exactly
     /// with [`Board::is_legal_move`].
     fn is_legal_move_fast(&mut self, mv: Move) -> bool {
@@ -980,6 +1006,46 @@ mod tests {
             // has_legal_quiet agrees with full-list quiet existence.
             let any_quiet = full.iter().any(|m| !m.is_tactical());
             assert_eq!(board.has_legal_quiet(&mut buf), any_quiet, "quiet probe in {}", fen);
+        }
+    }
+
+    /// `is_legal_generated` accepts exactly the generated legal moves: every move of every
+    /// position is tried in every other position, so foreign, stale and illegal moves all occur.
+    #[test]
+    fn is_legal_generated_matches_the_generator() {
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "4k3/8/8/q1pP1K2/8/8/8/8 w - c6 0 1",
+            "8/8/8/8/k2Pp2Q/8/8/3K4 b - d3 0 1",
+            "4k3/8/8/8/8/8/4q3/4K3 w - - 0 1",
+            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+            "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1",
+            "r3k2r/8/8/8/8/8/5r2/R3K2R w KQkq - 0 1",
+            "2k5/3rP3/8/8/8/8/8/4K3 w - - 0 1",
+            "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 1",
+        ];
+        let boards: Vec<Board> = fens.iter().map(|f| Board::from_fen(f).unwrap()).collect();
+        let mut all: Vec<Move> = Vec::new();
+        for b in &boards {
+            all.extend(b.generate_pseudo_legal_moves());
+            all.extend(Board { side_to_move: b.side_to_move.opposite(), ..b.clone() }.generate_pseudo_legal_moves());
+        }
+        let mut scratch = Vec::new();
+        for (b, fen) in boards.iter().zip(fens) {
+            let mut board = b.clone();
+            let legal = board.generate_legal_moves();
+            for &mv in &all {
+                assert_eq!(
+                    board.is_legal_generated(mv, &mut scratch),
+                    legal.contains(&mv),
+                    "{mv:?} in {fen}"
+                );
+            }
         }
     }
 

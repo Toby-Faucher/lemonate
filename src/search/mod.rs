@@ -845,24 +845,25 @@ impl SearchEngine {
             }
         }
 
-        // Generate legal moves into the per-ply reusable buffer.
         if self.move_buffers.len() <= ply as usize {
             self.move_buffers.resize_with(ply as usize + 1, Vec::new);
         }
-        {
-            let buf = &mut self.move_buffers[ply as usize];
-            board.generate_legal_moves_into(buf);
 
-            // Check for checkmate or stalemate.
-            if buf.is_empty() {
-                return if board.is_in_check() {
-                    // Checkmate - return negative mate score.
-                    -MATE_SCORE + ply as i32
-                } else {
-                    // Stalemate.
-                    0
-                };
+        // A legal hash move is searched before any other move is generated: when it cuts, the
+        // node never generates or scores the rest. It also proves the side to move is neither
+        // mated nor stalemated. Not at the root (`searchmoves`, MultiPV) and not in a singular
+        // verification, which excludes exactly that move.
+        let hash_first = hash_move.filter(|&hm| {
+            ply > 0
+                && excluded.is_none()
+                && board.is_legal_generated(hm, &mut self.move_buffers[ply as usize])
+        });
+        let mut generated = false;
+        if hash_first.is_none() {
+            if let Some(score) = self.generate_moves(board, ply) {
+                return score;
             }
+            generated = true;
         }
 
         // Static evaluation for pruning decisions. Every use is guarded by `!in_check`, so it is
@@ -930,7 +931,8 @@ impl SearchEngine {
             && entry.depth as i32 >= depth - SINGULAR_DEPTH_MARGIN
             && entry.entry_type != EntryType::UpperBound
             && !is_mate_score(entry.score)
-            && self.move_buffers[ply as usize].iter().any(|m| is_same_move(m, &hm))
+            && (hash_first.is_some()
+                || self.move_buffers[ply as usize].iter().any(|m| is_same_move(m, &hm)))
         {
             let tt_score = TranspositionTable::adjust_score_for_retrieval(entry.score, ply);
             let singular_beta = tt_score - SINGULAR_BETA_MARGIN * depth;
@@ -956,22 +958,24 @@ impl SearchEngine {
             && !in_check
             && depth >= PROBCUT_MIN_DEPTH
             && beta.abs() < MATE_SCORE - MAX_DEPTH as i32
+            && {
+                // ProbCut tries the captures, so it needs the move list.
+                if !generated {
+                    self.generate_moves(board, ply);
+                    generated = true;
+                }
+                true
+            }
             && let Some(score) = self.probcut(board, depth, beta, ply)
         {
             return score;
         }
 
-        // Create move orderer over a stack buffer (no heap allocation).
-        // Killer moves are copied out so the loop can use &mut tables.
-        // The orderer copies the move list; all borrows end here.
-        let killer_moves = self.killers.get_killers(ply);
-        let mut orderer = MoveOrderer::new(
-            board,
-            &self.move_buffers[ply as usize],
-            hash_move,
-            killer_moves,
-            &self.history,
-        );
+        // The rest of the moves are generated and ordered only once the hash move (if searched
+        // first) has failed to cut. The orderer is a stack buffer (no heap allocation) holding
+        // copies of the moves and killers, so the loop can use &mut tables.
+        let mut orderer: Option<MoveOrderer> = None;
+        let mut pending_hash = hash_first;
 
         // Enforce UCI `searchmoves` restriction at the root.
         // Pre-scan (instead of filtering a collected Vec): if nothing legal
@@ -1005,7 +1009,33 @@ impl SearchEngine {
             && static_eval + self.futility_margin(depth) <= alpha;
 
         // Search moves.
-        while let Some(mv) = orderer.next(board) {
+        loop {
+            let mv = if let Some(hm) = pending_hash.take() {
+                hm
+            } else {
+                if orderer.is_none() {
+                    if !generated {
+                        self.generate_moves(board, ply);
+                        generated = true;
+                    }
+                    let killer_moves = self.killers.get_killers(ply);
+                    orderer = Some(MoveOrderer::new(
+                        board,
+                        &self.move_buffers[ply as usize],
+                        hash_move,
+                        killer_moves,
+                        &self.history,
+                    ));
+                }
+                match orderer.as_mut().and_then(|o| o.next(board)) {
+                    Some(mv) => mv,
+                    None => break,
+                }
+            };
+            // The orderer still ranks the hash move first; it was already searched.
+            if orderer.is_some() && hash_first == Some(mv) {
+                continue;
+            }
             // Root restriction (pre-scanned above): skipped moves don't count.
             if restriction_active {
                 let ok = match &restriction {
@@ -1463,6 +1493,17 @@ impl SearchEngine {
             }
         }
         None
+    }
+
+    /// Generate this node's legal moves into its per-ply buffer. Returns the node's score when
+    /// there are none: mated or stalemated.
+    fn generate_moves(&mut self, board: &mut Board, ply: u8) -> Option<i32> {
+        let buf = &mut self.move_buffers[ply as usize];
+        board.generate_legal_moves_into(buf);
+        if !buf.is_empty() {
+            return None;
+        }
+        Some(if board.is_in_check() { -MATE_SCORE + ply as i32 } else { 0 })
     }
 
     /// Check if null move pruning is allowed in this position.
