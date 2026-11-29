@@ -18,7 +18,7 @@ with the research gate and the catalog.
     sprt.py status [NAME...]                                          score / LLR / verdict
     sprt.py wait NAME                                                 block until finished (also across a pause)
     sprt.py pause NAME                                                stop a bawn match and free the lock, keeping its games
-    sprt.py resume NAME [--max-games N]                               queue a paused (or budget-stopped) match again
+    sprt.py resume NAME [--max-games N]                               queue a paused, stopped (killed) or budget-stopped match again
     sprt.py cancel NAME                                               stop a queued or running match for good
     sprt.py record NAME ID [--stopped]                                write research/experiments/ID from a finished match
                                                                       (--stopped: a match ended by hand is recorded as inconclusive;
@@ -538,11 +538,15 @@ def status_many(names, cancelled=False):
             state = "PAUSED"
         elif fin.exists():
             state = "FAILED" if re.search(r"rc=[1-9]", fin.read_text()) else "FINISHED"
+        elif not (d / "started").exists():
+            state = "QUEUED"
         else:
-            state = "RUNNING" if (d / "started").exists() else "QUEUED"
+            # Started and not finished: playing only while its shell or fastchess lives. A match killed
+            # from outside (its shell too, so nothing wrote `finished`) is STOPPED, and `resume` restarts it.
+            state = "RUNNING" if match_alive(d, n) else "STOPPED"
         log = (d / "log").read_text(errors="replace") if (d / "log").exists() else ""
         chunks[n] = f"{state}\n{log}"
-        seg = wall_seconds(d)
+        seg = wall_seconds(d, stopped=state == "STOPPED")
         walls[n] = None if seg is None and not m.get("wall_prev") else (seg or 0) + m.get("wall_prev", 0)
     if script:
         r = sh("ssh", HOST, script)
@@ -575,7 +579,7 @@ def status_many(names, cancelled=False):
                 res["verdict"], res["stopped_at_budget"] = f"stopped at budget ({budget} games)", True
             else:
                 res["verdict"] = "inconclusive (game cap reached)" if res["games"] else "no games played"
-        if meta.get("_cancelled") and res["state"] in ("QUEUED", "RUNNING", "PAUSED"):
+        if meta.get("_cancelled") and res["state"] in ("QUEUED", "RUNNING", "PAUSED", "STOPPED"):
             res["state"] = "CANCELLED"
         if res["state"] == "FAILED" and not res["verdict"]:
             res["verdict"] = "match process failed"
@@ -583,8 +587,9 @@ def status_many(names, cancelled=False):
     return results
 
 
-def wall_seconds(d):
-    """Seconds from holding the lock to finishing (or to now, while it plays); None while queued."""
+def wall_seconds(d, stopped=False):
+    """Seconds from holding the lock to finishing (or to now, while it plays; or to the log's last write,
+    for a match that was killed); None while queued."""
     try:
         started = int(re.search(r"started=(\d+)", (d / "started").read_text()).group(1))
     except (OSError, AttributeError):
@@ -592,8 +597,9 @@ def wall_seconds(d):
     try:
         finished = int(re.search(r"finished=(\d+)", (d / "finished").read_text()).group(1))
     except (OSError, AttributeError):
-        finished = int(time.time())
-    return finished - started
+        log = d / "log"
+        finished = int(log.stat().st_mtime) if stopped and log.exists() else int(time.time())
+    return max(0, finished - started)
 
 
 def status_one(name):
@@ -641,6 +647,8 @@ def wait(args):
         if res["state"] in ("FINISHED", "FAILED"):
             print(fmt(res))
             sys.exit(0 if res["state"] == "FINISHED" else 1)
+        if res["state"] == "STOPPED":  # killed from outside: nothing will finish it until it is resumed
+            sys.exit(f"{fmt(res)}\n{args.name}: its processes are gone; `sprt.py resume {args.name}` continues it")
         down = down + 1 if res["state"] == "UNREACHABLE" else 0
         if down >= 5:
             sys.exit(f"{args.name}: match machine unreachable for 5 checks in a row")
@@ -718,6 +726,18 @@ def ancestors():
 def match_pids(pattern):
     out = sh("pgrep", "-f", pattern).stdout.split()
     return [int(p) for p in out if int(p) not in ancestors()]
+
+
+def match_alive(rdir, name):
+    """True while any process of the local match in `rdir` lives: the pid its shell wrote (checked against
+    its command line, as pids are reused), or anything whose command line names the match."""
+    try:
+        pid = int((Path(rdir) / "pid").read_text())
+        if str(rdir).encode() in Path(f"/proc/{pid}/cmdline").read_bytes():
+            return True
+    except (OSError, ValueError):
+        pass
+    return bool(match_pids(f"sprt/{name}[/ ;]"))
 
 
 def fastchess_pid(rdir, pattern):
@@ -810,14 +830,15 @@ def resume(args):
     played); without it a paused match keeps its budget and a budget-stopped one runs up to the SPRT cap."""
     meta = local_meta(args.name, "be resumed")
     res = status_one(args.name)
-    if not (meta.get("paused") or res.get("stopped_at_budget")):
+    stopped = res["state"] == "STOPPED"
+    if not (meta.get("paused") or stopped or res.get("stopped_at_budget")):
         sys.exit(f"'{args.name}' is {res['state']}" + (f" ({res['verdict']})" if res.get("verdict") else "")
-                 + "; only a paused match or one stopped at its budget can be resumed")
+                 + "; only a paused or stopped match, or one stopped at its budget, can be resumed")
     cap = game_cap(meta)
     if args.max_games:
         budget = args.max_games // 2 * 2
     else:
-        budget = meta.get("budget") if meta.get("paused") else None
+        budget = meta.get("budget") if meta.get("paused") or stopped else None
     if budget is not None and budget >= cap:
         budget = None
     if budget is not None and budget <= res["games"]:
