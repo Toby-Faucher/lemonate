@@ -40,6 +40,14 @@ fn pack_eval(eval: Option<i32>) -> i16 {
     }
 }
 
+/// Largest power of two not above `n` (n >= 1). `next_power_of_two() >> 1` used to stand in for
+/// it, which halves `n` when it is already a power of two: the shared table's 16-byte entries
+/// made a power-of-two `Hash` use half its memory.
+#[inline]
+fn floor_power_of_two(n: usize) -> usize {
+    1 << (usize::BITS - 1 - n.leading_zeros())
+}
+
 /// Entry types indicating the nature of the stored score.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryType {
@@ -176,7 +184,7 @@ impl TranspositionTable {
         let num_entries = (bytes / entry_size).max(MIN_TABLE_SIZE);
 
         // Round down to power of 2 for efficient masking.
-        let size = num_entries.next_power_of_two() >> 1;
+        let size = floor_power_of_two(num_entries);
         let size = size.max(MIN_TABLE_SIZE);
 
         Self {
@@ -363,7 +371,7 @@ impl TranspositionTable {
         let num_entries = (bytes / entry_size).max(MIN_TABLE_SIZE);
 
         // Round down to power of 2.
-        let size = num_entries.next_power_of_two() >> 1;
+        let size = floor_power_of_two(num_entries);
         let size = size.max(MIN_TABLE_SIZE);
 
         // Free the old table first: both at once could need twice the memory.
@@ -632,7 +640,7 @@ impl SharedTT {
 
         // Round down to power of 2 for efficient masking (same as
         // `TranspositionTable::new`).
-        let size = num_entries.next_power_of_two() >> 1;
+        let size = floor_power_of_two(num_entries);
         let size = size.max(MIN_TABLE_SIZE);
 
         Self {
@@ -788,6 +796,17 @@ mod tests {
         assert!(tt.len() >= MIN_TABLE_SIZE);
         assert!(tt.len().is_power_of_two());
         assert!(tt.is_empty());
+    }
+
+    #[test]
+    fn tables_use_the_largest_power_of_two_that_fits_the_hash() {
+        assert_eq!(floor_power_of_two(1), 1);
+        assert_eq!(floor_power_of_two(4096), 4096);
+        assert_eq!(floor_power_of_two(4097), 4096);
+        // 16-byte shared slots: a power-of-two Hash is used in full.
+        assert_eq!(SharedTT::new(64).len(), 64 * 1024 * 1024 / 16);
+        // 24-byte private entries: the largest power of two that fits (as before).
+        assert_eq!(TranspositionTable::new(64).len(), 2 * 1024 * 1024);
     }
 
     #[test]
