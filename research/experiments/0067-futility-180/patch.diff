@@ -1,0 +1,13 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 0fe0a78..3c4cbdd 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -104,7 +104,7 @@ static LMR_TABLE: std::sync::LazyLock<[[i32; 256]; 129]> =
+     });
+ 
+ /// Futility pruning base margin (per depth).
+-pub const FUTILITY_MARGIN_BASE: i32 = 150;
++pub const FUTILITY_MARGIN_BASE: i32 = 180;
+ 
+ /// Reverse futility pruning margin (per depth).
+ pub const REVERSE_FUTILITY_MARGIN: i32 = 100;
