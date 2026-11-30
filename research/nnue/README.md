@@ -177,6 +177,7 @@ After that, the net scores its own self-play data.
 | 512 wide (0056) | net 4's data + 4M later positions | 25 | 800 / 9981 | -3.5 ± 8.9, stopped at 4000 games |
 | net 5 (0058) | 54.2M: 30.0M by net 4, 24.2M by net 3 | 25 | 880 / 10589 | **+105.1 ± 24.2, H1 in 538 games** |
 | net 6 (0061) | 69.9M: 30.3M by net 5, 39.6M by net 4 | 25 | 895 / 10682 | **+42.6 ± 16.0, H1 in 976 games** |
+| net 7 (0068) | 97.6M: 60.9M by net 6, 36.8M by net 5 | 25 | 886 / 10705 | **+37.8 ± 15.1, H1 in 1108 games** |
 
 More data from the same teacher did nothing (net 2a); data scored by the first net did a lot
 (net 3). The net learns its teacher's judgement, so each net should score the data for the next.
@@ -200,3 +201,7 @@ Ratings against Stockfish 15.1 (`bench/elo.jsonl`): 1819 ± 38 before NNUE, 2057
 search change's +17 in self-play do not show against Stockfish at this resolution (±40): self-play
 gains between close versions shrink against a different opponent, and these gauntlets cannot see
 less than about 50 points.
+
+Net 7 doubled the new data per generation (60.9M instead of about 30M) and gained +37.8, close to
+net 6's +42.6 rather than continuing the drop, and it shrank the tree again (-12% nodes to depth).
+Its STS score was lower than main's, which had gained from search changes, yet it won in games.
