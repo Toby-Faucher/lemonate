@@ -1,0 +1,13 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 0fe0a78..ddc7e69 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -137,7 +137,7 @@ const NO_EVAL: i32 = i32::MIN;
+ pub const SEE_PRUNE_MAX_DEPTH: i32 = 5;
+ 
+ /// SEE pruning: a capture is skipped when its exchange value is below `-SEE_PRUNE_MARGIN * depth`.
+-pub const SEE_PRUNE_MARGIN: i32 = 75;
++pub const SEE_PRUNE_MARGIN: i32 = 60;
+ 
+ /// Aspiration window initial size.
+ pub const ASPIRATION_WINDOW: i32 = 50;
