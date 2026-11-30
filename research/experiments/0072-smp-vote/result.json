@@ -1,0 +1,43 @@
+{
+  "baseline_commit": "ce7f50d",
+  "candidate_commit": "41d18ad",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "fail"
+  },
+  "sprt": {
+    "games": 1000,
+    "wins": 279,
+    "losses": 269,
+    "draws": 452,
+    "elo": 3.47,
+    "elo_err": 13.31,
+    "llr": 0.11,
+    "verdict": "stopped at budget (1000 games)",
+    "penta": [
+      18,
+      116,
+      220,
+      130,
+      16
+    ],
+    "nelo": 5.62,
+    "nelo_err": 21.53,
+    "wall_s": 1722,
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      0.0,
+      5.0
+    ],
+    "game_cap": 16000,
+    "budget": 1000
+  },
+  "status": "inconclusive",
+  "reason": "Run with fastchess directly (sprt.py cannot set Threads): both engines Threads=4, Hash 64, concurrency 2, same book, adjudication and bounds as sprt.py; capped at 1000 games by the master"
+}
