@@ -1,0 +1,13 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 0fe0a78..e228157 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -116,7 +116,7 @@ pub const REVERSE_FUTILITY_MAX_DEPTH: i32 = 6;
+ pub const PROBCUT_MIN_DEPTH: i32 = 5;
+ 
+ /// ProbCut: how far above beta the reduced capture search must score to cut.
+-pub const PROBCUT_MARGIN: i32 = 200;
++pub const PROBCUT_MARGIN: i32 = 150;
+ 
+ /// ProbCut: plies removed from the verification search.
+ pub const PROBCUT_REDUCTION: i32 = 4;
