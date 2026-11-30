@@ -73,9 +73,10 @@ pub fn parallel_search(
             limits.info_sink = None;
         }
         let shared = Arc::clone(shared);
-        // Stagger starting depths for diversity (worker i starts at
-        // depth 1+i, clamped to the depth cap inside the engine).
-        let start_depth = (1 + thread_id).min(u8::MAX as usize) as u8;
+        // Half the helpers start one ply deeper, so the workers' iterations interleave. Starting
+        // helper i at depth 1+i (as before) sent most of a 16- or 20-thread pool far past the
+        // depth the main thread reaches, where their work is wasted.
+        let start_depth = 1 + (thread_id % 2) as u8;
 
         if thread_id == 0 {
             let mut engine = main_engine.take().unwrap_or_default();
@@ -129,10 +130,8 @@ pub fn parallel_search(
         return (main_engine, SearchResult::default());
     }
 
-    // Deepest completed iteration wins; ties go to the lowest thread
-    // index (worker 0) for determinism.
-    collected.sort_by(|a, b| b.1.depth.cmp(&a.1.depth).then(a.0.cmp(&b.0)));
-    let winner = &collected[0].1;
+    collected.sort_by_key(|(id, _)| *id);
+    let winner = &collected[pick_winner(&collected)].1;
 
     let mut combined = SearchResult {
         best_move: winner.best_move,
@@ -157,9 +156,67 @@ pub fn parallel_search(
     (main_engine, combined)
 }
 
+/// Index into `results` of the worker whose result is played: a vote over best moves, as in
+/// Stockfish's thread voting. Each worker gives its move `(score - lowest score + 14) * depth`,
+/// so a move found by several workers, deeper and with a better score, wins. The chosen worker
+/// is the one with the winning move and the most votes of its own; ties keep the lowest thread
+/// index (worker 0 first), so one worker, or workers that agree, decide as before.
+fn pick_winner(results: &[(usize, SearchResult)]) -> usize {
+    let usable = |r: &SearchResult| r.best_move.is_some() && r.depth > 0;
+    let Some(min_score) = results.iter().filter(|(_, r)| usable(r)).map(|(_, r)| r.score).min() else {
+        return 0;
+    };
+    let weight = |r: &SearchResult| i64::from(r.score - min_score + 14) * i64::from(r.depth);
+    let votes_for = |mv| {
+        results.iter().filter(|(_, r)| usable(r) && r.best_move == mv).map(|(_, r)| weight(r)).sum::<i64>()
+    };
+    let mut best = 0;
+    for (i, (_, r)) in results.iter().enumerate() {
+        if !usable(r) {
+            continue;
+        }
+        let (b, mine) = (&results[best].1, votes_for(r.best_move));
+        if !usable(b) || mine > votes_for(b.best_move) || (r.best_move == b.best_move && weight(r) > weight(b)) {
+            best = i;
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn result(mv: &str, score: i32, depth: u8) -> SearchResult {
+        let board = Board::starting_position();
+        let mv = crate::uci::parse_uci_move(mv, &board.generate_legal_moves());
+        SearchResult { best_move: mv, score, depth, ..SearchResult::default() }
+    }
+
+    #[test]
+    fn the_vote_prefers_a_move_several_workers_agree_on() {
+        // One deep outlier against two workers that agree at a slightly lower depth.
+        let rs = vec![(0, result("e2e4", 30, 12)), (1, result("d2d4", 32, 14)), (2, result("e2e4", 31, 13))];
+        assert_eq!(rs[pick_winner(&rs)].1.best_move, rs[0].1.best_move);
+        // Of the agreeing workers, the one with the heavier vote (deeper, better score) is played.
+        assert_eq!(pick_winner(&rs), 2);
+    }
+
+    #[test]
+    fn the_vote_follows_a_clearly_better_score() {
+        let rs = vec![(0, result("e2e4", 20, 12)), (1, result("d2d4", 300, 12))];
+        assert_eq!(pick_winner(&rs), 1);
+    }
+
+    #[test]
+    fn one_worker_or_full_agreement_keeps_worker_0() {
+        assert_eq!(pick_winner(&[(0, result("e2e4", 20, 10))]), 0);
+        let rs = vec![(0, result("e2e4", 20, 10)), (1, result("e2e4", 20, 10))];
+        assert_eq!(pick_winner(&rs), 0);
+        // A worker with no move does not vote.
+        let rs = vec![(0, SearchResult::default()), (1, result("e2e4", 20, 3))];
+        assert_eq!(pick_winner(&rs), 1);
+    }
 
     const PARITY_FENS: [&str; 3] = [
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
