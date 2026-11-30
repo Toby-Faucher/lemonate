@@ -205,3 +205,4 @@ less than about 50 points.
 Net 7 doubled the new data per generation (60.9M instead of about 30M) and gained +37.8, close to
 net 6's +42.6 rather than continuing the drop, and it shrank the tree again (-12% nodes to depth).
 Its STS score was lower than main's, which had gained from search changes, yet it won in games.
+Main with net 7 (c619c4c) rated 2338 ± 43 against Stockfish 15.1, within error of net 6's 2323 ± 43.
