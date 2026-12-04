@@ -1,0 +1,200 @@
+//! Search constants that SPSA can tune (`bench/spsa.py`).
+//!
+//! Each row of the table below is `NAME = default, min, max, c_end;`. In a normal build every
+//! row is a plain `pub const NAME: i32`, so the search compiles to exactly what hard-coded
+//! numbers would give. Built with `--features tune`, every row is also a UCI spin option named
+//! `NAME` (stored in an atomic and read with a relaxed load), and the engine answers the extra
+//! command `spsa` with one line per row in OpenBench's format:
+//! `NAME, int, default, min, max, c_end, r_end`.
+//!
+//! Search code reads a value with `tp!(NAME)`: the const in a normal build, the current option
+//! value in a tune build.
+//!
+//! `c_end` is the perturbation size SPSA ends with, in the parameter's own units: roughly the
+//! change one would expect to be measurable in a few thousand games. `R_END` (shared) sets the
+//! final learning rate `a_end = r_end * c_end^2`, OpenBench's convention.
+//!
+//! `bench/spsa.py patch` rewrites the defaults in this table from a finished run, so keep one
+//! row per line in exactly this shape.
+
+/// Final learning rate shared by every parameter (OpenBench's default).
+pub const R_END: f64 = 0.002;
+
+/// One tunable parameter.
+#[derive(Debug, Clone, Copy)]
+pub struct Spec {
+    pub name: &'static str,
+    pub default: i32,
+    pub min: i32,
+    pub max: i32,
+    pub c_end: f64,
+}
+
+macro_rules! tunables {
+    ($( $(#[$doc:meta])* $name:ident = $default:literal, $min:literal, $max:literal, $c:literal; )*) => {
+        $( $(#[$doc])* pub const $name: i32 = $default; )*
+
+        /// Every tunable, in table order.
+        pub static SPECS: &[Spec] = &[
+            $( Spec { name: stringify!($name), default: $default, min: $min, max: $max, c_end: $c }, )*
+        ];
+
+        /// Current values of the tunables (tune build only).
+        #[cfg(feature = "tune")]
+        pub mod live {
+            use std::sync::atomic::AtomicI32;
+            $( pub static $name: AtomicI32 = AtomicI32::new(super::$name); )*
+
+            /// The atomic behind `name`, if it is a tunable.
+            pub fn by_name(name: &str) -> Option<&'static AtomicI32> {
+                match name {
+                    $( stringify!($name) => Some(&$name), )*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+tunables! {
+    /// LMR: constant term of the reduction, in hundredths of a ply.
+    LMR_BASE = 0, -100, 150, 10.0;
+    /// LMR: the reduction is `ln(depth) * ln(moves) / (LMR_DIVISOR / 100)`.
+    LMR_DIVISOR = 200, 120, 400, 15.0;
+    /// LMR: shallowest depth at which late moves are reduced.
+    LMR_MIN_DEPTH = 3, 1, 6, 0.5;
+    /// Null move: base reduction (plus `depth / NULL_MOVE_DEPTH_DIV`).
+    NULL_MOVE_REDUCTION = 2, 1, 5, 0.5;
+    /// Null move: the reduction grows by one ply every this many plies of depth.
+    NULL_MOVE_DEPTH_DIV = 6, 3, 12, 0.6;
+    /// Reverse futility: margin per ply of depth.
+    REVERSE_FUTILITY_MARGIN = 100, 40, 200, 8.0;
+    /// Reverse futility: margin removed when the static eval is improving.
+    RFP_IMPROVING_MARGIN = 50, 0, 120, 6.0;
+    /// Reverse futility: deepest node where it applies.
+    REVERSE_FUTILITY_MAX_DEPTH = 6, 3, 10, 0.5;
+    /// Futility: margin per ply of depth.
+    FUTILITY_MARGIN_BASE = 150, 50, 300, 10.0;
+    /// Futility: deepest node where quiet moves are pruned.
+    FUTILITY_MAX_DEPTH = 3, 1, 6, 0.5;
+    /// Late move pruning: quiet moves tried before the rest are skipped is `LMP_BASE + depth^2`.
+    LMP_BASE = 3, 1, 8, 0.5;
+    /// Late move pruning: deepest node where it applies.
+    LMP_MAX_DEPTH = 4, 2, 8, 0.5;
+    /// SEE pruning: a capture is skipped when its exchange value is below `-margin * depth`.
+    SEE_PRUNE_MARGIN = 75, 30, 150, 6.0;
+    /// Aspiration window: initial half-width in centipawns.
+    ASPIRATION_WINDOW = 50, 10, 120, 4.0;
+    /// ProbCut: how far above beta the reduced capture search must score to cut.
+    PROBCUT_MARGIN = 200, 100, 350, 12.0;
+    /// Singular extensions: verification beta is `hash score - margin * depth / 16`.
+    SINGULAR_BETA_MARGIN = 32, 8, 80, 3.0;
+    /// Singular extensions: extend twice when the alternatives fail this far below that beta.
+    DOUBLE_EXT_MARGIN = 20, 0, 60, 3.0;
+    /// History: bonus for the cutoff move is `mul * depth^2 / 32`.
+    HISTORY_BONUS_MUL = 32, 8, 96, 3.0;
+    /// History: penalty for quiets tried before the cutoff is `mul * depth^2 / 32`.
+    HISTORY_MALUS_MUL = 32, 8, 96, 3.0;
+    /// Quiescence delta pruning: slack added to the captured piece's value.
+    QS_DELTA_MARGIN = 200, 50, 400, 12.0;
+}
+
+/// Read a tunable: the const in a normal build, the live UCI value in a tune build.
+#[cfg(not(feature = "tune"))]
+macro_rules! tp {
+    ($name:ident) => {
+        $crate::search::params::$name
+    };
+}
+
+/// Read a tunable: the const in a normal build, the live UCI value in a tune build.
+#[cfg(feature = "tune")]
+macro_rules! tp {
+    ($name:ident) => {
+        $crate::search::params::live::$name.load(::std::sync::atomic::Ordering::Relaxed)
+    };
+}
+
+pub(crate) use tp;
+
+/// LMR reduction for one (depth, move count) cell, from the base and divisor in hundredths.
+/// With the defaults (0, 200) it is bit for bit the original `ln(d) * ln(m) / 2.0` formula:
+/// adding `0.0` changes nothing but the sign of a zero, which truncates to 0 either way.
+pub fn lmr_cell(depth: usize, move_count: usize, base: i32, divisor: i32) -> i32 {
+    let ln_depth = (depth as f64).ln();
+    let ln_move_count = (move_count as f64).ln();
+    let reduction = (ln_depth * ln_move_count / (divisor as f64 / 100.0) + base as f64 / 100.0) as i32;
+    reduction.min(depth as i32 - 1).max(1)
+}
+
+/// The `uci` option lines for the tunables (tune build only).
+#[cfg(feature = "tune")]
+pub fn uci_options() -> String {
+    SPECS
+        .iter()
+        .map(|s| format!("option name {} type spin default {} min {} max {}\n", s.name, s.default, s.min, s.max))
+        .collect()
+}
+
+/// The reply to the `spsa` command: one OpenBench input line per tunable.
+pub fn spsa_lines() -> String {
+    SPECS
+        .iter()
+        .map(|s| format!("{}, int, {:.1}, {:.1}, {:.1}, {}, {}\n", s.name, s.default as f64, s.min as f64, s.max as f64, s.c_end, R_END))
+        .collect()
+}
+
+/// Set a tunable from `setoption` (tune build only). The value is clamped to its range.
+/// Returns false for a name that is not a tunable.
+#[cfg(feature = "tune")]
+pub fn set(name: &str, value: i32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(spec) = SPECS.iter().find(|s| s.name.eq_ignore_ascii_case(name)) else {
+        return false;
+    };
+    let atomic = live::by_name(spec.name).expect("every spec has a live value");
+    atomic.store(value.clamp(spec.min, spec.max), Relaxed);
+    if spec.name.starts_with("LMR_") {
+        super::rebuild_lmr_table();
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_lie_inside_their_ranges_and_steps_are_sane() {
+        for s in SPECS {
+            assert!(s.min <= s.default && s.default <= s.max, "{} default out of range", s.name);
+            assert!(s.c_end > 0.0 && s.c_end < (s.max - s.min) as f64 / 2.0, "{} c_end", s.name);
+        }
+    }
+
+    #[test]
+    fn names_are_unique() {
+        let mut names: Vec<_> = SPECS.iter().map(|s| s.name).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), SPECS.len());
+    }
+
+    #[test]
+    fn spsa_lines_have_the_openbench_shape() {
+        let text = spsa_lines();
+        assert_eq!(text.lines().count(), SPECS.len());
+        assert!(text.lines().any(|l| l == "LMR_DIVISOR, int, 200.0, 120.0, 400.0, 15, 0.002"), "{text}");
+    }
+
+    #[test]
+    fn lmr_cell_at_the_defaults_is_the_original_formula() {
+        for depth in 0..129usize {
+            for move_count in 0..256usize {
+                let original = ((depth as f64).ln() * (move_count as f64).ln() / 2.0) as i32;
+                let original = original.min(depth as i32 - 1).max(1);
+                assert_eq!(lmr_cell(depth, move_count, LMR_BASE, LMR_DIVISOR), original, "d={depth} m={move_count}");
+            }
+        }
+    }
+}

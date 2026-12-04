@@ -195,6 +195,49 @@ pentanomial counts, tool, model, time control, bounds, cap and wall time in `spr
 `gate.sh`, `sprt.py` does not check the diff against the protected paths or run the local test
 stages, so run the tests yourself.
 
+## Tuning: SPSA over the search constants
+
+The search constants with the most likely gain (LMR table, null move, reverse futility, futility,
+LMP, SEE pruning, aspiration window, ProbCut, singular margins, history bonus/malus, QS delta) live
+in one table, `src/search/params.rs`: one row per constant, `NAME = default, min, max, c_end;`. A
+normal build reads each as a plain `const` (the same node count and speed as hard-coded numbers;
+check with `bench`). `cargo build --release --features tune` turns every row into a UCI spin option
+named `NAME` and adds the command `spsa`, which prints the rows in OpenBench's input format.
+
+`bench/spsa.py` tunes them with SPSA the way OpenBench does, on fastchess:
+
+```bash
+bench/spsa.py new t1 --rev origin/main --games 30000 --tc 5+0.05 --workers 16 --cpus 0-15
+setsid nohup bench/spsa.py run t1 > bench/.work/spsa/t1/driver.log 2>&1 &
+bench/spsa.py status t1          # games, plus-vs-minus Elo, games/h, ETA, theta per parameter
+bench/spsa.py stop t1            # SIGTERM: kills its games, saves, exits; `run t1` resumes
+bench/spsa.py patch t1           # writes the rounded theta into src/search/params.rs (+ tuned.diff)
+python3 bench/test_spsa.py       # schedule, update, PGN scoring, patch, fake-tool runs, kill/resume
+```
+
+- **Algorithm.** N = games / 2 iterations, one per game pair, with OpenBench's schedule:
+  `c_k = c_end * N^0.101 / (k+1)^0.101`, `a_k = r_end * c_end^2 * (A+N)^0.602 / (A+k+1)^0.602`,
+  `A = N / 10`. A batch draws a random sign per parameter, plays `--batch-pairs` pairs (one game at a
+  time, colours swapped on one opening) between theta + c_k and theta - c_k rounded to integers, and
+  moves theta by `a_k / c_k * (wins - losses) * sign`. `--workers` batches play at once, each a
+  separate fastchess, so the cores never wait for a slow game in another batch.
+- **c_end** is the step SPSA ends with, in the constant's own units (about the smallest change worth
+  measuring); `r_end` is 0.002 for all. Depth-like constants use 0.5-0.6, so theta +- c still
+  rounds to neighbouring integers at the end.
+- **Resume.** `state.json` (theta, iteration, totals) is rewritten atomically after every batch.
+  A kill (`stop`, SIGTERM, SIGKILL, a reboot) loses only the batches in flight; their iterations are
+  played again with fresh perturbations. Match processes die with the driver (`PR_SET_PDEATHSIG`).
+- **Log.** `log.jsonl` has one line per batch: iteration, W-L-D and Elo of plus against minus, time
+  forfeits, both engines' values and theta afterwards. A failed batch (no games, a crashed tool) is
+  logged and not applied; five in a row stop the run.
+- **Machine.** Each batch samples its openings from the research book (the same one as the SPRTs,
+  fetched by `sprt.py`'s code) into a small file, so a fastchess process stays at a few MB. The run
+  holds `~/.cache/lemonate-sprt.lock` while it plays, so SPRT matches queue behind it (and it waits
+  for a running one); `--no-lock` skips that. A 30000-game run at 5+0.05 is about 14 s a game per
+  worker: roughly 7-8 hours on 16 threads.
+- **After.** SPSA only moves the constants; whether the result is stronger is the SPRT's question:
+  `patch`, commit, then `bench/sprt.py start NAME origin/main BRANCH` as for any change.
+
 ## Absolute strength: Elo against Stockfish
 
 An SPRT says one version beats another; it never says how strong either is. `bench/elo.py` rates

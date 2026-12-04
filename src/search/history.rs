@@ -9,6 +9,7 @@
 //! - Apply aging/scaling to prevent overflow
 //! - Use "gravity" approach: bonus for good moves, penalty for bad moves
 
+use super::params::tp;
 use crate::board::Move;
 use crate::types::Color;
 
@@ -23,10 +24,16 @@ fn gravity(value: &mut i32, bonus: i32) {
 /// Maximum history score before scaling.
 pub const MAX_HISTORY_SCORE: i32 = 16384;
 
-/// History bonus formula: depth * depth
+/// History bonus for the cutoff move: `HISTORY_BONUS_MUL * depth^2 / 32` (depth^2 by default).
 #[inline]
 fn history_bonus(depth: i32) -> i32 {
-    depth * depth
+    tp!(HISTORY_BONUS_MUL) * depth * depth / 32
+}
+
+/// History penalty for the quiets tried before it: `HISTORY_MALUS_MUL * depth^2 / 32`.
+#[inline]
+fn history_malus(depth: i32) -> i32 {
+    tp!(HISTORY_MALUS_MUL) * depth * depth / 32
 }
 
 /// History table for quiet move ordering.
@@ -93,7 +100,7 @@ impl HistoryTable {
     pub fn update_penalty(&mut self, color: Color, mv: &Move, depth: i32) {
         let from = mv.from.index();
         let to = mv.to.index();
-        let penalty = history_bonus(depth);
+        let penalty = history_malus(depth);
 
         // Apply penalty with gravity scaling.
         let current = self.history[color as usize][from][to];
@@ -189,10 +196,10 @@ impl ContinuationHistory {
     /// `best` caused a cutoff after `prev`; the quiets in `failed` were tried before it.
     pub fn update(&mut self, prev: PieceTo, best: &Move, failed: &[Move], depth: i32) {
         let row = &mut self.table[prev.0 as usize];
-        let bonus = history_bonus(depth);
-        gravity(&mut row[PieceTo::of(best).0 as usize], bonus);
+        gravity(&mut row[PieceTo::of(best).0 as usize], history_bonus(depth));
+        let malus = history_malus(depth);
         for mv in failed.iter().filter(|m| *m != best) {
-            gravity(&mut row[PieceTo::of(mv).0 as usize], -bonus);
+            gravity(&mut row[PieceTo::of(mv).0 as usize], -malus);
         }
     }
 }

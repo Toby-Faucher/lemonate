@@ -21,6 +21,9 @@ rust-version = "1.95"
 [features]
 # Deep perft counts in tests/perft.rs; CI runs them in a separate job.
 slow-tests = []
+# Search constants become UCI spin options for SPSA (bench/spsa.py); normal builds keep them
+# as consts. See src/search/params.rs.
+tune = []
 
 [dependencies]
 

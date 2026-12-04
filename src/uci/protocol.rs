@@ -76,6 +76,8 @@ pub enum UciCommand {
     Quit,
     /// Fixed-depth node-count benchmark (optional depth).
     Bench(Option<u8>),
+    /// Print the tunable search constants in OpenBench's SPSA input format.
+    Spsa,
     /// Unknown command.
     Unknown(String),
 }
@@ -130,6 +132,7 @@ pub fn parse_command(line: &str) -> UciCommand {
         Some("ponderhit") => UciCommand::PonderHit,
         Some("quit") => UciCommand::Quit,
         Some("bench") => UciCommand::Bench(tokens.next().and_then(|d| d.parse().ok())),
+        Some("spsa") => UciCommand::Spsa,
         _ => UciCommand::Unknown(line.to_string()),
     }
 }
@@ -314,6 +317,8 @@ pub fn format_uci_id() -> String {
     output.push_str("option name BookFile type string default <empty>\n");
     output.push_str(&format!("option name MultiPV type spin default 1 min 1 max {}\n", MULTIPV_MAX));
     output.push_str("option name Ponder type check default false\n");
+    #[cfg(feature = "tune")]
+    output.push_str(&crate::search::params::uci_options());
     output.push('\n');
     output.push_str("uciok");
     output

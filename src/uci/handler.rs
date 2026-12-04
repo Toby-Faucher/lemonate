@@ -275,6 +275,10 @@ impl UciEngine {
             UciCommand::Stop => self.handle_stop(stdout),
             UciCommand::PonderHit => self.handle_ponderhit(stdout),
             UciCommand::Bench(depth) => self.handle_bench(depth, stdout),
+            UciCommand::Spsa => {
+                let _ = write!(stdout, "{}", crate::search::params::spsa_lines());
+                let _ = stdout.flush();
+            }
             UciCommand::Quit => return false,
             UciCommand::Unknown(cmd) => {
                 if self.debug && !cmd.is_empty() {
@@ -355,6 +359,16 @@ impl UciEngine {
 
     /// Handle "setoption" command.
     fn handle_setoption(&mut self, name: &str, value: Option<String>, stdout: &mut io::Stdout) {
+        // Tune build: the search constants are spin options too.
+        #[cfg(feature = "tune")]
+        if let Some(v) = value.as_deref().and_then(|v| v.trim().parse::<i32>().ok())
+            && crate::search::params::SPECS.iter().any(|s| s.name.eq_ignore_ascii_case(name))
+        {
+            // Never while a search runs: the LMR table would change under it.
+            self.abort_search();
+            crate::search::params::set(name, v);
+            return;
+        }
         match name.to_lowercase().as_str() {
             "hash" => {
                 if let Some(v) = value

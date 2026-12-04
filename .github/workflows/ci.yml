@@ -75,6 +75,7 @@ jobs:
         run: |
           python3 bench/test_bench.py
           python3 bench/test_sprt.py
+          python3 bench/test_spsa.py
       - name: Research scripts
         run: |
           cd research/scripts/tests
