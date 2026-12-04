@@ -461,6 +461,7 @@ def cmd_run(args):
     except BlockingIOError:
         sys.exit(f"'{args.name}' is already running")
     (d / "pid").write_text(f"{os.getpid()}\n")
+    state["session"] = {"t": int(time.time()), "games": state["games"]}
     tuner = Tuner(d, cfg, state)
 
     def on_signal(signum, _frame):
@@ -499,10 +500,12 @@ def status_print(name):
     e = elo(st["w"], st["l"], st["d"])
     line += f"  plus vs minus {st['w']}-{st['l']}-{st['d']}" + (f" ({e:+.1f} Elo)" if e is not None else "")
     line += f"  time forfeits {st['time_forfeits']}  failed batches {errors}"
-    if len(ok) >= 2:
-        span = ok[-1]["t"] - ok[0]["t"]
-        games = sum(r["w"] + r["l"] + r["d"] for r in ok[1:])
-        if span > 0 and games:
+    # The rate of the latest `run` (a pause before a resume would dilute an overall one).
+    sess = st.get("session")
+    if sess and ok:
+        span = ok[-1]["t"] - sess["t"]
+        games = st["games"] - sess["games"]
+        if span > 60 and games:
             rate = games / span * 3600
             left = (cfg["games"] - st["games"]) / rate
             line += f"  {rate:.0f} games/h, {left:.1f} h left"

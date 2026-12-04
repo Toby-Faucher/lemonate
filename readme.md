@@ -93,6 +93,7 @@ The tools beside the engine each answer a different question.
 | How fast is each version? | `bench/` | Replays the git history in containers and plots a record progression; see `bench/README.md` |
 | Is a change faster, with the same search? | `bench/bench.py compare A B` | Interleaved runs with a confidence interval; reports whether the node counts match |
 | Did a change break the engine's judgement? | `bench/bench.py sts` | Strategic Test Suite at a fixed node budget, seconds; a smoke signal before the SPRT |
+| Which values should the search constants have? | `bench/spsa.py` | SPSA over `src/search/params.rs` with a `--features tune` build; see `bench/README.md` |
 | Did this commit make the engine slower? | `bench/bench.py check` | Runs before every push on bawn (below); about 20 s, pass or regress |
 
 ### Before you push (Toby and agents)
