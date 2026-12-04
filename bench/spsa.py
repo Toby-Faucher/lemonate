@@ -9,8 +9,9 @@ r*c*(wins-losses)*delta. Workers run side by side, so the update rate scales wit
 
     spsa.py new NAME --games 30000 [--rev HEAD | --engine BIN] [--tc 5+0.05] [--workers 16]
                      [--batch-pairs 4] [--hash 16] [--cpus 0-15] [--params A,B,...] [--seed N]
-                     [--lock FILE] [--book EPD] [--tool fastchess|cutechess] [--tool-bin PATH]
+                     [--lock FILE | --no-lock] [--book EPD] [--tool fastchess|cutechess] [--tool-bin PATH]
     spsa.py run NAME          start or resume (a killed run loses only its unfinished batches)
+    spsa.py stop NAME         SIGTERM a running driver; `run` resumes it
     spsa.py status NAME       progress, Elo of plus vs minus, theta against the start
     spsa.py patch NAME [--src src/search/params.rs]   write the rounded theta into the table
 
@@ -165,7 +166,23 @@ def parse_pgn(text, plus="plus", minus="minus"):
     return w, l, d, tf
 
 
-def match_cmd(cfg, plus, minus, pairs, pgn, seed):
+def sample_book(book, n, rng, out):
+    """Write n random openings of `book` to `out`. Seeking to random offsets instead of loading the
+    file keeps each batch's match tool small: the research book is 175 MB, and every fastchess
+    process would hold a copy."""
+    size = os.path.getsize(book)
+    lines = []
+    with open(book, "rb") as f:
+        while len(lines) < n:
+            f.seek(rng.randrange(size))
+            f.readline()  # skip to the start of the next line
+            line = f.readline() or (f.seek(0) or f.readline())
+            if line.strip():
+                lines.append(line.strip())
+    out.write_bytes(b"\n".join(lines) + b"\n")
+
+
+def match_cmd(cfg, plus, minus, pairs, pgn, seed, book=None):
     """The fastchess / cutechess-cli command for one batch."""
     eng = cfg["engine"]
 
@@ -174,7 +191,7 @@ def match_cmd(cfg, plus, minus, pairs, pgn, seed):
 
     common = ["-each", "proto=uci", f"tc={cfg['tc']}", f"option.Hash={cfg['hash']}", "option.Threads=1",
               "-games", "2", "-repeat", "-rounds", str(pairs), "-concurrency", "1",
-              "-openings", f"file={cfg['book']}", "format=epd", "order=random",
+              "-openings", f"file={book or cfg['book']}", "format=epd", "order=sequential",
               "-srand", str(seed),
               "-resign", "movecount=3", "score=400", "-draw", "movenumber=40", "movecount=8", "score=10"]
     if cfg["tool"] == "fastchess":
@@ -201,7 +218,9 @@ def play(cfg, plus, minus, pairs, seed, tmp):
     """Play one batch in its own directory; returns (w, l, d, tf, error text or None)."""
     tmp.mkdir(parents=True, exist_ok=True)
     pgn = tmp / "games.pgn"
-    cmd = match_cmd(cfg, plus, minus, pairs, pgn, seed)
+    book = tmp / "book.epd"
+    sample_book(cfg["book"], pairs, random.Random(seed), book)
+    cmd = match_cmd(cfg, plus, minus, pairs, pgn, seed, book)
     with open(tmp / "log", "wb") as lf:
         proc = subprocess.Popen(cmd, cwd=tmp, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 preexec_fn=_die_with_parent)
@@ -378,6 +397,19 @@ def cmd_new(args):
     d = run_dir(args.name)
     if d.exists() and not args.force:
         sys.exit(f"{d} exists; pick another name or --force")
+    if not args.book or not args.tool_bin:
+        import sprt  # the pinned fastchess and the research book, as the SPRT matches use them
+        if args.tool == "fastchess" and not args.tool_bin:
+            args.tool_bin = str(sprt.ensure_fastchess())
+        if not args.book:
+            args.book = str(sprt.ensure_book())
+    if not args.tool_bin:
+        sys.exit("--tool-bin is required with --tool cutechess")
+    book = Path(args.book).resolve()
+    tool_bin = shutil.which(args.tool_bin) or str(Path(args.tool_bin).resolve())
+    for f in (book, Path(tool_bin)):
+        if not f.exists():
+            sys.exit(f"missing {f}")
     if d.exists():
         shutil.rmtree(d)
     d.mkdir(parents=True)
@@ -393,19 +425,11 @@ def cmd_new(args):
     unknown = set(tuned) - set(names)
     if unknown:
         sys.exit(f"not tunables: {', '.join(sorted(unknown))}")
-    if not args.book or not args.tool_bin:
-        import sprt  # the pinned fastchess and the research book, as the SPRT matches use them
-        if args.tool == "fastchess" and not args.tool_bin:
-            args.tool_bin = str(sprt.ensure_fastchess())
-        if not args.book:
-            args.book = str(sprt.ensure_book())
-    if not args.tool_bin:
-        sys.exit("--tool-bin is required with --tool cutechess")
-    book = Path(args.book).resolve()
-    tool_bin = shutil.which(args.tool_bin) or str(Path(args.tool_bin).resolve())
-    for f in (book, Path(tool_bin)):
-        if not f.exists():
-            sys.exit(f"missing {f}")
+    if args.no_lock:
+        args.lock = None
+    elif not args.lock:
+        import sprt
+        args.lock = str(sprt.LOCAL_LOCK)
     cfg = {"name": args.name, "engine": str(eng), "engine_sha256": hashlib.sha256(eng.read_bytes()).hexdigest(),
            "commit": commit, "tool": args.tool, "tool_bin": tool_bin, "book": str(book), "tc": args.tc,
            "hash": args.hash, "games": args.games, "batch_pairs": args.batch_pairs, "workers": args.workers,
@@ -436,6 +460,7 @@ def cmd_run(args):
         fcntl.flock(own, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit(f"'{args.name}' is already running")
+    (d / "pid").write_text(f"{os.getpid()}\n")
     tuner = Tuner(d, cfg, state)
 
     def on_signal(signum, _frame):
@@ -488,6 +513,20 @@ def status_print(name):
         rng = "%d..%d" % (p["min"], p["max"])
         print(f"{n:<28}{p['default']:>8.0f}{x:>10.2f}{engine_value(x, p):>8}"
               f"{rng:>14}{(x - p['default']) / p['c_end']:>+13.2f}")
+
+
+def cmd_stop(args):
+    """SIGTERM the running driver: it kills its matches, saves state and exits; `run` resumes."""
+    d, _cfg, _st = load(args.name)
+    own = open(d / "run.lock", "a")
+    try:
+        fcntl.flock(own, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sys.exit(f"'{args.name}' is not running")
+    except BlockingIOError:
+        pass
+    pid = int((d / "pid").read_text())
+    os.kill(pid, signal.SIGTERM)
+    print(f"sent SIGTERM to {pid}; `spsa.py run {args.name}` resumes it")
 
 
 def cmd_status(args):
@@ -551,13 +590,17 @@ def main():
     s.add_argument("--cpus", help="taskset cpu list for the matches, e.g. 0-15")
     s.add_argument("--params", help="comma-separated subset to tune (the rest stay at their defaults)")
     s.add_argument("--seed", type=int)
-    s.add_argument("--lock", help="flock held while the run plays; on bawn pass ~/.cache/lemonate-sprt.lock so "
-                   "SPSA and sprt.py matches take turns instead of sharing cores")
+    s.add_argument("--lock", help="flock held while the run plays (default: sprt.py's machine-wide match lock, "
+                   "~/.cache/lemonate-sprt.lock, so SPSA and SPRT matches take turns instead of sharing cores)")
+    s.add_argument("--no-lock", action="store_true", help="take no lock")
     s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_new)
     s = sub.add_parser("run", help="start or resume a run")
     s.add_argument("name")
     s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("stop", help="stop a running run (resume it with `run`)")
+    s.add_argument("name")
+    s.set_defaults(fn=cmd_stop)
     s = sub.add_parser("status")
     s.add_argument("name")
     s.set_defaults(fn=cmd_status)

@@ -153,6 +153,18 @@ class Pgn(unittest.TestCase):
         self.assertGreater(spsa.elo(6, 4, 0), 0)
 
 
+class Book(unittest.TestCase):
+    def test_samples_whole_lines(self):
+        with tempfile.TemporaryDirectory() as t:
+            src, out = Path(t) / "b.epd", Path(t) / "s.epd"
+            src.write_text("".join(f"fen{i} w - - 0 1\n" for i in range(50)))
+            spsa.sample_book(src, 30, random.Random(2), out)
+            got = out.read_text().splitlines()
+            self.assertEqual(len(got), 30)
+            self.assertTrue(all(g.startswith("fen") and g.endswith("w - - 0 1") for g in got), got)
+            self.assertGreater(len(set(got)), 10)
+
+
 class Patch(unittest.TestCase):
     def test_rewrites_only_the_default_of_named_rows(self):
         src = (BENCH.parent / "src" / "search" / "params.rs").read_text()
@@ -191,7 +203,7 @@ class EndToEnd(unittest.TestCase):
                         FAKE_TARGET=json.dumps({"LMR_BASE": [80, 10], "LMP_BASE": [3, 1]}))
         self.base = [sys.executable, str(BENCH / "spsa.py")]
         self.new = self.base + ["new", "t", "--engine", str(eng), "--tool-bin", str(tool), "--book", str(book),
-                                "--seed", "5", "--workers", "3", "--batch-pairs", "4"]
+                                "--seed", "5", "--workers", "3", "--batch-pairs", "4", "--no-lock"]
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -246,6 +258,42 @@ class EndToEnd(unittest.TestCase):
         # Resumed batches continue the numbering, so every batch drew a fresh perturbation.
         batches = [r["batch"] for r in rows]
         self.assertEqual(len(batches), len(set(batches)))
+
+    def test_waits_for_the_match_lock(self):
+        lock = Path(self.tmp.name) / "match.lock"
+        new = [a for a in self.new if a != "--no-lock"] + ["--lock", str(lock), "--games", "8"]
+        subprocess.run(new, env=self.env, check=True, capture_output=True)
+        holder = subprocess.Popen(["flock", str(lock), "sleep", "30"])
+        try:
+            deadline = time.time() + 10
+            while subprocess.run(["flock", "-n", str(lock), "true"]).returncode == 0 and time.time() < deadline:
+                time.sleep(0.05)
+            p = subprocess.Popen(self.base + ["run", "t"], env=self.env, stdout=subprocess.PIPE, text=True)
+            first = p.stdout.readline()
+            self.assertIn("waiting for", first)
+            self.assertEqual(self.state()["pairs_done"], 0)
+        finally:
+            holder.kill()
+            holder.wait()
+        p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(self.state()["games"], 8)
+
+    def test_stop_then_run_resumes(self):
+        subprocess.run(self.new + ["--games", "400"], env=self.env, check=True, capture_output=True)
+        env = dict(self.env, FAKE_SLEEP="0.05")
+        p = subprocess.Popen(self.base + ["run", "t"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 60
+        while time.time() < deadline and not ((self.work / "t" / "log.jsonl").exists() and len(self.log()) >= 2):
+            time.sleep(0.1)
+        self.sh("stop", "t")
+        out, _ = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 130)
+        self.assertIn("interrupted", out)
+        self.assertLess(self.state()["pairs_done"], 200)
+        self.assertNotIn("error", "".join(json.dumps(r) for r in self.log()))  # killed batches are dropped, not failed
+        self.sh("run", "t")
+        self.assertEqual(self.state()["games"], 400)
 
     def test_a_broken_tool_stops_the_run_without_moving_theta(self):
         subprocess.run(self.new + ["--games", "40"], env=self.env, check=True, capture_output=True)
