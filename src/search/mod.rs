@@ -30,6 +30,7 @@ mod history;
 mod killer_moves;
 mod large_buffer;
 mod move_ordering;
+pub mod params;
 mod smp;
 mod time_manager;
 mod transposition;
@@ -47,6 +48,7 @@ use crate::nnue::NnueStack;
 use crate::types::PieceType;
 use crate::Board;
 use std::sync::Arc;
+use params::tp;
 
 /// Mate score constant (high value indicating checkmate).
 pub const MATE_SCORE: i32 = 100_000;
@@ -56,9 +58,6 @@ pub const INFINITY: i32 = MATE_SCORE + 1000;
 
 /// Maximum search depth.
 pub const MAX_DEPTH: u8 = 128;
-
-/// Null move reduction depth.
-pub const NULL_MOVE_REDUCTION: i32 = 2;
 
 /// Minimum depth for null move pruning.
 pub const NULL_MOVE_MIN_DEPTH: i32 = 3;
@@ -72,60 +71,66 @@ pub const SINGULAR_MIN_DEPTH: i32 = 7;
 /// Singular extensions: the hash entry must be at least `depth - SINGULAR_DEPTH_MARGIN` deep.
 pub const SINGULAR_DEPTH_MARGIN: i32 = 3;
 
-/// Singular extensions: the verification beta is `hash score - SINGULAR_BETA_MARGIN * depth`.
-pub const SINGULAR_BETA_MARGIN: i32 = 2;
-
-/// Singular extensions: a non-PV hash move whose alternatives fail this far below the
-/// verification beta is extended by two plies instead of one.
-pub const DOUBLE_EXT_MARGIN: i32 = 20;
-
 /// Double extensions allowed along one line, so a chain of them cannot explode the search.
 pub const MAX_DOUBLE_EXTS: u8 = 6;
 
-/// Late move reduction thresholds.
+/// Late move reductions: the first this many moves are never reduced.
 pub const LMR_FULL_DEPTH_MOVES: usize = 3;
-pub const LMR_REDUCTION_LIMIT: i32 = 3;
 
-/// Precomputed LMR table indexed by [depth][move_count].
-/// Generated from the same formula as the original floating-point version;
+/// Precomputed LMR table indexed by [depth][move_count], from `params::lmr_cell`;
 /// see the `lmr_table_matches_formula` test.
+#[cfg(not(feature = "tune"))]
 static LMR_TABLE: std::sync::LazyLock<[[i32; 256]; 129]> =
     std::sync::LazyLock::new(|| {
         let mut table = [[0i32; 256]; 129];
         for (depth, row) in table.iter_mut().enumerate() {
             for (move_count, cell) in row.iter_mut().enumerate() {
-                let ln_depth = (depth as f64).ln();
-                let ln_move_count = (move_count as f64).ln();
-                let reduction = (ln_depth * ln_move_count / 2.0) as i32;
-                *cell = reduction.min(depth as i32 - 1).max(1);
+                *cell = params::lmr_cell(depth, move_count, params::LMR_BASE, params::LMR_DIVISOR);
             }
         }
         table
     });
 
-/// Futility pruning base margin (per depth).
-pub const FUTILITY_MARGIN_BASE: i32 = 150;
+/// Tune build: the LMR table follows the `LMR_BASE` / `LMR_DIVISOR` options. It is filled on
+/// first use and rebuilt by `setoption` (never during a search); every reduction fits a byte.
+#[cfg(feature = "tune")]
+static LMR_TABLE: [[std::sync::atomic::AtomicU8; 256]; 129] =
+    [const { [const { std::sync::atomic::AtomicU8::new(0) }; 256] }; 129];
 
-/// Reverse futility pruning margin (per depth).
-pub const REVERSE_FUTILITY_MARGIN: i32 = 100;
+#[cfg(feature = "tune")]
+static LMR_INIT: std::sync::Once = std::sync::Once::new();
 
-/// Maximum depth at which reverse futility pruning applies.
-pub const REVERSE_FUTILITY_MAX_DEPTH: i32 = 6;
+/// Recompute the tune build's LMR table from the current options.
+#[cfg(feature = "tune")]
+pub(crate) fn rebuild_lmr_table() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (base, divisor) = (tp!(LMR_BASE), tp!(LMR_DIVISOR));
+    for (depth, row) in LMR_TABLE.iter().enumerate() {
+        for (move_count, cell) in row.iter().enumerate() {
+            cell.store(params::lmr_cell(depth, move_count, base, divisor) as u8, Relaxed);
+        }
+    }
+}
+
+/// LMR table entry (`d` <= 128, `m` <= 255).
+#[inline]
+fn lmr_lookup(d: usize, m: usize) -> i32 {
+    #[cfg(not(feature = "tune"))]
+    {
+        LMR_TABLE[d][m]
+    }
+    #[cfg(feature = "tune")]
+    {
+        LMR_INIT.call_once(rebuild_lmr_table);
+        LMR_TABLE[d][m].load(std::sync::atomic::Ordering::Relaxed) as i32
+    }
+}
 
 /// ProbCut: shallowest node where it is tried.
 pub const PROBCUT_MIN_DEPTH: i32 = 5;
 
-/// ProbCut: how far above beta the reduced capture search must score to cut.
-pub const PROBCUT_MARGIN: i32 = 200;
-
 /// ProbCut: plies removed from the verification search.
 pub const PROBCUT_REDUCTION: i32 = 4;
-
-/// Late move pruning: deepest node at which late quiet moves are skipped outright.
-pub const LMP_MAX_DEPTH: i32 = 4;
-
-/// Late move pruning: quiet moves tried before the rest are skipped is `LMP_BASE + depth^2`.
-pub const LMP_BASE: usize = 3;
 
 /// Continuation scores used where there is no earlier move (root, after a null move).
 static NO_CONTINUATION: history::PieceToScores = [0; 12 * 64];
@@ -135,12 +140,6 @@ const NO_EVAL: i32 = i32::MIN;
 
 /// SEE pruning: deepest node at which losing captures are skipped.
 pub const SEE_PRUNE_MAX_DEPTH: i32 = 5;
-
-/// SEE pruning: a capture is skipped when its exchange value is below `-SEE_PRUNE_MARGIN * depth`.
-pub const SEE_PRUNE_MARGIN: i32 = 75;
-
-/// Aspiration window initial size.
-pub const ASPIRATION_WINDOW: i32 = 50;
 
 /// Minimum depth at which aspiration windows are used.
 const ASPIRATION_MIN_DEPTH: u8 = 5;
@@ -706,7 +705,7 @@ impl SearchEngine {
         depth: u8,
         previous_score: i32,
     ) -> (i32, Option<Move>) {
-        let mut delta = ASPIRATION_WINDOW;
+        let mut delta = tp!(ASPIRATION_WINDOW);
         let mut alpha = (previous_score - delta).max(-INFINITY);
         let mut beta = (previous_score + delta).min(INFINITY);
 
@@ -912,12 +911,12 @@ impl SearchEngine {
         // Reverse futility pruning: static eval far above beta at shallow depth.
         if !is_pv
             && !in_check
-            && (1..=REVERSE_FUTILITY_MAX_DEPTH).contains(&depth)
+            && (1..=tp!(REVERSE_FUTILITY_MAX_DEPTH)).contains(&depth)
             && beta.abs() < MATE_SCORE - MAX_DEPTH as i32
             && self.can_null_move(board, ply)
         {
-            let margin = REVERSE_FUTILITY_MARGIN * depth
-                - if improving { REVERSE_FUTILITY_MARGIN / 2 } else { 0 };
+            let margin = tp!(REVERSE_FUTILITY_MARGIN) * depth
+                - if improving { tp!(RFP_IMPROVING_MARGIN) } else { 0 };
             if static_eval - margin >= beta {
                 return static_eval - margin;
             }
@@ -958,7 +957,7 @@ impl SearchEngine {
                 || self.move_buffers[ply as usize].iter().any(|m| is_same_move(m, &hm)))
         {
             let tt_score = TranspositionTable::adjust_score_for_retrieval(entry.score, ply);
-            let singular_beta = tt_score - SINGULAR_BETA_MARGIN * depth;
+            let singular_beta = tt_score - tp!(SINGULAR_BETA_MARGIN) * depth / 16;
             let score = self.negamax(
                 board,
                 (depth - 1) / 2,
@@ -972,7 +971,7 @@ impl SearchEngine {
             }
             if score < singular_beta {
                 // Only the hash move holds: extend it, by two plies when the rest are far worse.
-                singular_ext = if !is_pv && score < singular_beta - DOUBLE_EXT_MARGIN && doubles < MAX_DOUBLE_EXTS {
+                singular_ext = if !is_pv && score < singular_beta - tp!(DOUBLE_EXT_MARGIN) && doubles < MAX_DOUBLE_EXTS {
                     2
                 } else {
                     1
@@ -1042,7 +1041,7 @@ impl SearchEngine {
         // Futility pruning conditions
         let can_futility_prune = !is_pv
             && !in_check
-            && depth <= LMR_REDUCTION_LIMIT
+            && depth <= tp!(FUTILITY_MAX_DEPTH)
             && static_eval + self.futility_margin(depth) <= alpha;
 
         // Search moves.
@@ -1103,7 +1102,7 @@ impl SearchEngine {
                 && move_count > 1
                 && depth <= SEE_PRUNE_MAX_DEPTH
                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
-                && see(board, &mv) < -SEE_PRUNE_MARGIN * depth
+                && see(board, &mv) < -tp!(SEE_PRUNE_MARGIN) * depth
             {
                 continue;
             }
@@ -1126,9 +1125,9 @@ impl SearchEngine {
             // when every move so far has been losing to a mate).
             if !is_pv
                 && !in_check
-                && depth <= LMP_MAX_DEPTH
+                && depth <= tp!(LMP_MAX_DEPTH)
                 && !is_tactical
-                && move_count > LMP_BASE + (depth * depth) as usize
+                && move_count > (tp!(LMP_BASE) + depth * depth) as usize
                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
                 && !board.is_in_check()
             {
@@ -1138,7 +1137,7 @@ impl SearchEngine {
 
             // Late move reductions
             let reduction = if move_count > LMR_FULL_DEPTH_MOVES
-                && depth >= LMR_REDUCTION_LIMIT
+                && depth >= tp!(LMR_MIN_DEPTH)
                 && !is_tactical
                 && !in_check
                 && !board.is_in_check() // Don't reduce moves that give check
@@ -1421,7 +1420,7 @@ impl SearchEngine {
                 };
 
                 // If even capturing the piece can't improve alpha, skip.
-                if stand_pat + captured_value + promotion_gain + 200 < alpha {
+                if stand_pat + captured_value + promotion_gain + tp!(QS_DELTA_MARGIN) < alpha {
                     continue;
                 }
 
@@ -1476,7 +1475,7 @@ impl SearchEngine {
         self.played[ply as usize] = None;
 
         // Search with reduced depth.
-        let reduction = NULL_MOVE_REDUCTION + depth / 6;
+        let reduction = tp!(NULL_MOVE_REDUCTION) + depth / tp!(NULL_MOVE_DEPTH_DIV);
         let score = -self.negamax(
             board,
             depth - 1 - reduction,
@@ -1505,7 +1504,7 @@ impl SearchEngine {
 
     /// ProbCut: try the captures with a reduced null-window search at `beta + margin`.
     fn probcut(&mut self, board: &mut Board, depth: i32, beta: i32, ply: u8) -> Option<i32> {
-        let pc_beta = beta + PROBCUT_MARGIN;
+        let pc_beta = beta + tp!(PROBCUT_MARGIN);
         let hash = board.position_hash();
         // Copy the captures: the per-ply buffer is reused by deeper nodes only at deeper plies,
         // but a local copy keeps the borrow of self free for the recursive calls.
@@ -1576,7 +1575,7 @@ impl SearchEngine {
         // to the table range; legal move counts never exceed 218).
         let d = depth.clamp(0, 128) as usize;
         let m = move_count.min(255);
-        LMR_TABLE[d][m]
+        lmr_lookup(d, m)
     }
 
     /// Futility pruning margin.
@@ -1584,7 +1583,7 @@ impl SearchEngine {
     /// If the static eval plus a margin can't beat alpha,
     /// we can skip searching this move.
     fn futility_margin(&self, depth: i32) -> i32 {
-        FUTILITY_MARGIN_BASE * depth
+        tp!(FUTILITY_MARGIN_BASE) * depth
     }
 
     /// Check if a move is tactical (capture, promotion, check).
@@ -1929,7 +1928,7 @@ mod tests {
                 let d = depth.clamp(0, 128) as usize;
                 let m = move_count.min(255);
                 assert_eq!(
-                    LMR_TABLE[d][m],
+                    lmr_lookup(d, m),
                     reference(depth, move_count),
                     "LMR mismatch at depth={} moves={}",
                     depth,
