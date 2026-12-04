@@ -274,7 +274,7 @@ mod tests {
 
         let score = table.get(Color::White, &mv);
         assert!(score > 0, "Score should be positive after cutoff: {}", score);
-        assert_eq!(score, 25); // depth * depth = 5 * 5 = 25
+        assert_eq!(score, history_bonus(5)); // HISTORY_BONUS_MUL * 5 * 5 / 32
     }
 
     #[test]

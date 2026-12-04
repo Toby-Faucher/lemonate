@@ -1,0 +1,125 @@
+diff --git a/src/search/history.rs b/src/search/history.rs
+index 8946ac9..f354499 100644
+--- a/src/search/history.rs
++++ b/src/search/history.rs
+@@ -274,7 +274,7 @@ mod tests {
+ 
+         let score = table.get(Color::White, &mv);
+         assert!(score > 0, "Score should be positive after cutoff: {}", score);
+-        assert_eq!(score, 25); // depth * depth = 5 * 5 = 25
++        assert_eq!(score, history_bonus(5)); // HISTORY_BONUS_MUL * 5 * 5 / 32
+     }
+ 
+     #[test]
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 989bc71..a5cfc9e 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1915,11 +1915,12 @@ mod tests {
+ 
+     #[test]
+     fn test_lmr_table_matches_formula() {
+-        // Reference: the original floating-point formula.
++        // Reference: the floating-point formula at the current LMR_BASE / LMR_DIVISOR.
+         fn reference(depth: i32, move_count: usize) -> i32 {
+             let ln_depth = (depth as f64).ln();
+             let ln_move_count = (move_count as f64).ln();
+-            let reduction = (ln_depth * ln_move_count / 2.0) as i32;
++            let divisor = params::LMR_DIVISOR as f64 / 100.0;
++            let reduction = (ln_depth * ln_move_count / divisor + params::LMR_BASE as f64 / 100.0) as i32;
+             reduction.min(depth - 1).max(1)
+         }
+ 
+diff --git a/src/search/params.rs b/src/search/params.rs
+index 781cb0d..9b80ddb 100644
+--- a/src/search/params.rs
++++ b/src/search/params.rs
+@@ -58,23 +58,23 @@ macro_rules! tunables {
+ 
+ tunables! {
+     /// LMR: constant term of the reduction, in hundredths of a ply.
+-    LMR_BASE = 0, -100, 150, 10.0;
++    LMR_BASE = 11, -100, 150, 10.0;
+     /// LMR: the reduction is `ln(depth) * ln(moves) / (LMR_DIVISOR / 100)`.
+-    LMR_DIVISOR = 200, 120, 400, 15.0;
++    LMR_DIVISOR = 163, 120, 400, 15.0;
+     /// LMR: shallowest depth at which late moves are reduced.
+-    LMR_MIN_DEPTH = 3, 1, 6, 0.5;
++    LMR_MIN_DEPTH = 2, 1, 6, 0.5;
+     /// Null move: base reduction (plus `depth / NULL_MOVE_DEPTH_DIV`).
+-    NULL_MOVE_REDUCTION = 2, 1, 5, 0.5;
++    NULL_MOVE_REDUCTION = 3, 1, 5, 0.5;
+     /// Null move: the reduction grows by one ply every this many plies of depth.
+-    NULL_MOVE_DEPTH_DIV = 6, 3, 12, 0.6;
++    NULL_MOVE_DEPTH_DIV = 5, 3, 12, 0.6;
+     /// Reverse futility: margin per ply of depth.
+-    REVERSE_FUTILITY_MARGIN = 100, 40, 200, 8.0;
++    REVERSE_FUTILITY_MARGIN = 87, 40, 200, 8.0;
+     /// Reverse futility: margin removed when the static eval is improving.
+-    RFP_IMPROVING_MARGIN = 50, 0, 120, 6.0;
++    RFP_IMPROVING_MARGIN = 52, 0, 120, 6.0;
+     /// Reverse futility: deepest node where it applies.
+     REVERSE_FUTILITY_MAX_DEPTH = 6, 3, 10, 0.5;
+     /// Futility: margin per ply of depth.
+-    FUTILITY_MARGIN_BASE = 150, 50, 300, 10.0;
++    FUTILITY_MARGIN_BASE = 149, 50, 300, 10.0;
+     /// Futility: deepest node where quiet moves are pruned.
+     FUTILITY_MAX_DEPTH = 3, 1, 6, 0.5;
+     /// Late move pruning: quiet moves tried before the rest are skipped is `LMP_BASE + depth^2`.
+@@ -82,21 +82,21 @@ tunables! {
+     /// Late move pruning: deepest node where it applies.
+     LMP_MAX_DEPTH = 4, 2, 8, 0.5;
+     /// SEE pruning: a capture is skipped when its exchange value is below `-margin * depth`.
+-    SEE_PRUNE_MARGIN = 75, 30, 150, 6.0;
++    SEE_PRUNE_MARGIN = 71, 30, 150, 6.0;
+     /// Aspiration window: initial half-width in centipawns.
+-    ASPIRATION_WINDOW = 50, 10, 120, 4.0;
++    ASPIRATION_WINDOW = 46, 10, 120, 4.0;
+     /// ProbCut: how far above beta the reduced capture search must score to cut.
+-    PROBCUT_MARGIN = 200, 100, 350, 12.0;
++    PROBCUT_MARGIN = 211, 100, 350, 12.0;
+     /// Singular extensions: verification beta is `hash score - margin * depth / 16`.
+     SINGULAR_BETA_MARGIN = 32, 8, 80, 3.0;
+     /// Singular extensions: extend twice when the alternatives fail this far below that beta.
+     DOUBLE_EXT_MARGIN = 20, 0, 60, 3.0;
+     /// History: bonus for the cutoff move is `mul * depth^2 / 32`.
+-    HISTORY_BONUS_MUL = 32, 8, 96, 3.0;
++    HISTORY_BONUS_MUL = 29, 8, 96, 3.0;
+     /// History: penalty for quiets tried before the cutoff is `mul * depth^2 / 32`.
+-    HISTORY_MALUS_MUL = 32, 8, 96, 3.0;
++    HISTORY_MALUS_MUL = 31, 8, 96, 3.0;
+     /// Quiescence delta pruning: slack added to the captured piece's value.
+-    QS_DELTA_MARGIN = 200, 50, 400, 12.0;
++    QS_DELTA_MARGIN = 230, 50, 400, 12.0;
+ }
+ 
+ /// Read a tunable: the const in a normal build, the live UCI value in a tune build.
+@@ -118,7 +118,7 @@ macro_rules! tp {
+ pub(crate) use tp;
+ 
+ /// LMR reduction for one (depth, move count) cell, from the base and divisor in hundredths.
+-/// With the defaults (0, 200) it is bit for bit the original `ln(d) * ln(m) / 2.0` formula:
++/// With base 0 and divisor 200 (the pre-SPSA values) it is bit for bit the original `ln(d) * ln(m) / 2.0` formula:
+ /// adding `0.0` changes nothing but the sign of a zero, which truncates to 0 either way.
+ pub fn lmr_cell(depth: usize, move_count: usize, base: i32, divisor: i32) -> i32 {
+     let ln_depth = (depth as f64).ln();
+@@ -184,16 +184,16 @@ mod tests {
+     fn spsa_lines_have_the_openbench_shape() {
+         let text = spsa_lines();
+         assert_eq!(text.lines().count(), SPECS.len());
+-        assert!(text.lines().any(|l| l == "LMR_DIVISOR, int, 200.0, 120.0, 400.0, 15, 0.002"), "{text}");
++        assert!(text.lines().any(|l| l == "LMR_DIVISOR, int, 163.0, 120.0, 400.0, 15, 0.002"), "{text}");
+     }
+ 
+     #[test]
+-    fn lmr_cell_at_the_defaults_is_the_original_formula() {
++    fn lmr_cell_at_base_0_divisor_200_is_the_original_formula() {
+         for depth in 0..129usize {
+             for move_count in 0..256usize {
+                 let original = ((depth as f64).ln() * (move_count as f64).ln() / 2.0) as i32;
+                 let original = original.min(depth as i32 - 1).max(1);
+-                assert_eq!(lmr_cell(depth, move_count, LMR_BASE, LMR_DIVISOR), original, "d={depth} m={move_count}");
++                assert_eq!(lmr_cell(depth, move_count, 0, 200), original, "d={depth} m={move_count}");
+             }
+         }
+     }

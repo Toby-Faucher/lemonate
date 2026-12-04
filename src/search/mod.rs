@@ -1915,11 +1915,12 @@ mod tests {
 
     #[test]
     fn test_lmr_table_matches_formula() {
-        // Reference: the original floating-point formula.
+        // Reference: the floating-point formula at the current LMR_BASE / LMR_DIVISOR.
         fn reference(depth: i32, move_count: usize) -> i32 {
             let ln_depth = (depth as f64).ln();
             let ln_move_count = (move_count as f64).ln();
-            let reduction = (ln_depth * ln_move_count / 2.0) as i32;
+            let divisor = params::LMR_DIVISOR as f64 / 100.0;
+            let reduction = (ln_depth * ln_move_count / divisor + params::LMR_BASE as f64 / 100.0) as i32;
             reduction.min(depth - 1).max(1)
         }
 
