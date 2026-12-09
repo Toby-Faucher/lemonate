@@ -117,7 +117,7 @@ fn bench_book(c: &mut Criterion) {
     });
     c.bench_function("book_load/sorted_1M", |b| {
         b.iter_batched(
-            || BookManager::new(),
+            BookManager::new,
             |mut m| {
                 m.load(black_box(&sorted)).unwrap();
                 black_box(m.len())
@@ -127,7 +127,7 @@ fn bench_book(c: &mut Criterion) {
     });
     c.bench_function("book_load/unsorted_1M", |b| {
         b.iter_batched(
-            || BookManager::new(),
+            BookManager::new,
             |mut m| {
                 m.load(black_box(&unsorted)).unwrap();
                 black_box(m.len())
