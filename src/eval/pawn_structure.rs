@@ -982,4 +982,33 @@ mod tests {
             assert_eq!(table.terms(wp, bp, || unreachable!("must hit")), expected, "{fen}");
         }
     }
+
+    /// Golden `(mg, eg)` terms for arbitrary (even illegal) pawn pairs,
+    /// captured from the pre-bitboard-parallel implementation. Guards the
+    /// edge files/ranks the FEN cases rarely reach.
+    #[test]
+    fn random_pawn_pair_terms_unchanged() {
+        const CASES: [(u64, u64, i32, i32); 12] = [
+            (0x000e007e002c00b7, 0xd000d4003e008100, 185, 370),
+            (0x4274080321144880, 0x2083300004800210, 50, 65),
+            (0x00280248202800c0, 0x82804c0040010803, 0, 75),
+            (0x00ae005f00c200b3, 0xfe00e400d2000b00, -20, -40),
+            (0x01080108104a8040, 0x0000008100054800, 0, -40),
+            (0x8104c04986180490, 0x5000003409404229, -20, -40),
+            (0x00422e00032a8b88, 0x0a38100540904444, 70, 145),
+            (0x203004c060029803, 0x0181010800814050, 270, 455),
+            (0x160c844000004026, 0x0120002140008510, 300, 515),
+            (0x19900004dc32c0c0, 0x8006920a00401201, -105, -220),
+            (0x0001400531088453, 0x504005020001088c, 100, 200),
+            (0x8088c80a98404200, 0x62040060070c8504, -320, -595),
+        ];
+        let eval = PawnStructureEval::new();
+        for (w, b, mg, eg) in CASES {
+            assert_eq!(
+                eval.terms(Bitboard(w), Bitboard(b), &super::super::EvalWeights::DEFAULT),
+                (mg, eg),
+                "white={w:016x} black={b:016x}"
+            );
+        }
+    }
 }
