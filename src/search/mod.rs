@@ -40,7 +40,7 @@ pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{is_good_capture, see, order_captures_into, MoveOrderer, ScoredMove, MAX_MOVES};
 pub use smp::{parallel_search, MAX_THREADS};
 pub use time_manager::{
-    InfoSink, Ponder, SearchLimits, TimeControl, TimeManager, SHARED_NODE_BATCH,
+    InfoEvent, InfoSink, Ponder, ScoreBound, SearchLimits, TimeControl, TimeManager, SHARED_NODE_BATCH,
 };
 pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTable};
 
@@ -113,6 +113,9 @@ pub(crate) fn rebuild_lmr_table() {
         }
     }
 }
+
+/// Search time after which `currmove` and aspiration-bound `info` lines are reported.
+const INFO_EXTRAS_MS: u128 = 3000;
 
 /// LMR table entry (`d` <= 128, `m` <= 255).
 #[inline]
@@ -283,6 +286,9 @@ pub struct SearchEngine {
     path_root: usize,
     /// Where completed iterations are reported (UCI `info` stream), if anywhere.
     info_sink: Option<InfoSink>,
+    /// `currmove` and aspiration-bound lines are reported only once the search has run this
+    /// long, so short searches print one line per iteration as before.
+    info_extras_ms: u128,
     /// Static eval at each ply of the line being searched (`NO_EVAL` when in check), used to
     /// tell whether the side to move is improving on its position two plies ago.
     eval_stack: [i32; PV_SIZE + 2],
@@ -314,6 +320,7 @@ impl SearchEngine {
             path: Vec::new(),
             path_root: 0,
             info_sink: None,
+            info_extras_ms: INFO_EXTRAS_MS,
             eval_stack: [NO_EVAL; PV_SIZE + 2],
             multipv: 1,
             double_exts: [0; PV_SIZE + 2],
@@ -733,6 +740,10 @@ impl SearchEngine {
             }
 
             let full_window = alpha <= -INFINITY && beta >= INFINITY;
+            if !full_window && (score <= alpha || score >= beta) {
+                let bound = if score >= beta { ScoreBound::Lower } else { ScoreBound::Upper };
+                self.report_bound(depth, score, bound);
+            }
             if score <= alpha && !full_window {
                 // Fail low - pull beta toward alpha and widen alpha.
                 beta = (alpha + beta) / 2;
@@ -764,6 +775,47 @@ impl SearchEngine {
                     beta = INFINITY;
                 }
             }
+        }
+    }
+
+    /// Whether `currmove` and bound lines are due: a sink is listening and the search has run
+    /// [`INFO_EXTRAS_MS`]. Reads the clock, so it is called only at the root.
+    fn info_extras_due(&self) -> bool {
+        self.info_sink.is_some() && self.time_manager.elapsed_ms() >= self.info_extras_ms
+    }
+
+    /// Report the root move about to be searched (`currmove`), once the extras are due.
+    /// Out of line and cold: it runs only at the root, and keeping it out of `negamax`'s
+    /// move loop keeps that loop's code as it was.
+    #[cold]
+    #[inline(never)]
+    fn report_currmove(&self, mv: Move, number: usize) {
+        if !self.info_extras_due() {
+            return;
+        }
+        if let Some(sink) = &self.info_sink {
+            sink.emit_event(InfoEvent::CurrMove { depth: self.stats.depth, mv, number });
+        }
+    }
+
+    /// Report a root search that failed outside its aspiration window (`score ... lowerbound`
+    /// or `upperbound`), with the line the failed search left in the PV table.
+    #[cold]
+    #[inline(never)]
+    fn report_bound(&mut self, depth: u8, score: i32, bound: ScoreBound) {
+        if !self.info_extras_due() {
+            return;
+        }
+        let mut result = SearchResult {
+            score,
+            depth,
+            pv: self.pv[0][..self.pv_len[0] as usize].to_vec(),
+            stats: self.stats.clone(),
+            ..SearchResult::default()
+        };
+        result.stats.hashfull = self.tt_hashfull();
+        if let Some(sink) = &self.info_sink {
+            sink.emit_event(InfoEvent::Bound(&result, bound));
         }
     }
 
@@ -1102,6 +1154,9 @@ impl SearchEngine {
             }
 
             move_count += 1;
+            if ply == 0 {
+                self.report_currmove(mv, move_count);
+            }
             let is_capture = mv.captured.is_some();
             let is_tactical = self.is_tactical(&mv);
 
@@ -2335,5 +2390,53 @@ mod tests {
         assert_eq!(r.score, 0, "should take the draw, got {}", r.score);
         let mv = r.best_move.unwrap();
         assert_eq!((mv.from.file(), mv.from.rank(), mv.to.file(), mv.to.rank()), (7, 0, 7, 1));
+    }
+
+    /// Events a search reports, recorded by a test sink.
+    fn record_events(engine: &mut SearchEngine, board: &Board, depth: u8) -> Vec<String> {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let sink = InfoSink::with_events(move |event| {
+            let text = match event {
+                InfoEvent::Iteration(r) => format!("iter {}", r.depth),
+                InfoEvent::Bound(r, b) => format!("bound {} {:?}", r.depth, b),
+                InfoEvent::CurrMove { depth, number, .. } => format!("currmove {depth} {number}"),
+            };
+            sink_events.lock().unwrap().push(text);
+        });
+        engine.search(board, SearchLimits::depth(depth).with_info_sink(sink));
+        events.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_short_search_reports_only_iterations() {
+        let board = Board::starting_position();
+        let mut engine = SearchEngine::new();
+        let events = record_events(&mut engine, &board, 6);
+        assert_eq!(events, (1..=6).map(|d| format!("iter {d}")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn past_the_delay_every_root_move_is_reported_in_order() {
+        let board = Board::starting_position();
+        let mut engine = SearchEngine::new();
+        engine.info_extras_ms = 0;
+        let events = record_events(&mut engine, &board, 3);
+        // Depth 1 searches every root move once: currmove 1 1 .. 1 20, then the iteration.
+        let first: Vec<String> = events.iter().take_while(|e| !e.starts_with("iter")).cloned().collect();
+        assert_eq!(first, (1..=20).map(|n| format!("currmove 1 {n}")).collect::<Vec<_>>());
+        assert_eq!(events.iter().filter(|e| e.starts_with("iter")).count(), 3);
+    }
+
+    #[test]
+    fn the_extra_lines_do_not_change_the_search() {
+        let board = Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4").unwrap();
+        let mut quiet = SearchEngine::new();
+        let a = quiet.search(&board, SearchLimits::depth(9));
+        let mut chatty = SearchEngine::new();
+        chatty.info_extras_ms = 0;
+        let sink = InfoSink::with_events(|_| {});
+        let b = chatty.search(&board, SearchLimits::depth(9).with_info_sink(sink));
+        assert_eq!((a.stats.nodes, a.best_move, a.score), (b.stats.nodes, b.best_move, b.score));
     }
 }

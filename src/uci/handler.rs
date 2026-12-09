@@ -9,12 +9,12 @@
 use crate::board::{Board, Move, MoveType};
 use crate::book::BookManager;
 use crate::search::{
-    parallel_search, InfoSink, Ponder, SearchEngine, SearchLimits, SearchResult, SharedTT, MAX_DEPTH,
+    parallel_search, InfoEvent, InfoSink, Ponder, SearchEngine, SearchLimits, SearchResult, SharedTT, MAX_DEPTH,
 };
 use crate::types::Color;
 
 use super::protocol::{
-    clamp_hash_mb, clamp_overhead_ms, format_bestmove, format_final_info, format_info, format_uci_id, parse_command,
+    clamp_hash_mb, clamp_overhead_ms, format_bestmove, format_bound_info, format_currmove, format_final_info, format_info, format_uci_id, parse_command,
     parse_uci_move, resolve_uci_move, StreamedInfo,
     GoParams, UciCommand, HASH_DEFAULT_MB, MULTIPV_MAX, OVERHEAD_DEFAULT_MS,
 };
@@ -589,12 +589,19 @@ impl UciEngine {
         let started = Instant::now();
         let streamed = Arc::new(Mutex::new(None::<StreamedInfo>));
         let sink_streamed = Arc::clone(&streamed);
-        limits = limits.with_info_sink(InfoSink::new(move |result: &SearchResult| {
-            let line = format_info(result, started.elapsed().as_millis());
+        limits = limits.with_info_sink(InfoSink::with_events(move |event: InfoEvent<'_>| {
+            let elapsed_ms = started.elapsed().as_millis();
+            let line = match event {
+                InfoEvent::Iteration(result) => {
+                    *sink_streamed.lock().unwrap_or_else(|e| e.into_inner()) = Some(StreamedInfo::of(result));
+                    format_info(result, elapsed_ms)
+                }
+                InfoEvent::Bound(result, bound) => format_bound_info(result, elapsed_ms, bound),
+                InfoEvent::CurrMove { depth, mv, number } => format_currmove(depth, &mv, number),
+            };
             let mut out = io::stdout().lock();
             let _ = writeln!(out, "{}", line);
             let _ = out.flush();
-            *sink_streamed.lock().unwrap_or_else(|e| e.into_inner()) = Some(StreamedInfo::of(result));
         }));
 
         // Resolve UCI searchmoves strings to legal moves now; the engine

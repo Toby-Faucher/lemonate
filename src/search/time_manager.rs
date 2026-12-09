@@ -18,17 +18,52 @@ use crate::board::Move;
 
 use super::SearchResult;
 
-/// Receives the result of every completed iterative-deepening iteration (UCI `info` stream).
+/// Which side of an aspiration window a root search failed on (UCI `score ... lowerbound` /
+/// `upperbound`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScoreBound {
+    /// Fail high: the true score is at least this.
+    Lower,
+    /// Fail low: the true score is at most this.
+    Upper,
+}
+
+/// What the search reports while it runs (UCI `info` stream).
+#[derive(Clone, Copy, Debug)]
+pub enum InfoEvent<'a> {
+    /// A completed iterative-deepening iteration.
+    Iteration(&'a SearchResult),
+    /// A root search that failed outside its aspiration window and is searched again.
+    Bound(&'a SearchResult, ScoreBound),
+    /// The root move now being searched (1-based `number` in this iteration's order).
+    CurrMove { depth: u8, mv: Move, number: usize },
+}
+
+/// Receives the search's [`InfoEvent`]s (UCI `info` stream).
 #[derive(Clone)]
-pub struct InfoSink(Arc<dyn Fn(&SearchResult) + Send + Sync>);
+pub struct InfoSink(Arc<dyn Fn(InfoEvent<'_>) + Send + Sync>);
 
 impl InfoSink {
+    /// A sink for completed iterations only; the other events are dropped.
     pub fn new(f: impl Fn(&SearchResult) + Send + Sync + 'static) -> Self {
+        Self::with_events(move |event| {
+            if let InfoEvent::Iteration(result) = event {
+                f(result)
+            }
+        })
+    }
+
+    /// A sink for every [`InfoEvent`].
+    pub fn with_events(f: impl Fn(InfoEvent<'_>) + Send + Sync + 'static) -> Self {
         Self(Arc::new(f))
     }
 
     pub fn emit(&self, result: &SearchResult) {
-        (self.0)(result)
+        (self.0)(InfoEvent::Iteration(result))
+    }
+
+    pub fn emit_event(&self, event: InfoEvent<'_>) {
+        (self.0)(event)
     }
 }
 
