@@ -1,0 +1,290 @@
+diff --git a/research/experiments/0077-fifty-move-scale/hypothesis.md b/research/experiments/0077-fifty-move-scale/hypothesis.md
+new file mode 100644
+index 0000000..044efa8
+--- /dev/null
++++ b/research/experiments/0077-fifty-move-scale/hypothesis.md
+@@ -0,0 +1,19 @@
++# Fifty-move scaling of the static eval
++
++Scale the eval used for pruning and stand pat toward zero as the halfmove clock rises:
++`eval = raw * (FIFTY_SCALE_BASE - halfmove) / FIFTY_SCALE_BASE` with
++`FIFTY_SCALE_BASE = 200` (halved at halfmove 100, unchanged at 0), added as a tunable row
++in `src/search/params.rs` so SPSA can tune it. The transposition table keeps storing the
++raw NNUE eval; the scaling is applied after the eval is read, whether it came from a TT
++entry or a fresh NNUE evaluation, in negamax's static eval and in quiescence's stand pat
++(and in the max-depth leaf returns that use the static eval directly). Mate scores and
++the drawn-material 0 are untouched.
++
++Why: nothing currently pulls the eval toward a draw as the 50-move counter grows, so the
++engine can shuffle in won-looking but unprogressive positions instead of pressing for
++progress (or preferring a genuinely better line at a low halfmove clock). Related to
++issue #51 (endgame/draw scaling). Scaling is the common cheap remedy: positions that are
++many plies from a pawn move or capture are closer to a drawn 50-move claim, so their
++raw advantage is worth less.
++
++Bounds: [0, 5], logistic Elo, pentanomial.
+diff --git a/research/experiments/0077-fifty-move-scale/trace.md b/research/experiments/0077-fifty-move-scale/trace.md
+new file mode 100644
+index 0000000..c28efe3
+--- /dev/null
++++ b/research/experiments/0077-fifty-move-scale/trace.md
+@@ -0,0 +1,76 @@
++# Fifty-move scaling of the static eval
++
++## Summary
++
++Pull the eval toward zero as the halfmove clock rises
++(`eval = raw * (FIFTY_SCALE_BASE - halfmove) / FIFTY_SCALE_BASE`,
++`FIFTY_SCALE_BASE = 200`, tunable in `src/search/params.rs`), applied to the
++static eval in negamax and the stand-pat eval in quiescence after the raw eval
++is read, so the TT keeps storing the raw NNUE eval. Expected to help by not
++shuffling in won-looking but unprogressive positions as the 50-move counter
++grows (issue #51).
++
++## Tried
++
++- Wrote `hypothesis.md` and committed it before editing code.
++- Added `FIFTY_SCALE_BASE = 200, 100, 400, 20.0;` to `src/search/params.rs`
++  (SPSA bounds are the tunable range; `c_end` 20).
++- Added `scale_eval_for_halfmove(raw, halfmove, base)` in
++  `src/search/mod.rs`: factor `(base - halfmove)` clamped to `[0, base]`
++  (at/past the base the eval is 0, never sign-flipped; a non-positive base,
++  unreachable through the SPSA bounds, returns the raw eval), product computed
++  in `i64` so it cannot overflow, result fits `i32` because its magnitude
++  never exceeds the raw eval's.
++- Negamax: split the reused/fresh eval into `raw_eval` (what the TT stores)
++  and `static_eval` (scaled, used for improving, reverse futility, null-move
++  and futility decisions). The max-ply leaf return uses the scaled eval.
++- Quiescence: same split for `raw_stand_pat` vs the scaled `stand_pat` (used
++  for the beta cutoff, alpha update and delta pruning); the TT store in
++  quiescence passes the raw eval. The max-ply quiescence return uses the
++  scaled eval.
++- Mate scores and the drawn-material 0 are untouched: scaling is only applied
++  to the non-check static/stand-pat eval, and 0 scales to 0.
++- Unit tests: halfmove 0 returns the raw eval exactly (both signs) and
++  halfmove 100 with base 200 halves it; a board-level test through
++  `scaled_static_eval`; a search at halfmove 80 (scaled is 60% of raw) whose
++  root TT entry still reports the raw eval via `static_eval()`.
++- Verification: `cargo test --release` passes (299 lib tests, 0 failed);
++  `cargo build --release --features tune` builds, and the tune build's `spsa`
++  output carries the new row
++  (`FIFTY_SCALE_BASE, int, 200.0, 100.0, 400.0, 20, 0.002`).
++- Bench (`printf 'bench\nquit\n' | ./target/release/lemonate`): origin/main
++  388828 nodes, this branch 349281 nodes (-10.2%), deterministic across
++  repeats on both. The bench FENs start at halfmove 0-4, but the clock grows
++  by a ply on every quiet move inside the search, so the scaling factor
++  shrinks steadily along quiet lines and changes the pruning/stand-pat
++  thresholds from the early plies onward; that, not the root clock, is what
++  moves the node count. No timing runs were made (machine loaded).
++
++## Dropped
++
++- Scaling inside `SearchEngine::static_eval` itself: that value is what gets
++  stored in the TT, and the same hash can be reached with a different
++  halfmove clock, so a stored scaled eval would be wrong for the next visit.
++  Scaling is therefore applied after each read (TT or fresh NNUE), with the
++  two max-depth leaf returns scaled directly.
++- Using the unclamped `(base - halfmove)` factor: for a clock at or past the
++  base it would flip the eval's sign. In negamax the 50-move draw at 100
++  mostly masks this, but the root and quiescence have no such guard, so the
++  factor is clamped to `[0, base]`.
++- Pure `i32` multiplication: the `i64` intermediate keeps
++  `raw * factor / base` overflow-proof for any `i32` raw eval while the
++  result still fits `i32`.
++
++## Surprises
++
++- The bench node count moved a lot (-10.2%) despite the bench positions
++  starting near halfmove 0: the in-search growth of the clock along quiet
++  lines dominates.
++- Calling `static_eval` on a fresh `SearchEngine` in a unit test panics
++  inside the NNUE stack (no accumulator seeded); tests must call
++  `engine.nnue.reset(&board)` first, as `search` does. The new tests do.
++- `cargo build --release` immediately after a `--features tune` build did
++  not rebuild (the tune binary stayed in place, still showing the
++  `FIFTY_SCALE_BASE` UCI option); touching the search sources forced the
++  normal build, whose bench count matched the tune build's exactly (same
++  defaults), confirming the node count is feature-independent.
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 02e1547..625d580 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -138,6 +138,20 @@ static NO_CONTINUATION: history::PieceToScores = [0; 12 * 64];
+ /// Marks a ply whose static eval is unusable (side to move in check).
+ const NO_EVAL: i32 = i32::MIN;
+ 
++/// Fifty-move scaling: pull a raw eval toward zero as the halfmove clock rises,
++/// `raw * (base - halfmove) / base`. The factor is clamped to `[0, base]` so a
++/// clock at or past `base` scores 0 rather than flipping sign. The product is
++/// computed in `i64` so it cannot overflow `i32`; the result's magnitude never
++/// exceeds the raw eval's, so it always fits back in `i32`.
++#[inline]
++fn scale_eval_for_halfmove(raw: i32, halfmove: i32, base: i32) -> i32 {
++    if base <= 0 {
++        return raw;
++    }
++    let factor = (base - halfmove).clamp(0, base);
++    (i64::from(raw) * i64::from(factor) / i64::from(base)) as i32
++}
++
+ /// SEE pruning: deepest node at which losing captures are skipped.
+ pub const SEE_PRUNE_MAX_DEPTH: i32 = 5;
+ 
+@@ -825,7 +839,7 @@ impl SearchEngine {
+ 
+         // Check for maximum ply.
+         if ply >= MAX_DEPTH {
+-            return self.static_eval(board);
++            return self.scaled_static_eval(board);
+         }
+ 
+         let hash = board.position_hash();
+@@ -897,16 +911,23 @@ impl SearchEngine {
+ 
+         // Static evaluation for pruning decisions. Every use is guarded by `!in_check`, so it is
+         // not computed in check (`NO_EVAL`), and an eval stored with the TT entry is reused.
++        // The TT stores the raw eval: the same hash can be reached with a different halfmove
++        // clock, so the fifty-move scaling is applied only to the value used here.
+         let in_check = board.is_in_check();
+-        let static_eval = if in_check {
++        let raw_eval = if in_check {
+             NO_EVAL
+         } else {
+             hash_entry
+                 .and_then(|e| e.static_eval())
+                 .unwrap_or_else(|| self.static_eval(board))
+         };
++        let static_eval = if in_check {
++            NO_EVAL
++        } else {
++            self.scale_for_board(board, raw_eval)
++        };
+         // Stored with this node's TT entry so the next visit can skip the evaluation.
+-        let tt_eval = (!in_check).then_some(static_eval);
++        let tt_eval = (!in_check).then_some(raw_eval);
+ 
+         // Improving: the static eval is higher than it was two plies ago, so this side is
+         // doing better than the line suggested. Pruning can be a little bolder when it is
+@@ -1319,7 +1340,7 @@ impl SearchEngine {
+ 
+         // Prevent ply overflow and limit quiescence depth.
+         if ply >= MAX_DEPTH {
+-            return self.static_eval(board);
++            return self.scaled_static_eval(board);
+         }
+ 
+         // Check for time limit periodically.
+@@ -1342,14 +1363,20 @@ impl SearchEngine {
+         // stand pat and every use below is guarded, so the eval is skipped; an eval stored
+         // with the TT entry is reused.
+         let in_check = board.is_in_check();
+-        let stand_pat = if in_check {
++        let raw_stand_pat = if in_check {
+             -INFINITY
+         } else {
+             tt_entry
+                 .and_then(|e| e.static_eval())
+                 .unwrap_or_else(|| self.static_eval(board))
+         };
+-        let tt_eval = (!in_check).then_some(stand_pat);
++        // As in negamax: the TT keeps the raw eval, stand pat uses the scaled one.
++        let stand_pat = if in_check {
++            -INFINITY
++        } else {
++            self.scale_for_board(board, raw_stand_pat)
++        };
++        let tt_eval = (!in_check).then_some(raw_stand_pat);
+ 
+         if !in_check {
+             if stand_pat >= beta {
+@@ -1703,6 +1730,20 @@ impl SearchEngine {
+         self.nnue.evaluate(board)
+     }
+ 
++    /// Scale a raw eval for `board`'s halfmove clock (see [`scale_eval_for_halfmove`]).
++    #[inline]
++    fn scale_for_board(&self, board: &Board, raw: i32) -> i32 {
++        scale_eval_for_halfmove(raw, board.halfmove_clock() as i32, tp!(FIFTY_SCALE_BASE))
++    }
++
++    /// The raw static eval with fifty-move scaling applied, for return values that are
++    /// never stored in the TT (the max-depth leaves).
++    #[inline]
++    fn scaled_static_eval(&mut self, board: &Board) -> i32 {
++        let raw = self.static_eval(board);
++        self.scale_for_board(board, raw)
++    }
++
+     /// Seed the repetition path with the game history since the last irreversible move.
+     fn seed_path(&mut self, board: &Board) {
+         let history = board.game_history_hashes();
+@@ -2320,4 +2361,56 @@ mod tests {
+         let mv = r.best_move.unwrap();
+         assert_eq!((mv.from.file(), mv.from.rank(), mv.to.file(), mv.to.rank()), (7, 0, 7, 1));
+     }
++
++    #[test]
++    fn fifty_move_scaling_at_zero_and_hundred() {
++        // Halfmove 0 leaves the raw eval exactly unchanged, for either sign.
++        assert_eq!(scale_eval_for_halfmove(251, 0, 200), 251);
++        assert_eq!(scale_eval_for_halfmove(-251, 0, 200), -251);
++        assert_eq!(scale_eval_for_halfmove(0, 0, 200), 0);
++        // Halfmove 100 with base 200 halves it (truncating toward zero).
++        assert_eq!(scale_eval_for_halfmove(250, 100, 200), 125);
++        assert_eq!(scale_eval_for_halfmove(-250, 100, 200), -125);
++        assert_eq!(scale_eval_for_halfmove(251, 100, 200), 125);
++        assert_eq!(scale_eval_for_halfmove(-251, 100, 200), -125);
++        // At or past the base the eval is drawn out to 0, never sign-flipped.
++        assert_eq!(scale_eval_for_halfmove(250, 200, 200), 0);
++        assert_eq!(scale_eval_for_halfmove(-250, 300, 200), 0);
++    }
++
++    #[test]
++    fn scaled_static_eval_uses_the_board_halfmove_clock() {
++        let mut engine = SearchEngine::new();
++        let base = "4k3/8/8/8/8/8/8/4K2Q w - - {} 1";
++        let at_zero = Board::from_fen(&base.replace("{}", "0")).unwrap();
++        engine.nnue.reset(&at_zero);
++        let raw = engine.static_eval(&at_zero);
++        assert!(raw.abs() > 10, "queen up should not evaluate near zero, got {raw}");
++        assert_eq!(engine.scaled_static_eval(&at_zero), raw);
++        let at_hundred = Board::from_fen(&base.replace("{}", "100")).unwrap();
++        engine.nnue.reset(&at_hundred);
++        assert_eq!(
++            engine.scaled_static_eval(&at_hundred),
++            scale_eval_for_halfmove(raw, 100, params::FIFTY_SCALE_BASE)
++        );
++        // The raw eval itself does not depend on the clock.
++        assert_eq!(engine.static_eval(&at_hundred), raw);
++    }
++
++    #[test]
++    fn tt_stores_the_raw_eval_not_the_scaled_one() {
++        // Halfmove 80, base 200: the scaled eval is 60% of the raw, so a stored
++        // scaled value would be visibly different.
++        let board = Board::from_fen("4k3/8/8/8/8/8/8/4K2Q w - - 80 1").unwrap();
++        let mut engine = SearchEngine::new();
++        engine.nnue.reset(&board);
++        let raw = engine.static_eval(&board);
++        let scaled = scale_eval_for_halfmove(raw, 80, params::FIFTY_SCALE_BASE);
++        assert_ne!(raw, scaled, "test position must actually scale, raw {raw}");
++        engine.search(&board, SearchLimits::depth(2));
++        let entry = engine
++            .tt_probe(board.position_hash(), &board)
++            .expect("root position should be in the TT after a search");
++        assert_eq!(entry.static_eval(), Some(raw));
++    }
+ }
+diff --git a/src/search/params.rs b/src/search/params.rs
+index 9b80ddb..923b9e7 100644
+--- a/src/search/params.rs
++++ b/src/search/params.rs
+@@ -97,6 +97,8 @@ tunables! {
+     HISTORY_MALUS_MUL = 31, 8, 96, 3.0;
+     /// Quiescence delta pruning: slack added to the captured piece's value.
+     QS_DELTA_MARGIN = 230, 50, 400, 12.0;
++    /// Fifty-move scaling: the eval is multiplied by `(FIFTY_SCALE_BASE - halfmove) / FIFTY_SCALE_BASE`.
++    FIFTY_SCALE_BASE = 200, 100, 400, 20.0;
+ }
+ 
+ /// Read a tunable: the const in a normal build, the live UCI value in a tune build.
