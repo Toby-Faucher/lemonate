@@ -358,7 +358,7 @@ impl SearchEngine {
         if let Some(shared) = &self.shared {
             shared.probe(hash, board)
         } else {
-            self.tt.probe(hash).copied()
+            self.tt.probe(hash, board)
         }
     }
 
