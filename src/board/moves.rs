@@ -786,10 +786,12 @@ impl Board {
 
         // Single pawn push
         let new_rank = (rank as i8 + direction) as u8;
+        let mut single_empty = false;
         if new_rank < 8 {
             let to = Square::from_coords(file, new_rank);
 
             if !self.all_pieces.is_set(to) {
+                single_empty = true;
                 // Check if this is a promotion
                 if new_rank == promotion_rank {
                     // Generate all 4 promotion moves
@@ -819,16 +821,14 @@ impl Board {
             }
         }
 
-        // Double pawn push from starting position
-        if rank == start_rank {
-            let single_push_rank = (rank as i8 + direction) as u8;
+        // Double pawn push from starting position: the single-push square
+        // is already known empty (checked above) when it is in range, which
+        // it always is from the start rank.
+        if rank == start_rank && single_empty {
             let double_push_rank = (rank as i8 + 2 * direction) as u8;
-
-            let single_push_sq = Square::from_coords(file, single_push_rank);
             let double_push_sq = Square::from_coords(file, double_push_rank);
 
-            // Both squares must be empty
-            if !self.all_pieces.is_set(single_push_sq) && !self.all_pieces.is_set(double_push_sq) {
+            if !self.all_pieces.is_set(double_push_sq) {
                 moves.push(Move {
                     from,
                     to: double_push_sq,
