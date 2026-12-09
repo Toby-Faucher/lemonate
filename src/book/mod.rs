@@ -105,21 +105,17 @@ impl BookManager {
         // big-endian field to native order in place. On a big-endian target
         // the file order already is native order.
         let n = (len / 16) as usize;
-        let mut entries: Vec<BookEntry> = Vec::with_capacity(n);
-        {
-            let spare = entries.spare_capacity_mut();
-            // SAFETY: `spare` holds `n` uninitialised BookEntry slots
-            // (`n * size_of::<BookEntry>() == len` bytes); BookEntry has no
-            // padding (`#[repr(C)]`, 8+2+2+4 = 16 bytes), so reinterpreting
-            // it as bytes covers exactly the allocation. `len` stays 0 until
-            // the read succeeds, so a failed read drops no phantom entries.
-            let bytes: &mut [u8] = unsafe {
-                std::slice::from_raw_parts_mut(spare.as_mut_ptr() as *mut u8, len as usize)
-            };
-            file.read_exact(bytes)?;
-        }
-        // SAFETY: the whole spare capacity was just filled with file bytes.
-        unsafe { entries.set_len(n) };
+        // Zero-filled first: a `&mut [u8]` over uninitialised memory is undefined behaviour,
+        // whatever the reader does with it. The memset is cheap next to the read.
+        let mut entries = vec![BookEntry { key: 0, raw_move: 0, weight: 0, learn: 0 }; n];
+        // SAFETY: the vec holds `n` initialised BookEntry values, `n * 16 == len` bytes, with
+        // no padding (`#[repr(C)]`, 8+2+2+4 = 16 bytes, asserted below), and every bit pattern
+        // is a valid BookEntry (all fields are integers), so viewing them as bytes and writing
+        // any bytes into them is sound.
+        const _: () = assert!(std::mem::size_of::<BookEntry>() == 16);
+        let bytes: &mut [u8] =
+            unsafe { std::slice::from_raw_parts_mut(entries.as_mut_ptr() as *mut u8, len as usize) };
+        file.read_exact(bytes)?;
         #[cfg(target_endian = "little")]
         for e in &mut entries {
             e.key = e.key.swap_bytes();
