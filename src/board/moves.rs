@@ -49,6 +49,18 @@ impl Move {
     }
 }
 
+/// Square whose piece `mv` removes, mirroring `execute_move`: the captured
+/// pawn's square for en passant, the destination for other captures.
+fn capture_square_of(mv: &Move) -> Option<Square> {
+    mv.captured?;
+    Some(if mv.move_type == MoveType::EnPassant {
+        let direction: i8 = if mv.piece.color == Color::White { -1 } else { 1 };
+        Square::from_coords(mv.to.file(), (mv.to.rank() as i8 + direction) as u8)
+    } else {
+        mv.to
+    })
+}
+
 impl Board {
     pub fn is_game_over(&self) -> bool {
         self.generate_legal_moves().is_empty()
@@ -877,6 +889,99 @@ impl Board {
         false
     }
 
+    /// True when playing `mv` (a move by the side to move, as produced by
+    /// move generation for this position) leaves the opponent in check.
+    ///
+    /// This is exactly `make; is_in_check; unmake` without making the move:
+    /// the opponent king is tested against the mover's piece bitboards and
+    /// the occupancy *after* the move. Adjusting both accounts for direct
+    /// checks by the moved (or promoted, or castled-rook) piece, discovered
+    /// checks from vacated squares (including both pawns leaving in en
+    /// passant), and a captured piece ceasing to block a slider.
+    pub fn gives_check(&self, mv: &Move) -> bool {
+        let mover = mv.piece.color;
+        let enemy_king = self.piece_bitboards[mover.opposite() as usize][PieceType::King as usize];
+        if enemy_king.is_empty() {
+            return false;
+        }
+        let king_square = enemy_king.into_iter().next().unwrap();
+
+        // Squares vacated / occupied by castling's rook, if any.
+        let castle_rook = if mv.move_type == MoveType::Castle {
+            Some(match (mover, mv.to.file()) {
+                (Color::White, 6) => (Square::from_coords(7, 0), Square::from_coords(5, 0)),
+                (Color::White, 2) => (Square::from_coords(0, 0), Square::from_coords(3, 0)),
+                (Color::Black, 6) => (Square::from_coords(7, 7), Square::from_coords(5, 7)),
+                (Color::Black, 2) => (Square::from_coords(0, 7), Square::from_coords(3, 7)),
+                _ => return false,
+            })
+        } else {
+            None
+        };
+
+        // Occupancy after the move.
+        let mut occ = self.all_pieces;
+        occ.clear(mv.from);
+        if let Some(capture_square) = capture_square_of(mv) {
+            occ.clear(capture_square);
+        }
+        occ.set(mv.to);
+        if let Some((rook_from, rook_to)) = castle_rook {
+            occ.clear(rook_from);
+            occ.set(rook_to);
+        }
+
+        let final_type = match mv.move_type {
+            MoveType::Promotion(promo_type) => promo_type,
+            _ => mv.piece.piece_type,
+        };
+        // The mover's bitboard for `pt` after the move.
+        let bb_after = |pt: PieceType| -> Bitboard {
+            let mut bb = self.piece_bitboards[mover as usize][pt as usize];
+            if mv.piece.piece_type == pt {
+                bb.clear(mv.from);
+            }
+            if final_type == pt {
+                bb.set(mv.to);
+            }
+            if pt == PieceType::Rook
+                && let Some((rook_from, rook_to)) = castle_rook
+            {
+                bb.clear(rook_from);
+                bb.set(rook_to);
+            }
+            bb
+        };
+
+        // Same attack tests as `is_square_attacked`, on the after-move
+        // bitboards and occupancy.
+        let pawn_attacks = ATTACK_TABLE.pawn_attacks(king_square, mover.opposite());
+        if !(pawn_attacks & bb_after(PieceType::Pawn)).is_empty() {
+            return true;
+        }
+        let knight_attacks = ATTACK_TABLE.knight_attacks(king_square);
+        if !(knight_attacks & bb_after(PieceType::Knight)).is_empty() {
+            return true;
+        }
+        let bishops = bb_after(PieceType::Bishop);
+        let queens = bb_after(PieceType::Queen);
+        if !(bishops | queens).is_empty() {
+            let attacks = ATTACK_TABLE.bishop_attacks(king_square, occ);
+            if !(attacks & (bishops | queens)).is_empty() {
+                return true;
+            }
+        }
+        let rooks = bb_after(PieceType::Rook);
+        if !(rooks | queens).is_empty() {
+            let attacks = ATTACK_TABLE.rook_attacks(king_square, occ);
+            if !(attacks & (rooks | queens)).is_empty() {
+                return true;
+            }
+        }
+        let king_attacks = ATTACK_TABLE.king_attacks(king_square);
+        !(king_attacks & bb_after(PieceType::King)).is_empty()
+    }
+
     /// Check if a pseudo-legal move is actually legal (doesn't leave king in check)
     pub fn is_legal_move(&self, mv: Move) -> bool {
         // Make a copy of the board and apply the move
@@ -1028,6 +1133,113 @@ mod tests {
             let any_quiet = full.iter().any(|m| !m.is_tactical());
             assert_eq!(board.has_legal_quiet(&mut buf), any_quiet, "quiet probe in {}", fen);
         }
+    }
+
+    /// `gives_check` agrees with make + `is_in_check` + unmake for every legal
+    /// move: exhaustively to depth 2 from the perft positions (covering
+    /// castling, en passant and promotions), then on deterministic random
+    /// playouts from them for deeper, varied positions.
+    #[test]
+    fn gives_check_matches_make_and_is_in_check() {
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+            "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",
+            "r3k2r/1b4bq/8/8/8/8/7B/R3K2R w KQkq - 0 1",
+            "8/8/8/8/k2Pp2Q/8/8/3K4 b - d3 0 1",
+            "4k3/8/8/q1pP1K2/8/8/8/8 w - c6 0 1",
+            // Discovered checks (knight uncovering a rook on the file, a
+            // bishop on the diagonal), castling giving check with the rook
+            // landing on the king's file, and an en-passant capture that
+            // uncovers a rook along the rank both pawns vacate.
+            "4k3/8/8/8/8/8/4N3/4R2K w - - 0 1",
+            "7k/8/8/8/8/2N5/1B6/K7 w - - 0 1",
+            "5k2/8/8/8/8/8/8/R3K2R w KQ - 0 1",
+            "8/8/8/k2pP2R/8/8/8/4K3 w - d6 0 1",
+        ];
+
+        fn check_all(
+            board: &mut Board,
+            depth: u8,
+            counts: &mut (u64, u64, u64, u64, u64),
+        ) {
+            let moves = board.generate_legal_moves();
+            for &mv in &moves {
+                let expected = {
+                    let undo = board.do_move(mv);
+                    let in_check = board.is_in_check();
+                    board.undo_move(mv, undo);
+                    in_check
+                };
+                assert_eq!(board.gives_check(&mv), expected, "gives_check mismatch for {mv:?}");
+                counts.0 += 1;
+                counts.1 += u64::from(expected);
+                counts.2 += u64::from(mv.move_type == MoveType::Castle);
+                counts.3 += u64::from(mv.move_type == MoveType::EnPassant);
+                counts.4 += u64::from(matches!(mv.move_type, MoveType::Promotion(_)));
+            }
+            if depth == 0 {
+                return;
+            }
+            for &mv in &moves {
+                let undo = board.do_move(mv);
+                check_all(board, depth - 1, &mut *counts);
+                board.undo_move(mv, undo);
+            }
+        }
+
+        let mut counts = (0u64, 0u64, 0u64, 0u64, 0u64);
+        for fen in fens {
+            let mut board = Board::from_fen(fen).unwrap();
+            check_all(&mut board, 2, &mut counts);
+        }
+        // Deterministic pseudo-random playouts (LCG) from the same positions.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for fen in fens {
+            for _ in 0..16 {
+                let mut board = Board::from_fen(fen).unwrap();
+                for _ in 0..120 {
+                    let moves = board.generate_legal_moves();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    for &mv in &moves {
+                        let expected = {
+                            let undo = board.do_move(mv);
+                            let in_check = board.is_in_check();
+                            board.undo_move(mv, undo);
+                            in_check
+                        };
+                        assert_eq!(
+                            board.gives_check(&mv),
+                            expected,
+                            "gives_check mismatch for {mv:?} after playout from {fen}"
+                        );
+                        counts.0 += 1;
+                        counts.1 += u64::from(expected);
+                        counts.2 += u64::from(mv.move_type == MoveType::Castle);
+                        counts.3 += u64::from(mv.move_type == MoveType::EnPassant);
+                        counts.4 += u64::from(matches!(mv.move_type, MoveType::Promotion(_)));
+                    }
+                    let mv = moves[next() % moves.len()];
+                    board.do_move(mv);
+                }
+            }
+        }
+        let (checked, checks, castles, en_passants, promotions) = counts;
+        assert!(checked > 100_000, "too few moves tested: {checked}");
+        assert!(checks > 0, "no checking moves tested");
+        assert!(castles > 0, "no castling moves tested");
+        assert!(en_passants > 0, "no en passant moves tested");
+        assert!(promotions > 0, "no promotion moves tested");
     }
 
     /// `is_legal_generated` accepts exactly the generated legal moves: every move of every
