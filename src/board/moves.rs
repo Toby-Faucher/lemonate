@@ -231,13 +231,15 @@ impl Board {
             return false;
         }
         scratch.clear();
+        let friendly = self.color_bitboard[self.side_to_move as usize];
+        let enemy = self.color_bitboard[self.side_to_move.opposite() as usize];
         match mv.piece.piece_type {
-            PieceType::Pawn => self.generate_pawn_moves(mv.from, scratch),
-            PieceType::Knight => self.generate_knight_moves(mv.from, scratch),
-            PieceType::Bishop => self.generate_bishop_moves(mv.from, scratch),
-            PieceType::Rook => self.generate_rook_moves(mv.from, scratch),
-            PieceType::Queen => self.generate_queen_moves(mv.from, scratch),
-            PieceType::King => self.generate_king_moves(mv.from, scratch),
+            PieceType::Pawn => self.generate_pawn_moves(mv.from, enemy, scratch),
+            PieceType::Knight => self.generate_knight_moves(mv.from, friendly, enemy, scratch),
+            PieceType::Bishop => self.generate_bishop_moves(mv.from, friendly, enemy, scratch),
+            PieceType::Rook => self.generate_rook_moves(mv.from, friendly, enemy, scratch),
+            PieceType::Queen => self.generate_queen_moves(mv.from, friendly, enemy, scratch),
+            PieceType::King => self.generate_king_moves(mv.from, friendly, enemy, scratch),
         }
         if !scratch.contains(&mv) {
             return false;
@@ -364,31 +366,32 @@ impl Board {
         moves.clear();
         let color = self.side_to_move;
         let color_idx = color as usize;
+        // Loaded once per node instead of once per piece.
+        let friendly = self.color_bitboard[color_idx];
+        let enemy = self.color_bitboard[color.opposite() as usize];
+        let by_type = &self.piece_bitboards[color_idx];
 
-        for piece_type in [
-            PieceType::Pawn,
-            PieceType::Knight,
-            PieceType::Bishop,
-            PieceType::Rook,
-            PieceType::Queen,
-            PieceType::King,
-        ] {
-            let piece_bb = self.piece_bitboards[color_idx][piece_type as usize];
-
-            for square in piece_bb {
-                match piece_type {
-                    PieceType::Pawn => self.generate_pawn_moves(square, &mut *moves),
-                    PieceType::Knight => self.generate_knight_moves(square, &mut *moves),
-                    PieceType::Bishop => self.generate_bishop_moves(square, &mut *moves),
-                    PieceType::Rook => self.generate_rook_moves(square, &mut *moves),
-                    PieceType::Queen => self.generate_queen_moves(square, &mut *moves),
-                    PieceType::King => self.generate_king_moves(square, &mut *moves),
-                }
-            }
+        for square in by_type[PieceType::Pawn as usize] {
+            self.generate_pawn_moves(square, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::Knight as usize] {
+            self.generate_knight_moves(square, friendly, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::Bishop as usize] {
+            self.generate_bishop_moves(square, friendly, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::Rook as usize] {
+            self.generate_rook_moves(square, friendly, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::Queen as usize] {
+            self.generate_queen_moves(square, friendly, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::King as usize] {
+            self.generate_king_moves(square, friendly, enemy, &mut *moves);
         }
     }
 
-    fn generate_knight_moves(&self, from: Square, moves: &mut Vec<Move>) {
+    fn generate_knight_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Knight,
@@ -397,8 +400,6 @@ impl Board {
 
         let attacks = ATTACK_TABLE.knight_attacks(from);
 
-        let friendly = self.color_bitboard[color as usize];
-        let enemy = self.color_bitboard[color.opposite() as usize];
 
         let quiet_targets = attacks & !friendly & !enemy;
 
@@ -425,7 +426,7 @@ impl Board {
         }
     }
 
-    fn generate_bishop_moves(&self, from: Square, moves: &mut Vec<Move>) {
+    fn generate_bishop_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Bishop,
@@ -436,8 +437,6 @@ impl Board {
         let attacks = ATTACK_TABLE.bishop_attacks(from, self.all_pieces);
 
         // Filter out squares with friendly pieces
-        let friendly = self.color_bitboard[color as usize];
-        let enemy = self.color_bitboard[color.opposite() as usize];
         let valid_targets = attacks & !friendly;
 
         // Quiets first, then captures (as in knight generation): the common
@@ -462,7 +461,7 @@ impl Board {
         }
     }
 
-    fn generate_rook_moves(&self, from: Square, moves: &mut Vec<Move>) {
+    fn generate_rook_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Rook,
@@ -473,8 +472,6 @@ impl Board {
         let attacks = ATTACK_TABLE.rook_attacks(from, self.all_pieces);
 
         // Filter out squares with friendly pieces
-        let friendly = self.color_bitboard[color as usize];
-        let enemy = self.color_bitboard[color.opposite() as usize];
         let valid_targets = attacks & !friendly;
 
         // Quiets first, then captures (as in knight generation): the common
@@ -499,7 +496,7 @@ impl Board {
         }
     }
 
-    fn generate_queen_moves(&self, from: Square, moves: &mut Vec<Move>) {
+    fn generate_queen_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Queen,
@@ -510,8 +507,6 @@ impl Board {
         let attacks = ATTACK_TABLE.queen_attacks(from, self.all_pieces);
 
         // Filter out squares with friendly pieces
-        let friendly = self.color_bitboard[color as usize];
-        let enemy = self.color_bitboard[color.opposite() as usize];
         let valid_targets = attacks & !friendly;
 
         // Quiets first, then captures (as in knight generation): the common
@@ -536,7 +531,7 @@ impl Board {
         }
     }
 
-    fn generate_king_moves(&self, from: Square, moves: &mut Vec<Move>) {
+    fn generate_king_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::King,
@@ -547,12 +542,10 @@ impl Board {
         let attacks = ATTACK_TABLE.king_attacks(from);
 
         // Filter out squares with friendly pieces
-        let friendly = self.color_bitboard[color as usize];
         let valid_targets = attacks & !friendly;
 
         // Generate normal king moves (quiets, then captures; see the
         // slider generators for why).
-        let enemy = self.color_bitboard[color.opposite() as usize];
         for to in valid_targets & !enemy {
             moves.push(Move {
                 from,
@@ -730,7 +723,7 @@ impl Board {
         }
     }
 
-    fn generate_pawn_moves(&self, from: Square, moves: &mut Vec<Move>) {
+    fn generate_pawn_moves(&self, from: Square, enemy: Bitboard, moves: &mut Vec<Move>) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Pawn,
@@ -748,7 +741,6 @@ impl Board {
 
         // Pawn captures (including normal captures and en passant)
         let attacks = ATTACK_TABLE.pawn_attacks(from, color);
-        let enemy = self.color_bitboard[color.opposite() as usize];
         let capture_targets = attacks & enemy;
 
         for to in capture_targets {
