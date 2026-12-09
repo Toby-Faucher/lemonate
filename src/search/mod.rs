@@ -138,6 +138,20 @@ static NO_CONTINUATION: history::PieceToScores = [0; 12 * 64];
 /// Marks a ply whose static eval is unusable (side to move in check).
 const NO_EVAL: i32 = i32::MIN;
 
+/// Fifty-move scaling: pull a raw eval toward zero as the halfmove clock rises,
+/// `raw * (base - halfmove) / base`. The factor is clamped to `[0, base]` so a
+/// clock at or past `base` scores 0 rather than flipping sign. The product is
+/// computed in `i64` so it cannot overflow `i32`; the result's magnitude never
+/// exceeds the raw eval's, so it always fits back in `i32`.
+#[inline]
+fn scale_eval_for_halfmove(raw: i32, halfmove: i32, base: i32) -> i32 {
+    if base <= 0 {
+        return raw;
+    }
+    let factor = (base - halfmove).clamp(0, base);
+    (i64::from(raw) * i64::from(factor) / i64::from(base)) as i32
+}
+
 /// SEE pruning: deepest node at which losing captures are skipped.
 pub const SEE_PRUNE_MAX_DEPTH: i32 = 5;
 
@@ -825,7 +839,7 @@ impl SearchEngine {
 
         // Check for maximum ply.
         if ply >= MAX_DEPTH {
-            return self.static_eval(board);
+            return self.scaled_static_eval(board);
         }
 
         let hash = board.position_hash();
@@ -897,16 +911,23 @@ impl SearchEngine {
 
         // Static evaluation for pruning decisions. Every use is guarded by `!in_check`, so it is
         // not computed in check (`NO_EVAL`), and an eval stored with the TT entry is reused.
+        // The TT stores the raw eval: the same hash can be reached with a different halfmove
+        // clock, so the fifty-move scaling is applied only to the value used here.
         let in_check = board.is_in_check();
-        let static_eval = if in_check {
+        let raw_eval = if in_check {
             NO_EVAL
         } else {
             hash_entry
                 .and_then(|e| e.static_eval())
                 .unwrap_or_else(|| self.static_eval(board))
         };
+        let static_eval = if in_check {
+            NO_EVAL
+        } else {
+            self.scale_for_board(board, raw_eval)
+        };
         // Stored with this node's TT entry so the next visit can skip the evaluation.
-        let tt_eval = (!in_check).then_some(static_eval);
+        let tt_eval = (!in_check).then_some(raw_eval);
 
         // Improving: the static eval is higher than it was two plies ago, so this side is
         // doing better than the line suggested. Pruning can be a little bolder when it is
@@ -1319,7 +1340,7 @@ impl SearchEngine {
 
         // Prevent ply overflow and limit quiescence depth.
         if ply >= MAX_DEPTH {
-            return self.static_eval(board);
+            return self.scaled_static_eval(board);
         }
 
         // Check for time limit periodically.
@@ -1342,14 +1363,20 @@ impl SearchEngine {
         // stand pat and every use below is guarded, so the eval is skipped; an eval stored
         // with the TT entry is reused.
         let in_check = board.is_in_check();
-        let stand_pat = if in_check {
+        let raw_stand_pat = if in_check {
             -INFINITY
         } else {
             tt_entry
                 .and_then(|e| e.static_eval())
                 .unwrap_or_else(|| self.static_eval(board))
         };
-        let tt_eval = (!in_check).then_some(stand_pat);
+        // As in negamax: the TT keeps the raw eval, stand pat uses the scaled one.
+        let stand_pat = if in_check {
+            -INFINITY
+        } else {
+            self.scale_for_board(board, raw_stand_pat)
+        };
+        let tt_eval = (!in_check).then_some(raw_stand_pat);
 
         if !in_check {
             if stand_pat >= beta {
@@ -1701,6 +1728,20 @@ impl SearchEngine {
             return 0;
         }
         self.nnue.evaluate(board)
+    }
+
+    /// Scale a raw eval for `board`'s halfmove clock (see [`scale_eval_for_halfmove`]).
+    #[inline]
+    fn scale_for_board(&self, board: &Board, raw: i32) -> i32 {
+        scale_eval_for_halfmove(raw, board.halfmove_clock() as i32, tp!(FIFTY_SCALE_BASE))
+    }
+
+    /// The raw static eval with fifty-move scaling applied, for return values that are
+    /// never stored in the TT (the max-depth leaves).
+    #[inline]
+    fn scaled_static_eval(&mut self, board: &Board) -> i32 {
+        let raw = self.static_eval(board);
+        self.scale_for_board(board, raw)
     }
 
     /// Seed the repetition path with the game history since the last irreversible move.
@@ -2319,5 +2360,57 @@ mod tests {
         assert_eq!(r.score, 0, "should take the draw, got {}", r.score);
         let mv = r.best_move.unwrap();
         assert_eq!((mv.from.file(), mv.from.rank(), mv.to.file(), mv.to.rank()), (7, 0, 7, 1));
+    }
+
+    #[test]
+    fn fifty_move_scaling_at_zero_and_hundred() {
+        // Halfmove 0 leaves the raw eval exactly unchanged, for either sign.
+        assert_eq!(scale_eval_for_halfmove(251, 0, 200), 251);
+        assert_eq!(scale_eval_for_halfmove(-251, 0, 200), -251);
+        assert_eq!(scale_eval_for_halfmove(0, 0, 200), 0);
+        // Halfmove 100 with base 200 halves it (truncating toward zero).
+        assert_eq!(scale_eval_for_halfmove(250, 100, 200), 125);
+        assert_eq!(scale_eval_for_halfmove(-250, 100, 200), -125);
+        assert_eq!(scale_eval_for_halfmove(251, 100, 200), 125);
+        assert_eq!(scale_eval_for_halfmove(-251, 100, 200), -125);
+        // At or past the base the eval is drawn out to 0, never sign-flipped.
+        assert_eq!(scale_eval_for_halfmove(250, 200, 200), 0);
+        assert_eq!(scale_eval_for_halfmove(-250, 300, 200), 0);
+    }
+
+    #[test]
+    fn scaled_static_eval_uses_the_board_halfmove_clock() {
+        let mut engine = SearchEngine::new();
+        let base = "4k3/8/8/8/8/8/8/4K2Q w - - {} 1";
+        let at_zero = Board::from_fen(&base.replace("{}", "0")).unwrap();
+        engine.nnue.reset(&at_zero);
+        let raw = engine.static_eval(&at_zero);
+        assert!(raw.abs() > 10, "queen up should not evaluate near zero, got {raw}");
+        assert_eq!(engine.scaled_static_eval(&at_zero), raw);
+        let at_hundred = Board::from_fen(&base.replace("{}", "100")).unwrap();
+        engine.nnue.reset(&at_hundred);
+        assert_eq!(
+            engine.scaled_static_eval(&at_hundred),
+            scale_eval_for_halfmove(raw, 100, params::FIFTY_SCALE_BASE)
+        );
+        // The raw eval itself does not depend on the clock.
+        assert_eq!(engine.static_eval(&at_hundred), raw);
+    }
+
+    #[test]
+    fn tt_stores_the_raw_eval_not_the_scaled_one() {
+        // Halfmove 80, base 200: the scaled eval is 60% of the raw, so a stored
+        // scaled value would be visibly different.
+        let board = Board::from_fen("4k3/8/8/8/8/8/8/4K2Q w - - 80 1").unwrap();
+        let mut engine = SearchEngine::new();
+        engine.nnue.reset(&board);
+        let raw = engine.static_eval(&board);
+        let scaled = scale_eval_for_halfmove(raw, 80, params::FIFTY_SCALE_BASE);
+        assert_ne!(raw, scaled, "test position must actually scale, raw {raw}");
+        engine.search(&board, SearchLimits::depth(2));
+        let entry = engine
+            .tt_probe(board.position_hash(), &board)
+            .expect("root position should be in the TT after a search");
+        assert_eq!(entry.static_eval(), Some(raw));
     }
 }

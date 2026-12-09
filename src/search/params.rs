@@ -97,6 +97,8 @@ tunables! {
     HISTORY_MALUS_MUL = 31, 8, 96, 3.0;
     /// Quiescence delta pruning: slack added to the captured piece's value.
     QS_DELTA_MARGIN = 230, 50, 400, 12.0;
+    /// Fifty-move scaling: the eval is multiplied by `(FIFTY_SCALE_BASE - halfmove) / FIFTY_SCALE_BASE`.
+    FIFTY_SCALE_BASE = 200, 100, 400, 20.0;
 }
 
 /// Read a tunable: the const in a normal build, the live UCI value in a tune build.
