@@ -3,7 +3,7 @@
 //! Handles parsing UCI commands from stdin and formatting responses.
 
 use crate::board::{Board, Move, MoveType};
-use crate::search::{is_mate_score, mate_in, PvLine, SearchResult};
+use crate::search::{is_mate_score, mate_in, PvLine, ScoreBound, SearchResult};
 
 /// Advertised `MultiPV` option range.
 pub const MULTIPV_MAX: usize = 256;
@@ -322,6 +322,7 @@ fn format_info_line(
     score: i32,
     multipv: Option<usize>,
     pv: &[Move],
+    bound: Option<ScoreBound>,
 ) -> String {
     use std::fmt::Write as _;
     // One allocation for the whole line (was one per field, plus two per
@@ -333,6 +334,11 @@ fn format_info_line(
         depth, result.stats.seldepth
     );
     write_score(&mut info, score);
+    match bound {
+        Some(ScoreBound::Lower) => info.push_str(" lowerbound"),
+        Some(ScoreBound::Upper) => info.push_str(" upperbound"),
+        None => {}
+    }
     let _ = write!(
         info,
         " nodes {} nps {} hashfull {} time {}",
@@ -354,18 +360,29 @@ fn format_info_line(
     info
 }
 
+/// The `info` line for a root search that failed outside its aspiration window: the score
+/// carries `lowerbound` (fail high) or `upperbound` (fail low).
+pub fn format_bound_info(result: &SearchResult, elapsed_ms: u128, bound: ScoreBound) -> String {
+    format_info_line(result, elapsed_ms, result.depth, result.score, None, &result.pv, Some(bound))
+}
+
+/// The `info` line naming the root move being searched.
+pub fn format_currmove(depth: u8, mv: &Move, number: usize) -> String {
+    format!("info depth {} currmove {} currmovenumber {}", depth, move_to_uci(mv), number)
+}
+
 /// Format the UCI `info` output for a search result: one line, or with `MultiPV` one line per
 /// root move (`multipv 1`, `multipv 2`, ...), joined by newlines.
 pub fn format_info(result: &SearchResult, elapsed_ms: u128) -> String {
     if result.lines.is_empty() {
-        return format_info_line(result, elapsed_ms, result.depth, result.score, None, &result.pv);
+        return format_info_line(result, elapsed_ms, result.depth, result.score, None, &result.pv, None);
     }
     let mut out = String::new();
     for (i, l) in result.lines.iter().enumerate() {
         if i > 0 {
             out.push('\n');
         }
-        out.push_str(&format_info_line(result, elapsed_ms, l.depth, l.score, Some(i + 1), &l.pv));
+        out.push_str(&format_info_line(result, elapsed_ms, l.depth, l.score, Some(i + 1), &l.pv, None));
     }
     out
 }
@@ -582,6 +599,25 @@ mod tests {
         r.stats.nodes = nodes;
         r.stats.qnodes = qnodes;
         r
+    }
+
+    #[test]
+    fn bound_lines_put_the_bound_word_after_the_score() {
+        let line = format_bound_info(&result_at(7, 35, 10, 0), 4000, ScoreBound::Lower);
+        assert!(line.starts_with("info depth 7 seldepth 0 score cp 35 lowerbound nodes 10 "), "{line}");
+        let mate = SearchResult { depth: 9, score: crate::search::MATE_SCORE - 5, ..SearchResult::default() };
+        let line = format_bound_info(&mate, 4000, ScoreBound::Upper);
+        assert!(line.contains(" score mate 3 upperbound nodes "), "{line}");
+        // Normal lines carry no bound word.
+        let line = format_info(&result_at(7, 35, 10, 0), 4000);
+        assert!(!line.contains("bound"), "{line}");
+    }
+
+    #[test]
+    fn currmove_line_names_the_move_and_its_number() {
+        let board = Board::starting_position();
+        let mv = parse_uci_move("g1f3", &board.generate_legal_moves()).unwrap();
+        assert_eq!(format_currmove(12, &mv, 3), "info depth 12 currmove g1f3 currmovenumber 3");
     }
 
     #[test]

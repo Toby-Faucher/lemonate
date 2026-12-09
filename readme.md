@@ -53,6 +53,10 @@ plays on the clock from that moment; it answers only after `ponderhit` or `stop`
 the expected reply as `ponder <move>` when the PV has one. `bench [depth]` searches 14 built-in positions to a fixed depth and
 prints the node count and nodes per second; the node count changes only when the search does.
 
+Each finished iteration prints one `info` line. Once a search has run 3 seconds, it also prints
+`info depth D currmove M currmovenumber N` for each root move, and a `score ... lowerbound` or
+`upperbound` line when a root search fails outside its aspiration window and is searched again.
+
 ## What is in it
 
 | Area | Where | Notes |
