@@ -2,10 +2,10 @@
 //!
 //! These measure wall-clock speed only; correctness is pinned by the unit tests
 //! (deterministic book moves for `Best` selection, identical parsed positions).
-use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
-use lemonate::book::{polyglot_hash, BookManager, BookMoveSelection};
+use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
+use lemonate::book::{BookManager, BookMoveSelection, polyglot_hash};
 use lemonate::uci::{
-    format_info, move_to_uci, parse_command, parse_uci_move, resolve_uci_move, UciCommand,
+    UciCommand, format_info, move_to_uci, parse_command, parse_uci_move, resolve_uci_move,
 };
 use lemonate::{Board, SearchResult};
 use std::io::Write;
@@ -104,10 +104,9 @@ fn bench_book(c: &mut Criterion) {
     manager.load(&sorted).unwrap();
     manager.selection = BookMoveSelection::Best;
     let startpos = Board::starting_position();
-    let midgame = Board::from_fen(
-        "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4",
-    )
-    .unwrap();
+    let midgame =
+        Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4")
+            .unwrap();
 
     c.bench_function("polyglot_hash/startpos", |b| {
         b.iter(|| black_box(polyglot_hash(black_box(&startpos))))
@@ -248,7 +247,11 @@ fn bench_uci_parse(c: &mut Criterion) {
     });
 
     c.bench_function("format_info", |b| {
-        let mut r = SearchResult { depth: 9, score: 42, ..Default::default() };
+        let mut r = SearchResult {
+            depth: 9,
+            score: 42,
+            ..Default::default()
+        };
         r.stats.nodes = 123456;
         r.stats.qnodes = 654321;
         r.stats.hashfull = 321;

@@ -2,9 +2,9 @@
 // Determines whether a position is in opening, middlegame, or endgame
 // Used for tapered evaluation where different evaluation terms have different weights
 
-use crate::types::piece::PieceType;
-use crate::types::Color;
 use crate::Board;
+use crate::types::Color;
+use crate::types::piece::PieceType;
 
 /// Maximum phase value (opening position with all pieces)
 pub const MAX_PHASE: i32 = 24;
@@ -127,7 +127,8 @@ mod tests {
 
         // After both queens are removed
         let board_after =
-            Board::from_fen_unchecked("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 1").unwrap();
+            Board::from_fen_unchecked("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 1")
+                .unwrap();
         let phase_after = phase.calculate(&board_after);
 
         // Phase should decrease (2 queens gone = -8)
@@ -158,7 +159,8 @@ mod tests {
     fn test_phase_capped_at_max() {
         // Even with promotions, phase shouldn't exceed MAX_PHASE
         let board =
-            Board::from_fen_unchecked("QQQQQQQQ/QQQQQQQQ/8/8/8/8/qqqqqqqq/qqqqqqqq w - - 0 1").unwrap();
+            Board::from_fen_unchecked("QQQQQQQQ/QQQQQQQQ/8/8/8/8/qqqqqqqq/qqqqqqqq w - - 0 1")
+                .unwrap();
         let phase = GamePhase::new();
         let calculated_phase = phase.calculate(&board);
 

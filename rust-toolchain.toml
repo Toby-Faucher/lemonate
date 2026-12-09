@@ -3,5 +3,5 @@
 # A cargo without rustup (the nix one) ignores this file; Cargo.toml's rust-version is the floor.
 [toolchain]
 channel = "1.99.1"
-components = ["clippy"]
+components = ["clippy", "rustfmt"]
 profile = "minimal"

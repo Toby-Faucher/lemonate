@@ -749,9 +749,15 @@ mod tests {
         let mut tm = TimeManager::new(&limits);
         // The search started 40 ms ago: twice its movetime.
         tm.start_time = Instant::now() - Duration::from_millis(40);
-        assert!(!tm.should_stop() && tm.can_start_iteration(), "time ran while pondering");
+        assert!(
+            !tm.should_stop() && tm.can_start_iteration(),
+            "time ran while pondering"
+        );
         ponder.hit();
-        assert!(!tm.should_stop(), "the clock must start at ponderhit, not at go");
+        assert!(
+            !tm.should_stop(),
+            "the clock must start at ponderhit, not at go"
+        );
 
         // The same search 40 ms after its ponderhit.
         let late = Arc::new(Ponder::new());
@@ -933,7 +939,11 @@ mod tests {
         thread::sleep(Duration::from_millis(10));
 
         let elapsed = tm.elapsed_ms();
-        assert!(elapsed >= 10, "Elapsed should be at least 10ms: {}", elapsed);
+        assert!(
+            elapsed >= 10,
+            "Elapsed should be at least 10ms: {}",
+            elapsed
+        );
     }
 
     #[test]
@@ -1103,7 +1113,8 @@ mod tests {
     #[test]
     fn overhead_shrinks_a_game_clock_budget() {
         let plain = TimeManager::new(&SearchLimits::game_clock(10_000, 0, None));
-        let reserved = TimeManager::new(&SearchLimits::game_clock(10_000, 0, None).with_overhead(1_000));
+        let reserved =
+            TimeManager::new(&SearchLimits::game_clock(10_000, 0, None).with_overhead(1_000));
         let (_, expected_hard) =
             TimeManager::calculate_time_budget(Duration::from_millis(9_000), Duration::ZERO, None);
         assert_eq!(reserved.hard_limit, expected_hard);

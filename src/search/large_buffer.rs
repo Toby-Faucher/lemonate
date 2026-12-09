@@ -32,14 +32,23 @@ impl<T> LargeBuffer<T> {
     /// A buffer of `len` elements, each initialised by `init`. `len` must not be zero.
     pub fn new(len: usize, mut init: impl FnMut() -> T) -> Self {
         assert!(len > 0, "LargeBuffer of zero elements");
-        let bytes = len.checked_mul(size_of::<T>()).expect("LargeBuffer size overflows");
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .expect("LargeBuffer size overflows");
         // Small buffers (tests, a 1 MB helper table) are not worth a 2 MB alignment.
-        let align = if bytes >= HUGE_PAGE { HUGE_PAGE } else { align_of::<T>() };
-        let layout = Layout::from_size_align(bytes, align.max(align_of::<T>())).expect("LargeBuffer layout");
+        let align = if bytes >= HUGE_PAGE {
+            HUGE_PAGE
+        } else {
+            align_of::<T>()
+        };
+        let layout =
+            Layout::from_size_align(bytes, align.max(align_of::<T>())).expect("LargeBuffer layout");
 
         // SAFETY: `layout` has a non-zero size (len > 0 and T is a table entry, not a ZST).
         let raw = unsafe { alloc::alloc(layout) } as *mut T;
-        let Some(ptr) = NonNull::new(raw) else { alloc::handle_alloc_error(layout) };
+        let Some(ptr) = NonNull::new(raw) else {
+            alloc::handle_alloc_error(layout)
+        };
 
         // Before the first write, so the page faults below are served with huge pages.
         if bytes >= HUGE_PAGE {
@@ -73,7 +82,10 @@ impl<T> Drop for LargeBuffer<T> {
         // SAFETY: the elements were initialised in `new` and are dropped once; the memory was
         // allocated with `self.layout`.
         unsafe {
-            std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len));
+            std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
+                self.ptr.as_ptr(),
+                self.len,
+            ));
             alloc::dealloc(self.ptr.as_ptr() as *mut u8, self.layout);
         }
     }
@@ -140,7 +152,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_large_table_is_eligible_for_huge_pages_when_the_kernel_offers_them() {
-        let thp = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").unwrap_or_default();
+        let thp = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .unwrap_or_default();
         let offered = thp.contains("[always]") || thp.contains("[madvise]");
         let buf = LargeBuffer::new(64 * 1024 * 1024 / 8, || 1u64);
         let eligible = smaps_field(buf.as_ptr() as usize, "THPeligible:");
@@ -159,7 +172,8 @@ mod tests {
         for line in smaps.lines() {
             if let Some((range, _)) = line.split_once(' ')
                 && let Some((lo, hi)) = range.split_once('-')
-                && let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+                && let (Ok(lo), Ok(hi)) =
+                    (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
             {
                 inside = (lo..hi).contains(&addr);
             } else if inside && let Some(v) = line.strip_prefix(field) {

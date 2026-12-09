@@ -14,14 +14,25 @@ fn main() {
         let result = engine.search(&board, SearchLimits::depth(depth));
 
         if let Some(best_move) = result.best_move {
-            let from = format!("{}{}", (b'a' + best_move.from.file()) as char, (b'1' + best_move.from.rank()) as char);
-            let to = format!("{}{}", (b'a' + best_move.to.file()) as char, (b'1' + best_move.to.rank()) as char);
+            let from = format!(
+                "{}{}",
+                (b'a' + best_move.from.file()) as char,
+                (b'1' + best_move.from.rank()) as char
+            );
+            let to = format!(
+                "{}{}",
+                (b'a' + best_move.to.file()) as char,
+                (b'1' + best_move.to.rank()) as char
+            );
             let move_str = format!("{}{}", from, to);
 
             let is_qg5 = move_str == "d8g5";
             let marker = if is_qg5 { " <-- BLUNDER!" } else { "" };
 
-            println!("Depth {}: {} (score: {}){}", depth, move_str, result.score, marker);
+            println!(
+                "Depth {}: {} (score: {}){}",
+                depth, move_str, result.score, marker
+            );
         }
     }
 }

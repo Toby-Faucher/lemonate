@@ -10,11 +10,11 @@
 //! 4. Quiet moves ordered by history heuristic
 //! 5. Bad captures (losing exchanges)
 
+use crate::Board;
 use crate::bitboard::Bitboard;
 use crate::board::{Move, MoveType};
 use crate::magic::ATTACK_TABLE;
 use crate::types::{Color, PieceType, Square};
-use crate::Board;
 
 use super::history::{HistoryTable, PieceTo, PieceToScores};
 use super::killer_moves::KILLERS_PER_PLY;
@@ -136,7 +136,12 @@ impl MoveOrderer {
     }
 
     /// Score all moves for ordering.
-    fn score_moves(&mut self, board: &Board, history: &HistoryTable, continuations: &[&PieceToScores]) {
+    fn score_moves(
+        &mut self,
+        board: &Board,
+        history: &HistoryTable,
+        continuations: &[&PieceToScores],
+    ) {
         let color = board.side_to_move();
 
         for i in 0..self.len {
@@ -544,7 +549,14 @@ mod tests {
         let moves = vec![mv1, mv2, mv3];
         let hash_move = Some(mv2);
 
-        let mut orderer = MoveOrderer::new(&board, &moves, hash_move, killers.get_killers(0), &history, &[]);
+        let mut orderer = MoveOrderer::new(
+            &board,
+            &moves,
+            hash_move,
+            killers.get_killers(0),
+            &history,
+            &[],
+        );
 
         // Hash move should be returned first.
         assert_eq!(orderer.next(&board), Some(mv2));
@@ -564,7 +576,8 @@ mod tests {
         killers.store(5, quiet2);
 
         let moves = vec![quiet1, quiet2, quiet3];
-        let mut orderer = MoveOrderer::new(&board, &moves, None, killers.get_killers(5), &history, &[]);
+        let mut orderer =
+            MoveOrderer::new(&board, &moves, None, killers.get_killers(5), &history, &[]);
 
         // Killer move should be returned first.
         assert_eq!(orderer.next(&board), Some(quiet2));
@@ -591,7 +604,8 @@ mod tests {
         let mv2 = make_move("d2", "d4", PieceType::Pawn, Color::White);
 
         let moves = vec![mv1, mv2];
-        let mut orderer = MoveOrderer::new(&board, &moves, None, killers.get_killers(0), &history, &[]);
+        let mut orderer =
+            MoveOrderer::new(&board, &moves, None, killers.get_killers(0), &history, &[]);
 
         assert!(orderer.has_moves());
         assert_eq!(orderer.remaining(), 2);
@@ -672,7 +686,13 @@ mod tests {
         // Knight takes knight, defended by another knight.
         // Position: White knight e3, Black knight d5 defended by knight on b4.
         let board = Board::from_fen("4k3/8/8/3n4/1n6/4N3/8/4K3 w - - 0 1").unwrap();
-        let mv = make_capture("e3", "d5", PieceType::Knight, PieceType::Knight, Color::White);
+        let mv = make_capture(
+            "e3",
+            "d5",
+            PieceType::Knight,
+            PieceType::Knight,
+            Color::White,
+        );
 
         // White Nxd5 (+320), Black Nxd5 (-320) = 0
         let see_score = see(&board, &mv);
@@ -726,7 +746,8 @@ mod tests {
         }
 
         let moves = vec![mv1, mv2, mv3];
-        let mut orderer = MoveOrderer::new(&board, &moves, None, killers.get_killers(0), &history, &[]);
+        let mut orderer =
+            MoveOrderer::new(&board, &moves, None, killers.get_killers(0), &history, &[]);
 
         // mv3 should be first due to high history score.
         assert_eq!(orderer.next(&board), Some(mv3));
@@ -747,7 +768,8 @@ mod tests {
         killers.store(0, quiet);
 
         let moves = vec![quiet, capture];
-        let mut orderer = MoveOrderer::new(&board, &moves, None, killers.get_killers(0), &history, &[]);
+        let mut orderer =
+            MoveOrderer::new(&board, &moves, None, killers.get_killers(0), &history, &[]);
 
         // Capture should be first.
         assert_eq!(orderer.next(&board), Some(capture));
@@ -764,7 +786,14 @@ mod tests {
         let capture = make_capture("e4", "d5", PieceType::Pawn, PieceType::Rook, Color::White);
 
         let moves = vec![capture, quiet];
-        let mut orderer = MoveOrderer::new(&board, &moves, Some(quiet), killers.get_killers(0), &history, &[]);
+        let mut orderer = MoveOrderer::new(
+            &board,
+            &moves,
+            Some(quiet),
+            killers.get_killers(0),
+            &history,
+            &[],
+        );
 
         // Hash move should be first.
         assert_eq!(orderer.next(&board), Some(quiet));

@@ -84,7 +84,8 @@ impl HistoryTable {
         // Apply bonus with gravity scaling to prevent overflow.
         let current = self.history[color as usize][from][to];
         let new_score = current + bonus - (current * bonus.abs() / MAX_HISTORY_SCORE);
-        self.history[color as usize][from][to] = new_score.clamp(-MAX_HISTORY_SCORE, MAX_HISTORY_SCORE);
+        self.history[color as usize][from][to] =
+            new_score.clamp(-MAX_HISTORY_SCORE, MAX_HISTORY_SCORE);
     }
 
     /// Apply a penalty to moves that didn't cause a cutoff.
@@ -105,7 +106,8 @@ impl HistoryTable {
         // Apply penalty with gravity scaling.
         let current = self.history[color as usize][from][to];
         let new_score = current - penalty - (current * penalty.abs() / MAX_HISTORY_SCORE);
-        self.history[color as usize][from][to] = new_score.clamp(-MAX_HISTORY_SCORE, MAX_HISTORY_SCORE);
+        self.history[color as usize][from][to] =
+            new_score.clamp(-MAX_HISTORY_SCORE, MAX_HISTORY_SCORE);
     }
 
     /// Age/scale all history scores.
@@ -180,7 +182,9 @@ impl ContinuationHistory {
         // Built on the heap: `Box::new([[0; N]; N])` makes the 2.4 MB array on the stack first in
         // debug builds, which overflows a test or search thread's stack.
         let rows = vec![[0; 12 * 64]; 12 * 64].into_boxed_slice();
-        Self { table: rows.try_into().expect("12 * 64 rows") }
+        Self {
+            table: rows.try_into().expect("12 * 64 rows"),
+        }
     }
 
     pub fn clear(&mut self) {
@@ -273,7 +277,11 @@ mod tests {
         table.update_cutoff(Color::White, &mv, 5);
 
         let score = table.get(Color::White, &mv);
-        assert!(score > 0, "Score should be positive after cutoff: {}", score);
+        assert!(
+            score > 0,
+            "Score should be positive after cutoff: {}",
+            score
+        );
         assert_eq!(score, history_bonus(5)); // HISTORY_BONUS_MUL * 5 * 5 / 32
     }
 
@@ -285,7 +293,11 @@ mod tests {
         table.update_penalty(Color::White, &mv, 5);
 
         let score = table.get(Color::White, &mv);
-        assert!(score < 0, "Score should be negative after penalty: {}", score);
+        assert!(
+            score < 0,
+            "Score should be negative after penalty: {}",
+            score
+        );
     }
 
     #[test]
@@ -299,7 +311,12 @@ mod tests {
         table.update_cutoff(Color::White, &mv, 3);
         let score2 = table.get(Color::White, &mv);
 
-        assert!(score2 > score1, "Score should accumulate: {} > {}", score2, score1);
+        assert!(
+            score2 > score1,
+            "Score should accumulate: {} > {}",
+            score2,
+            score1
+        );
     }
 
     #[test]

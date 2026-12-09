@@ -123,7 +123,8 @@ pub(crate) use tp;
 pub fn lmr_cell(depth: usize, move_count: usize, base: i32, divisor: i32) -> i32 {
     let ln_depth = (depth as f64).ln();
     let ln_move_count = (move_count as f64).ln();
-    let reduction = (ln_depth * ln_move_count / (divisor as f64 / 100.0) + base as f64 / 100.0) as i32;
+    let reduction =
+        (ln_depth * ln_move_count / (divisor as f64 / 100.0) + base as f64 / 100.0) as i32;
     reduction.min(depth as i32 - 1).max(1)
 }
 
@@ -132,7 +133,12 @@ pub fn lmr_cell(depth: usize, move_count: usize, base: i32, divisor: i32) -> i32
 pub fn uci_options() -> String {
     SPECS
         .iter()
-        .map(|s| format!("option name {} type spin default {} min {} max {}\n", s.name, s.default, s.min, s.max))
+        .map(|s| {
+            format!(
+                "option name {} type spin default {} min {} max {}\n",
+                s.name, s.default, s.min, s.max
+            )
+        })
         .collect()
 }
 
@@ -140,7 +146,12 @@ pub fn uci_options() -> String {
 pub fn spsa_lines() -> String {
     SPECS
         .iter()
-        .map(|s| format!("{}, int, {:.1}, {:.1}, {:.1}, {}, {}\n", s.name, s.default as f64, s.min as f64, s.max as f64, s.c_end, R_END))
+        .map(|s| {
+            format!(
+                "{}, int, {:.1}, {:.1}, {:.1}, {}, {}\n",
+                s.name, s.default as f64, s.min as f64, s.max as f64, s.c_end, R_END
+            )
+        })
         .collect()
 }
 
@@ -167,8 +178,16 @@ mod tests {
     #[test]
     fn defaults_lie_inside_their_ranges_and_steps_are_sane() {
         for s in SPECS {
-            assert!(s.min <= s.default && s.default <= s.max, "{} default out of range", s.name);
-            assert!(s.c_end > 0.0 && s.c_end < (s.max - s.min) as f64 / 2.0, "{} c_end", s.name);
+            assert!(
+                s.min <= s.default && s.default <= s.max,
+                "{} default out of range",
+                s.name
+            );
+            assert!(
+                s.c_end > 0.0 && s.c_end < (s.max - s.min) as f64 / 2.0,
+                "{} c_end",
+                s.name
+            );
         }
     }
 
@@ -184,7 +203,11 @@ mod tests {
     fn spsa_lines_have_the_openbench_shape() {
         let text = spsa_lines();
         assert_eq!(text.lines().count(), SPECS.len());
-        assert!(text.lines().any(|l| l == "LMR_DIVISOR, int, 163.0, 120.0, 400.0, 15, 0.002"), "{text}");
+        assert!(
+            text.lines()
+                .any(|l| l == "LMR_DIVISOR, int, 163.0, 120.0, 400.0, 15, 0.002"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -193,7 +216,11 @@ mod tests {
             for move_count in 0..256usize {
                 let original = ((depth as f64).ln() * (move_count as f64).ln() / 2.0) as i32;
                 let original = original.min(depth as i32 - 1).max(1);
-                assert_eq!(lmr_cell(depth, move_count, 0, 200), original, "d={depth} m={move_count}");
+                assert_eq!(
+                    lmr_cell(depth, move_count, 0, 200),
+                    original,
+                    "d={depth} m={move_count}"
+                );
             }
         }
     }

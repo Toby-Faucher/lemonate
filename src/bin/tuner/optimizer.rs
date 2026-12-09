@@ -34,13 +34,31 @@ pub fn format_weights(weights: &EvalWeights) -> String {
     out.push_str(&format_scalar("BACKWARD_PAWN_EG", weights.backward_pawn_eg));
     out.push_str(&format_array("PASSED_PAWN_MG", &weights.passed_pawn_mg));
     out.push_str(&format_array("PASSED_PAWN_EG", &weights.passed_pawn_eg));
-    out.push_str(&format_scalar("CONNECTED_PAWN_MG", weights.connected_pawn_mg));
-    out.push_str(&format_scalar("CONNECTED_PAWN_EG", weights.connected_pawn_eg));
+    out.push_str(&format_scalar(
+        "CONNECTED_PAWN_MG",
+        weights.connected_pawn_mg,
+    ));
+    out.push_str(&format_scalar(
+        "CONNECTED_PAWN_EG",
+        weights.connected_pawn_eg,
+    ));
 
-    out.push_str(&format_scalar("PAWN_SHIELD_CLOSE_MG", weights.pawn_shield_close_mg));
-    out.push_str(&format_scalar("PAWN_SHIELD_CLOSE_EG", weights.pawn_shield_close_eg));
-    out.push_str(&format_scalar("PAWN_SHIELD_FAR_MG", weights.pawn_shield_far_mg));
-    out.push_str(&format_scalar("PAWN_SHIELD_FAR_EG", weights.pawn_shield_far_eg));
+    out.push_str(&format_scalar(
+        "PAWN_SHIELD_CLOSE_MG",
+        weights.pawn_shield_close_mg,
+    ));
+    out.push_str(&format_scalar(
+        "PAWN_SHIELD_CLOSE_EG",
+        weights.pawn_shield_close_eg,
+    ));
+    out.push_str(&format_scalar(
+        "PAWN_SHIELD_FAR_MG",
+        weights.pawn_shield_far_mg,
+    ));
+    out.push_str(&format_scalar(
+        "PAWN_SHIELD_FAR_EG",
+        weights.pawn_shield_far_eg,
+    ));
     out.push_str(&format_scalar(
         "OPEN_FILE_NEAR_KING_MG",
         weights.open_file_near_king_mg,
@@ -58,29 +76,83 @@ pub fn format_weights(weights: &EvalWeights) -> String {
         weights.semi_open_file_near_king_eg,
     ));
 
-    out.push_str(&format_array("KNIGHT_MOBILITY_MG", &weights.knight_mobility_mg));
-    out.push_str(&format_array("KNIGHT_MOBILITY_EG", &weights.knight_mobility_eg));
-    out.push_str(&format_array("BISHOP_MOBILITY_MG", &weights.bishop_mobility_mg));
-    out.push_str(&format_array("BISHOP_MOBILITY_EG", &weights.bishop_mobility_eg));
+    out.push_str(&format_array(
+        "KNIGHT_MOBILITY_MG",
+        &weights.knight_mobility_mg,
+    ));
+    out.push_str(&format_array(
+        "KNIGHT_MOBILITY_EG",
+        &weights.knight_mobility_eg,
+    ));
+    out.push_str(&format_array(
+        "BISHOP_MOBILITY_MG",
+        &weights.bishop_mobility_mg,
+    ));
+    out.push_str(&format_array(
+        "BISHOP_MOBILITY_EG",
+        &weights.bishop_mobility_eg,
+    ));
     out.push_str(&format_array("ROOK_MOBILITY_MG", &weights.rook_mobility_mg));
     out.push_str(&format_array("ROOK_MOBILITY_EG", &weights.rook_mobility_eg));
-    out.push_str(&format_array("QUEEN_MOBILITY_MG", &weights.queen_mobility_mg));
-    out.push_str(&format_array("QUEEN_MOBILITY_EG", &weights.queen_mobility_eg));
+    out.push_str(&format_array(
+        "QUEEN_MOBILITY_MG",
+        &weights.queen_mobility_mg,
+    ));
+    out.push_str(&format_array(
+        "QUEEN_MOBILITY_EG",
+        &weights.queen_mobility_eg,
+    ));
     out.push_str(&format_scalar("BISHOP_PAIR_MG", weights.bishop_pair_mg));
     out.push_str(&format_scalar("BISHOP_PAIR_EG", weights.bishop_pair_eg));
 
-    out.push_str(&format_array("KING_ATTACKER_WEIGHT_MG", &weights.king_attacker_weight_mg));
-    out.push_str(&format_array("KING_ATTACKER_WEIGHT_EG", &weights.king_attacker_weight_eg));
-    out.push_str(&format_scalar("KING_ATTACK_VALUE_MG", weights.king_attack_value_mg));
-    out.push_str(&format_scalar("KING_ATTACK_VALUE_EG", weights.king_attack_value_eg));
-    out.push_str(&format_scalar("KING_WEAK_SQUARES_MG", weights.king_weak_squares_mg));
-    out.push_str(&format_scalar("KING_WEAK_SQUARES_EG", weights.king_weak_squares_eg));
-    out.push_str(&format_scalar("KING_NO_ENEMY_QUEEN_MG", weights.king_no_enemy_queen_mg));
-    out.push_str(&format_scalar("KING_NO_ENEMY_QUEEN_EG", weights.king_no_enemy_queen_eg));
-    out.push_str(&format_array("KING_SAFE_CHECK_MG", &weights.king_safe_check_mg));
-    out.push_str(&format_array("KING_SAFE_CHECK_EG", &weights.king_safe_check_eg));
-    out.push_str(&format_scalar("KING_SAFETY_ADJUST_MG", weights.king_safety_adjust_mg));
-    out.push_str(&format_scalar("KING_SAFETY_ADJUST_EG", weights.king_safety_adjust_eg));
+    out.push_str(&format_array(
+        "KING_ATTACKER_WEIGHT_MG",
+        &weights.king_attacker_weight_mg,
+    ));
+    out.push_str(&format_array(
+        "KING_ATTACKER_WEIGHT_EG",
+        &weights.king_attacker_weight_eg,
+    ));
+    out.push_str(&format_scalar(
+        "KING_ATTACK_VALUE_MG",
+        weights.king_attack_value_mg,
+    ));
+    out.push_str(&format_scalar(
+        "KING_ATTACK_VALUE_EG",
+        weights.king_attack_value_eg,
+    ));
+    out.push_str(&format_scalar(
+        "KING_WEAK_SQUARES_MG",
+        weights.king_weak_squares_mg,
+    ));
+    out.push_str(&format_scalar(
+        "KING_WEAK_SQUARES_EG",
+        weights.king_weak_squares_eg,
+    ));
+    out.push_str(&format_scalar(
+        "KING_NO_ENEMY_QUEEN_MG",
+        weights.king_no_enemy_queen_mg,
+    ));
+    out.push_str(&format_scalar(
+        "KING_NO_ENEMY_QUEEN_EG",
+        weights.king_no_enemy_queen_eg,
+    ));
+    out.push_str(&format_array(
+        "KING_SAFE_CHECK_MG",
+        &weights.king_safe_check_mg,
+    ));
+    out.push_str(&format_array(
+        "KING_SAFE_CHECK_EG",
+        &weights.king_safe_check_eg,
+    ));
+    out.push_str(&format_scalar(
+        "KING_SAFETY_ADJUST_MG",
+        weights.king_safety_adjust_mg,
+    ));
+    out.push_str(&format_scalar(
+        "KING_SAFETY_ADJUST_EG",
+        weights.king_safety_adjust_eg,
+    ));
 
     out
 }
@@ -303,7 +375,10 @@ const fn king_attacks_u64(sq: usize) -> u64 {
     let b = 1u64 << sq;
     let not_a = !lemonate::FILE_A.0;
     let not_h = !lemonate::FILE_H.0;
-    (b << 8) | (b >> 8) | (((b << 1) | (b << 9) | (b >> 7)) & not_a) | (((b >> 1) | (b >> 9) | (b << 7)) & not_h)
+    (b << 8)
+        | (b >> 8)
+        | (((b << 1) | (b << 9) | (b >> 7)) & not_a)
+        | (((b >> 1) | (b >> 9) | (b << 7)) & not_h)
 }
 
 /// The king zone for a king of `color` on `sq`, replicating
@@ -314,7 +389,11 @@ fn king_zone(color: lemonate::Color, sq: usize) -> lemonate::Bitboard {
     use lemonate::{Bitboard, Color};
     let k = king_attacks_u64(sq);
     let base = k | (1u64 << sq);
-    let mut zone = if color == Color::White { base | (k << 8) } else { base | (k >> 8) };
+    let mut zone = if color == Color::White {
+        base | (k << 8)
+    } else {
+        base | (k >> 8)
+    };
     if sq.is_multiple_of(8) {
         zone |= zone << 1;
     }
@@ -403,7 +482,7 @@ struct Features {
 
 impl Features {
     fn build(positions: &[LabeledPosition], initial: &EvalWeights) -> Self {
-        use lemonate::{Bitboard, Color, ATTACK_TABLE};
+        use lemonate::{ATTACK_TABLE, Bitboard, Color};
         let weights = initial.to_vec();
         let n = positions.len();
         let evaluator = Evaluator::new();
@@ -414,10 +493,14 @@ impl Features {
         // through the public `terms` API (exact mg/eg counts, no taper).
         let mut pawn_probe = EvalWeights::DEFAULT;
         for f in [
-            &mut pawn_probe.doubled_pawn_mg, &mut pawn_probe.doubled_pawn_eg,
-            &mut pawn_probe.isolated_pawn_mg, &mut pawn_probe.isolated_pawn_eg,
-            &mut pawn_probe.backward_pawn_mg, &mut pawn_probe.backward_pawn_eg,
-            &mut pawn_probe.connected_pawn_mg, &mut pawn_probe.connected_pawn_eg,
+            &mut pawn_probe.doubled_pawn_mg,
+            &mut pawn_probe.doubled_pawn_eg,
+            &mut pawn_probe.isolated_pawn_mg,
+            &mut pawn_probe.isolated_pawn_eg,
+            &mut pawn_probe.backward_pawn_mg,
+            &mut pawn_probe.backward_pawn_eg,
+            &mut pawn_probe.connected_pawn_mg,
+            &mut pawn_probe.connected_pawn_eg,
         ] {
             *f = 0;
         }
@@ -503,10 +586,22 @@ impl Features {
                     pawn_probe.passed_pawn_mg = [0; 8];
                     pawn_probe.passed_pawn_eg = [0; 8];
                     match probe_id {
-                        0 => { pawn_probe.doubled_pawn_mg = 1; pawn_probe.doubled_pawn_eg = 1; }
-                        1 => { pawn_probe.isolated_pawn_mg = 1; pawn_probe.isolated_pawn_eg = 1; }
-                        2 => { pawn_probe.backward_pawn_mg = 1; pawn_probe.backward_pawn_eg = 1; }
-                        3 => { pawn_probe.connected_pawn_mg = 1; pawn_probe.connected_pawn_eg = 1; }
+                        0 => {
+                            pawn_probe.doubled_pawn_mg = 1;
+                            pawn_probe.doubled_pawn_eg = 1;
+                        }
+                        1 => {
+                            pawn_probe.isolated_pawn_mg = 1;
+                            pawn_probe.isolated_pawn_eg = 1;
+                        }
+                        2 => {
+                            pawn_probe.backward_pawn_mg = 1;
+                            pawn_probe.backward_pawn_eg = 1;
+                        }
+                        3 => {
+                            pawn_probe.connected_pawn_mg = 1;
+                            pawn_probe.connected_pawn_eg = 1;
+                        }
                         _ => {
                             pawn_probe.passed_pawn_mg[probe_id - 4] = 1;
                             pawn_probe.passed_pawn_eg[probe_id - 4] = 1;
@@ -514,10 +609,22 @@ impl Features {
                     }
                     let (mg, eg) = pawn_eval.terms(wp, bp, &pawn_probe);
                     match probe_id {
-                        0 => { pawn_counts[0] = mg; pawn_counts[1] = eg; }
-                        1 => { pawn_counts[2] = mg; pawn_counts[3] = eg; }
-                        2 => { pawn_counts[4] = mg; pawn_counts[5] = eg; }
-                        3 => { pawn_counts[22] = mg; pawn_counts[23] = eg; }
+                        0 => {
+                            pawn_counts[0] = mg;
+                            pawn_counts[1] = eg;
+                        }
+                        1 => {
+                            pawn_counts[2] = mg;
+                            pawn_counts[3] = eg;
+                        }
+                        2 => {
+                            pawn_counts[4] = mg;
+                            pawn_counts[5] = eg;
+                        }
+                        3 => {
+                            pawn_counts[22] = mg;
+                            pawn_counts[23] = eg;
+                        }
                         _ => {
                             pawn_counts[6 + probe_id - 4] = mg;
                             pawn_counts[14 + probe_id - 4] = eg;
@@ -528,17 +635,45 @@ impl Features {
 
             // ---- Mobility counts and attack maps (one walk) ----------
             let kings = [
-                board.piece_bitboard(Color::White, lemonate::PieceType::King).0.trailing_zeros() as usize,
-                board.piece_bitboard(Color::Black, lemonate::PieceType::King).0.trailing_zeros() as usize,
+                board
+                    .piece_bitboard(Color::White, lemonate::PieceType::King)
+                    .0
+                    .trailing_zeros() as usize,
+                board
+                    .piece_bitboard(Color::Black, lemonate::PieceType::King)
+                    .0
+                    .trailing_zeros() as usize,
             ];
             let colors = [Color::White, Color::Black];
             let pawn_atk: [(Bitboard, Bitboard); 2] = [
-                pawn_attacks_pair(board.piece_bitboard(Color::White, lemonate::PieceType::Pawn), Color::White),
-                pawn_attacks_pair(board.piece_bitboard(Color::Black, lemonate::PieceType::Pawn), Color::Black),
+                pawn_attacks_pair(
+                    board.piece_bitboard(Color::White, lemonate::PieceType::Pawn),
+                    Color::White,
+                ),
+                pawn_attacks_pair(
+                    board.piece_bitboard(Color::Black, lemonate::PieceType::Pawn),
+                    Color::Black,
+                ),
             ];
             let mut attacks: [AttackWalk; 2] = [
-                AttackWalk { all: Bitboard(0), twice: Bitboard(0), by: [Bitboard(0); 6], target_zone: Bitboard(0), zone_attackers: 0, zone_attacks: 0, zone_attacker_counts: [0; 4] },
-                AttackWalk { all: Bitboard(0), twice: Bitboard(0), by: [Bitboard(0); 6], target_zone: Bitboard(0), zone_attackers: 0, zone_attacks: 0, zone_attacker_counts: [0; 4] },
+                AttackWalk {
+                    all: Bitboard(0),
+                    twice: Bitboard(0),
+                    by: [Bitboard(0); 6],
+                    target_zone: Bitboard(0),
+                    zone_attackers: 0,
+                    zone_attacks: 0,
+                    zone_attacker_counts: [0; 4],
+                },
+                AttackWalk {
+                    all: Bitboard(0),
+                    twice: Bitboard(0),
+                    by: [Bitboard(0); 6],
+                    target_zone: Bitboard(0),
+                    zone_attackers: 0,
+                    zone_attacks: 0,
+                    zone_attacker_counts: [0; 4],
+                },
             ];
             for ci in 0..2 {
                 let them = 1 - ci;
@@ -588,7 +723,11 @@ impl Features {
                         mobility_counts[MOB_MG_BASE[pi] - 800 + MOB_LEN[pi] + mob] += sign;
                     }
                 }
-                if board.piece_bitboard(*color, lemonate::PieceType::Bishop).count_pieces() >= 2 {
+                if board
+                    .piece_bitboard(*color, lemonate::PieceType::Bishop)
+                    .count_pieces()
+                    >= 2
+                {
                     mobility_counts[132] += sign; // bishop_pair_mg
                     mobility_counts[133] += sign; // bishop_pair_eg
                 }
@@ -657,30 +796,40 @@ impl Features {
                 let zone = king_zone(*color, king_sq_idx);
                 let weak = theirs.all
                     & !ours.twice
-                    & (!ours.all | ours.by[lemonate::PieceType::Queen as usize] | ours.by[lemonate::PieceType::King as usize]);
+                    & (!ours.all
+                        | ours.by[lemonate::PieceType::Queen as usize]
+                        | ours.by[lemonate::PieceType::King as usize]);
                 let scaled_attacks = 9 * theirs.zone_attacks / zone.count_pieces() as i32;
-                let safe = !board.color_bitboard(colors[them]) & (!ours.all | (weak & theirs.twice));
+                let safe =
+                    !board.color_bitboard(colors[them]) & (!ours.all | (weak & theirs.twice));
                 let occupied = blockers;
                 let king_sq = lemonate::Square::from_index(king_sq_idx);
                 let knight_threats = ATTACK_TABLE.knight_attacks(king_sq);
                 let bishop_threats = if (theirs.by[lemonate::PieceType::Bishop as usize]
-                    | theirs.by[lemonate::PieceType::Queen as usize]).is_not_empty() {
+                    | theirs.by[lemonate::PieceType::Queen as usize])
+                    .is_not_empty()
+                {
                     ATTACK_TABLE.bishop_attacks(king_sq, occupied)
                 } else {
                     Bitboard(0)
                 };
                 let rook_threats = if (theirs.by[lemonate::PieceType::Rook as usize]
-                    | theirs.by[lemonate::PieceType::Queen as usize]).is_not_empty() {
+                    | theirs.by[lemonate::PieceType::Queen as usize])
+                    .is_not_empty()
+                {
                     ATTACK_TABLE.rook_attacks(king_sq, occupied)
                 } else {
                     Bitboard(0)
                 };
                 let by_idx = |p: lemonate::PieceType| theirs.by[p as usize];
                 let checks = [
-                    (knight_threats & safe & by_idx(lemonate::PieceType::Knight)).count_pieces() as i32,
-                    (bishop_threats & safe & by_idx(lemonate::PieceType::Bishop)).count_pieces() as i32,
+                    (knight_threats & safe & by_idx(lemonate::PieceType::Knight)).count_pieces()
+                        as i32,
+                    (bishop_threats & safe & by_idx(lemonate::PieceType::Bishop)).count_pieces()
+                        as i32,
                     (rook_threats & safe & by_idx(lemonate::PieceType::Rook)).count_pieces() as i32,
-                    ((bishop_threats | rook_threats) & safe & by_idx(lemonate::PieceType::Queen)).count_pieces() as i32,
+                    ((bishop_threats | rook_threats) & safe & by_idx(lemonate::PieceType::Queen))
+                        .count_pieces() as i32,
                 ];
                 danger_sides[us] = DangerSide {
                     active: true,
@@ -719,8 +868,8 @@ impl Features {
                 out_vals[us * 2] = danger_mg(s_mg);
                 out_vals[us * 2 + 1] = danger_eg(s_eg);
             }
-            let danger_num = phase * (out_vals[0] - out_vals[2])
-                + eg_phase * (out_vals[1] - out_vals[3]);
+            let danger_num =
+                phase * (out_vals[0] - out_vals[2]) + eg_phase * (out_vals[1] - out_vals[3]);
 
             // ---- Push inverted linear features; accumulate numerators
             let mut comp_num = [0i32; 4];
@@ -745,30 +894,42 @@ impl Features {
             }
             // Pawn structure.
             for (rel, &count) in pawn_counts.iter().enumerate() {
-                if count == 0 { continue; }
+                if count == 0 {
+                    continue;
+                }
                 let widx = 768 + rel;
                 let coeff = count * if weight_is_mg(widx) { phase } else { eg_phase };
-                if coeff == 0 { continue; }
+                if coeff == 0 {
+                    continue;
+                }
                 features.linear[widx].push((pos32, coeff));
                 comp_num[COMP_PAWN] += coeff * weights[widx];
             }
             // King shield/open (linear part of king safety).
             let mut ks_lin_num = 0i32;
             for (rel, &count) in ks_counts.iter().enumerate() {
-                if count == 0 { continue; }
+                if count == 0 {
+                    continue;
+                }
                 let widx = 792 + rel;
                 let coeff = count * if weight_is_mg(widx) { phase } else { eg_phase };
-                if coeff == 0 { continue; }
+                if coeff == 0 {
+                    continue;
+                }
                 features.linear[widx].push((pos32, coeff));
                 ks_lin_num += coeff * weights[widx];
             }
             comp_num[COMP_KING_SAFETY] = ks_lin_num + danger_num;
             // Mobility.
             for (rel, &count) in mobility_counts.iter().enumerate() {
-                if count == 0 { continue; }
+                if count == 0 {
+                    continue;
+                }
                 let widx = 800 + rel;
                 let coeff = count * if weight_is_mg(widx) { phase } else { eg_phase };
-                if coeff == 0 { continue; }
+                if coeff == 0 {
+                    continue;
+                }
                 features.linear[widx].push((pos32, coeff));
                 comp_num[COMP_MOBILITY] += coeff * weights[widx];
             }
@@ -871,7 +1032,14 @@ pub fn coordinate_descent(
     k: f64,
     max_sweeps: usize,
 ) -> (EvalWeights, f64) {
-    coordinate_descent_range(positions, initial, k, max_sweeps, 0..lemonate::WEIGHT_COUNT, 1)
+    coordinate_descent_range(
+        positions,
+        initial,
+        k,
+        max_sweeps,
+        0..lemonate::WEIGHT_COUNT,
+        1,
+    )
 }
 
 /// [`coordinate_descent`] over only the parameters at `range` in `EvalWeights::to_vec`,
@@ -913,7 +1081,13 @@ pub fn coordinate_descent_range(
                 let trial_sse = if i < LINEAR_WEIGHTS {
                     trial_linear(&mut features, i, delta, k, &mut linear_scratch)
                 } else {
-                    trial_attack(&mut features, i - LINEAR_WEIGHTS, delta, k, &mut attack_scratch)
+                    trial_attack(
+                        &mut features,
+                        i - LINEAR_WEIGHTS,
+                        delta,
+                        k,
+                        &mut attack_scratch,
+                    )
                 };
                 if trial_sse / n as f64 >= best_error {
                     continue;
@@ -964,7 +1138,12 @@ fn trial_linear(
             let new_eval = features.eval[p] - features.comp_tapered[p][comp] + new_tapered;
             let diff = features.result[p] - sigmoid(new_eval as f64, k);
             let contrib = diff * diff;
-            scratch.push(LinearTrial { pos: p as u32, new_num, new_eval, contrib });
+            scratch.push(LinearTrial {
+                pos: p as u32,
+                new_num,
+                new_eval,
+                contrib,
+            });
             total += contrib;
             ai += 1;
         } else {
@@ -1019,11 +1198,12 @@ fn trial_attack(
                 new_out[3] = danger_eg(new_s[3]);
             }
             let phase = features.phase[p];
-            let danger_num = phase * (new_out[0] - new_out[2])
-                + (MAX_PHASE - phase) * (new_out[1] - new_out[3]);
+            let danger_num =
+                phase * (new_out[0] - new_out[2]) + (MAX_PHASE - phase) * (new_out[1] - new_out[3]);
             let new_ks_num = features.ks_lin_num[p] + danger_num;
             let new_tapered = taper_from_numerator(new_ks_num);
-            let new_eval = features.eval[p] - features.comp_tapered[p][COMP_KING_SAFETY] + new_tapered;
+            let new_eval =
+                features.eval[p] - features.comp_tapered[p][COMP_KING_SAFETY] + new_tapered;
             let diff = features.result[p] - sigmoid(new_eval as f64, k);
             let contrib = diff * diff;
             scratch.push(AttackTrial {
@@ -1241,10 +1421,14 @@ mod tests {
     ];
 
     fn pool_positions() -> Vec<LabeledPosition> {
-        POOL_FENS.iter().enumerate().map(|(i, fen)| LabeledPosition {
-            board: Board::from_fen(fen).unwrap(),
-            result: [1.0, 0.0, 0.5][i % 3],
-        }).collect()
+        POOL_FENS
+            .iter()
+            .enumerate()
+            .map(|(i, fen)| LabeledPosition {
+                board: Board::from_fen(fen).unwrap(),
+                result: [1.0, 0.0, 0.5][i % 3],
+            })
+            .collect()
     }
 
     #[test]
@@ -1255,20 +1439,32 @@ mod tests {
         let evaluator = Evaluator::new();
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next = move || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (state >> 33) as i32
         };
         for trial in 0..16 {
             let mut v = Vec::with_capacity(lemonate::WEIGHT_COUNT);
             for i in 0..lemonate::WEIGHT_COUNT {
-                let span = if i < 768 { 501 } else if i < 934 { 161 } else { 241 };
+                let span = if i < 768 {
+                    501
+                } else if i < 934 {
+                    161
+                } else {
+                    241
+                };
                 v.push(next().rem_euclid(span) - span / 2);
             }
             let weights = EvalWeights::from_vec(&v);
             let features = Features::build(&positions, &weights);
             for (p, pos) in positions.iter().enumerate() {
                 let direct = evaluator.static_eval_white_pov(&pos.board, &weights);
-                assert_eq!(features.eval[p], direct, "trial {trial} position {p} ({})", POOL_FENS[p]);
+                assert_eq!(
+                    features.eval[p], direct,
+                    "trial {trial} position {p} ({})",
+                    POOL_FENS[p]
+                );
             }
         }
     }
@@ -1310,8 +1506,15 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(tuned.to_vec(), params, "feature descent diverged from reference descent");
-        assert!((final_error - best).abs() < 1e-12, "{final_error} vs {best}");
+        assert_eq!(
+            tuned.to_vec(),
+            params,
+            "feature descent diverged from reference descent"
+        );
+        assert!(
+            (final_error - best).abs() < 1e-12,
+            "{final_error} vs {best}"
+        );
     }
 
     #[test]
@@ -1324,11 +1527,18 @@ mod tests {
         let mut state = 12345u64;
         let mut positions = Vec::new();
         for _ in 0..120 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let fen = POOL_FENS[((state >> 33) as usize) % POOL_FENS.len()];
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let result = [1.0, 0.0, 0.5][((state >> 33) as usize) % 3];
-            positions.push(LabeledPosition { board: Board::from_fen(fen).unwrap(), result });
+            positions.push(LabeledPosition {
+                board: Board::from_fen(fen).unwrap(),
+                result,
+            });
         }
         let k = fit_k(&positions, &EvalWeights::DEFAULT);
         let (tuned, _error) = coordinate_descent(&positions, &EvalWeights::DEFAULT, k, 3);
@@ -1337,7 +1547,10 @@ mod tests {
             hash ^= *b as u64;
             hash = hash.wrapping_mul(0x100_0000_01b3);
         }
-        assert_eq!(hash, 0xfd6e_30bb_9246_c8f8, "golden tuned weights changed (k={k})");
+        assert_eq!(
+            hash, 0xfd6e_30bb_9246_c8f8,
+            "golden tuned weights changed (k={k})"
+        );
     }
 
     /// Only White has the bishop pair and doubled pawns: in the pool these all cancel out or
@@ -1361,7 +1574,9 @@ mod tests {
         let evaluator = Evaluator::new();
         let mut state = 0x0bad_5eed_1234_5678u64;
         let mut next = move || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (state >> 33) as i32
         };
         let k = 1.3;
@@ -1373,7 +1588,13 @@ mod tests {
             } else {
                 (0..lemonate::WEIGHT_COUNT)
                     .map(|i| {
-                        let span = if i < 768 { 501 } else if i < 934 { 161 } else { 241 };
+                        let span = if i < 768 {
+                            501
+                        } else if i < 934 {
+                            161
+                        } else {
+                            241
+                        };
                         next().rem_euclid(span) - span / 2
                     })
                     .collect()
@@ -1386,7 +1607,13 @@ mod tests {
                     trial_linear(&mut features, i, delta, k, &mut linear_scratch);
                     apply_linear(&mut features, component_of(i), &linear_scratch);
                 } else {
-                    trial_attack(&mut features, i - LINEAR_WEIGHTS, delta, k, &mut attack_scratch);
+                    trial_attack(
+                        &mut features,
+                        i - LINEAR_WEIGHTS,
+                        delta,
+                        k,
+                        &mut attack_scratch,
+                    );
                     apply_attack(&mut features, &attack_scratch);
                 }
                 params[i] += delta;
@@ -1410,7 +1637,16 @@ mod tests {
         positions.push(imbalanced_position());
         let features = Features::build(&positions, &EvalWeights::DEFAULT);
         // Doubled pawns, a pawn-shield term, each piece's mobility table, the bishop pair.
-        let classes = [768..770, 792..794, 800..818, 818..846, 846..876, 876..932, 932..933, 933..934];
+        let classes = [
+            768..770,
+            792..794,
+            800..818,
+            818..846,
+            846..876,
+            876..932,
+            932..933,
+            933..934,
+        ];
         for range in classes {
             assert!(
                 range.clone().any(|w| !features.linear[w].is_empty()),
@@ -1418,7 +1654,10 @@ mod tests {
             );
         }
         for o in [0, 4, 8, 9, 22, 23] {
-            assert!(!features.attack[o].is_empty(), "king-attack weight {o} has no feature");
+            assert!(
+                !features.attack[o].is_empty(),
+                "king-attack weight {o} has no feature"
+            );
         }
     }
 }

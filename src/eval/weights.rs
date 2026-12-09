@@ -1,14 +1,14 @@
 use super::king_safety::{
-    KING_ATTACKER_WEIGHT_EG, KING_ATTACKER_WEIGHT_MG, KING_ATTACK_VALUE_EG, KING_ATTACK_VALUE_MG,
-    KING_NO_ENEMY_QUEEN_EG, KING_NO_ENEMY_QUEEN_MG, KING_SAFETY_ADJUST_EG, KING_SAFETY_ADJUST_MG,
-    KING_SAFE_CHECK_EG, KING_SAFE_CHECK_MG, KING_WEAK_SQUARES_EG, KING_WEAK_SQUARES_MG,
+    KING_ATTACK_VALUE_EG, KING_ATTACK_VALUE_MG, KING_ATTACKER_WEIGHT_EG, KING_ATTACKER_WEIGHT_MG,
+    KING_NO_ENEMY_QUEEN_EG, KING_NO_ENEMY_QUEEN_MG, KING_SAFE_CHECK_EG, KING_SAFE_CHECK_MG,
+    KING_SAFETY_ADJUST_EG, KING_SAFETY_ADJUST_MG, KING_WEAK_SQUARES_EG, KING_WEAK_SQUARES_MG,
     OPEN_FILE_NEAR_KING_EG, OPEN_FILE_NEAR_KING_MG, PAWN_SHIELD_CLOSE_EG, PAWN_SHIELD_CLOSE_MG,
     PAWN_SHIELD_FAR_EG, PAWN_SHIELD_FAR_MG, SEMI_OPEN_FILE_NEAR_KING_EG,
     SEMI_OPEN_FILE_NEAR_KING_MG,
 };
 use super::mobility::{
-    BISHOP_MOBILITY_EG, BISHOP_MOBILITY_MG, BISHOP_PAIR_EG, BISHOP_PAIR_MG, KNIGHT_MOBILITY_EG, KNIGHT_MOBILITY_MG,
-    QUEEN_MOBILITY_EG, QUEEN_MOBILITY_MG, ROOK_MOBILITY_EG, ROOK_MOBILITY_MG,
+    BISHOP_MOBILITY_EG, BISHOP_MOBILITY_MG, BISHOP_PAIR_EG, BISHOP_PAIR_MG, KNIGHT_MOBILITY_EG,
+    KNIGHT_MOBILITY_MG, QUEEN_MOBILITY_EG, QUEEN_MOBILITY_MG, ROOK_MOBILITY_EG, ROOK_MOBILITY_MG,
 };
 use super::pawn_structure::{
     BACKWARD_PAWN_EG, BACKWARD_PAWN_MG, CONNECTED_PAWN_EG, CONNECTED_PAWN_MG, DOUBLED_PAWN_EG,
@@ -343,18 +343,54 @@ mod tests {
 
     #[test]
     fn default_pst_matches_original_tables() {
-        assert_eq!(EvalWeights::DEFAULT.pst_mg[PieceType::Pawn as usize], MG_PAWN_TABLE);
-        assert_eq!(EvalWeights::DEFAULT.pst_mg[PieceType::Knight as usize], MG_KNIGHT_TABLE);
-        assert_eq!(EvalWeights::DEFAULT.pst_mg[PieceType::Bishop as usize], MG_BISHOP_TABLE);
-        assert_eq!(EvalWeights::DEFAULT.pst_mg[PieceType::Rook as usize], MG_ROOK_TABLE);
-        assert_eq!(EvalWeights::DEFAULT.pst_mg[PieceType::Queen as usize], MG_QUEEN_TABLE);
-        assert_eq!(EvalWeights::DEFAULT.pst_mg[PieceType::King as usize], MG_KING_TABLE);
-        assert_eq!(EvalWeights::DEFAULT.pst_eg[PieceType::Pawn as usize], EG_PAWN_TABLE);
-        assert_eq!(EvalWeights::DEFAULT.pst_eg[PieceType::Knight as usize], EG_KNIGHT_TABLE);
-        assert_eq!(EvalWeights::DEFAULT.pst_eg[PieceType::Bishop as usize], EG_BISHOP_TABLE);
-        assert_eq!(EvalWeights::DEFAULT.pst_eg[PieceType::Rook as usize], EG_ROOK_TABLE);
-        assert_eq!(EvalWeights::DEFAULT.pst_eg[PieceType::Queen as usize], EG_QUEEN_TABLE);
-        assert_eq!(EvalWeights::DEFAULT.pst_eg[PieceType::King as usize], EG_KING_TABLE);
+        assert_eq!(
+            EvalWeights::DEFAULT.pst_mg[PieceType::Pawn as usize],
+            MG_PAWN_TABLE
+        );
+        assert_eq!(
+            EvalWeights::DEFAULT.pst_mg[PieceType::Knight as usize],
+            MG_KNIGHT_TABLE
+        );
+        assert_eq!(
+            EvalWeights::DEFAULT.pst_mg[PieceType::Bishop as usize],
+            MG_BISHOP_TABLE
+        );
+        assert_eq!(
+            EvalWeights::DEFAULT.pst_mg[PieceType::Rook as usize],
+            MG_ROOK_TABLE
+        );
+        assert_eq!(
+            EvalWeights::DEFAULT.pst_mg[PieceType::Queen as usize],
+            MG_QUEEN_TABLE
+        );
+        assert_eq!(
+            EvalWeights::DEFAULT.pst_mg[PieceType::King as usize],
+            MG_KING_TABLE
+        );
+        assert_eq!(
+            EvalWeights::DEFAULT.pst_eg[PieceType::Pawn as usize],
+            EG_PAWN_TABLE
+        );
+        assert_eq!(
+            EvalWeights::DEFAULT.pst_eg[PieceType::Knight as usize],
+            EG_KNIGHT_TABLE
+        );
+        assert_eq!(
+            EvalWeights::DEFAULT.pst_eg[PieceType::Bishop as usize],
+            EG_BISHOP_TABLE
+        );
+        assert_eq!(
+            EvalWeights::DEFAULT.pst_eg[PieceType::Rook as usize],
+            EG_ROOK_TABLE
+        );
+        assert_eq!(
+            EvalWeights::DEFAULT.pst_eg[PieceType::Queen as usize],
+            EG_QUEEN_TABLE
+        );
+        assert_eq!(
+            EvalWeights::DEFAULT.pst_eg[PieceType::King as usize],
+            EG_KING_TABLE
+        );
     }
 
     #[test]
@@ -373,12 +409,24 @@ mod tests {
 
     #[test]
     fn default_king_safety_matches_originals() {
-        assert_eq!(EvalWeights::DEFAULT.pawn_shield_close_mg, PAWN_SHIELD_CLOSE_MG);
-        assert_eq!(EvalWeights::DEFAULT.pawn_shield_close_eg, PAWN_SHIELD_CLOSE_EG);
+        assert_eq!(
+            EvalWeights::DEFAULT.pawn_shield_close_mg,
+            PAWN_SHIELD_CLOSE_MG
+        );
+        assert_eq!(
+            EvalWeights::DEFAULT.pawn_shield_close_eg,
+            PAWN_SHIELD_CLOSE_EG
+        );
         assert_eq!(EvalWeights::DEFAULT.pawn_shield_far_mg, PAWN_SHIELD_FAR_MG);
         assert_eq!(EvalWeights::DEFAULT.pawn_shield_far_eg, PAWN_SHIELD_FAR_EG);
-        assert_eq!(EvalWeights::DEFAULT.open_file_near_king_mg, OPEN_FILE_NEAR_KING_MG);
-        assert_eq!(EvalWeights::DEFAULT.open_file_near_king_eg, OPEN_FILE_NEAR_KING_EG);
+        assert_eq!(
+            EvalWeights::DEFAULT.open_file_near_king_mg,
+            OPEN_FILE_NEAR_KING_MG
+        );
+        assert_eq!(
+            EvalWeights::DEFAULT.open_file_near_king_eg,
+            OPEN_FILE_NEAR_KING_EG
+        );
         assert_eq!(
             EvalWeights::DEFAULT.semi_open_file_near_king_mg,
             SEMI_OPEN_FILE_NEAR_KING_MG
@@ -418,7 +466,10 @@ mod tests {
         // plus (9+9+14+14+15+15+28+28) = 132 mobility values,
         // plus 2 bishop-pair scalars,
         // plus 24 king-attack values (4+4 attacker weights, 6 scalars, 4+4 checks, 2 adjust).
-        assert_eq!(EvalWeights::DEFAULT.to_vec().len(), 768 + 24 + 8 + 132 + 2 + 24);
+        assert_eq!(
+            EvalWeights::DEFAULT.to_vec().len(),
+            768 + 24 + 8 + 132 + 2 + 24
+        );
         assert_eq!(WEIGHT_COUNT, 768 + 24 + 8 + 132 + 2 + 24);
     }
 

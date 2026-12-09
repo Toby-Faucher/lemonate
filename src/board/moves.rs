@@ -54,7 +54,11 @@ impl Move {
 fn capture_square_of(mv: &Move) -> Option<Square> {
     mv.captured?;
     Some(if mv.move_type == MoveType::EnPassant {
-        let direction: i8 = if mv.piece.color == Color::White { -1 } else { 1 };
+        let direction: i8 = if mv.piece.color == Color::White {
+            -1
+        } else {
+            1
+        };
         Square::from_coords(mv.to.file(), (mv.to.rank() as i8 + direction) as u8)
     } else {
         mv.to
@@ -109,8 +113,8 @@ impl Board {
             // an empty pinned set per move would be pure overhead.
             for r in 0..buf.len() {
                 let mv = buf[r];
-                let needs_test = mv.piece.piece_type == PieceType::King
-                    || mv.move_type == MoveType::EnPassant;
+                let needs_test =
+                    mv.piece.piece_type == PieceType::King || mv.move_type == MoveType::EnPassant;
                 if !needs_test || self.is_legal_move_fast(mv) {
                     buf[w] = mv;
                     w += 1;
@@ -174,10 +178,16 @@ impl Board {
         let enemy = color.opposite();
         let king_bb = self.piece_bitboards[color as usize][PieceType::King as usize];
         let Some(king_sq) = king_bb.into_iter().next() else {
-            return LegalityContext { test_all: true, pinned: Bitboard::EMPTY };
+            return LegalityContext {
+                test_all: true,
+                pinned: Bitboard::EMPTY,
+            };
         };
         if self.is_square_attacked(king_sq, enemy) {
-            return LegalityContext { test_all: true, pinned: Bitboard::EMPTY };
+            return LegalityContext {
+                test_all: true,
+                pinned: Bitboard::EMPTY,
+            };
         }
 
         // A piece is pinned when it is the only piece between the king and an enemy slider
@@ -212,7 +222,10 @@ impl Board {
             }
         }
 
-        LegalityContext { test_all: false, pinned }
+        LegalityContext {
+            test_all: false,
+            pinned,
+        }
     }
 
     /// Legality of a pseudo-legal move given the per-position `ctx`.
@@ -324,13 +337,21 @@ impl Board {
                 }
                 // Opposite-coloured bishops, one each and nothing else.
                 b == 2
-                    && self.piece_bitboard(Color::White, PieceType::Bishop).count_pieces() == 1
-                    && self.piece_bitboard(Color::Black, PieceType::Bishop).count_pieces() == 1
+                    && self
+                        .piece_bitboard(Color::White, PieceType::Bishop)
+                        .count_pieces()
+                        == 1
+                    && self
+                        .piece_bitboard(Color::Black, PieceType::Bishop)
+                        .count_pieces()
+                        == 1
             }
             (1, 0) => true,
             // K+N+N v K: both knights belong to one side.
             (2, 0) => {
-                self.piece_bitboard(Color::White, PieceType::Knight).count_pieces() != 1
+                self.piece_bitboard(Color::White, PieceType::Knight)
+                    .count_pieces()
+                    != 1
             }
             _ => false,
         }
@@ -350,7 +371,11 @@ impl Board {
             knights |= self.piece_bitboard(color, PieceType::Knight);
             bishops |= self.piece_bitboard(color, PieceType::Bishop);
         }
-        if heavy.is_empty() { Some((knights, bishops)) } else { None }
+        if heavy.is_empty() {
+            Some((knights, bishops))
+        } else {
+            None
+        }
     }
 
     /// True if every square in `bb` has the same colour (vacuously true when empty).
@@ -403,7 +428,13 @@ impl Board {
         }
     }
 
-    fn generate_knight_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
+    fn generate_knight_moves(
+        &self,
+        from: Square,
+        friendly: Bitboard,
+        enemy: Bitboard,
+        moves: &mut Vec<Move>,
+    ) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Knight,
@@ -437,7 +468,13 @@ impl Board {
         }
     }
 
-    fn generate_bishop_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
+    fn generate_bishop_moves(
+        &self,
+        from: Square,
+        friendly: Bitboard,
+        enemy: Bitboard,
+        moves: &mut Vec<Move>,
+    ) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Bishop,
@@ -468,7 +505,13 @@ impl Board {
         }
     }
 
-    fn generate_rook_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
+    fn generate_rook_moves(
+        &self,
+        from: Square,
+        friendly: Bitboard,
+        enemy: Bitboard,
+        moves: &mut Vec<Move>,
+    ) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Rook,
@@ -499,7 +542,13 @@ impl Board {
         }
     }
 
-    fn generate_queen_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
+    fn generate_queen_moves(
+        &self,
+        from: Square,
+        friendly: Bitboard,
+        enemy: Bitboard,
+        moves: &mut Vec<Move>,
+    ) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Queen,
@@ -530,7 +579,13 @@ impl Board {
         }
     }
 
-    fn generate_king_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
+    fn generate_king_moves(
+        &self,
+        from: Square,
+        friendly: Bitboard,
+        enemy: Bitboard,
+        moves: &mut Vec<Move>,
+    ) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::King,
@@ -609,8 +664,14 @@ impl Board {
         let home_rank = king_home.rank();
         let empty = |file: u8| !self.all_pieces.is_set(Square::from_coords(file, home_rank));
         let (ks_right, qs_right) = match color {
-            Color::White => (self.castling_rights.white_kingside(), self.castling_rights.white_queenside()),
-            Color::Black => (self.castling_rights.black_kingside(), self.castling_rights.black_queenside()),
+            Color::White => (
+                self.castling_rights.white_kingside(),
+                self.castling_rights.white_queenside(),
+            ),
+            Color::Black => (
+                self.castling_rights.black_kingside(),
+                self.castling_rights.black_queenside(),
+            ),
         };
         let ks_clear = ks_right && rook_home(ks_rook_sq) && empty(5) && empty(6);
         let qs_clear = qs_right && rook_home(qs_rook_sq) && empty(3) && empty(2) && empty(1);
@@ -1131,7 +1192,12 @@ mod tests {
 
             // has_legal_quiet agrees with full-list quiet existence.
             let any_quiet = full.iter().any(|m| !m.is_tactical());
-            assert_eq!(board.has_legal_quiet(&mut buf), any_quiet, "quiet probe in {}", fen);
+            assert_eq!(
+                board.has_legal_quiet(&mut buf),
+                any_quiet,
+                "quiet probe in {}",
+                fen
+            );
         }
     }
 
@@ -1162,11 +1228,7 @@ mod tests {
             "8/8/8/k2pP2R/8/8/8/4K3 w - d6 0 1",
         ];
 
-        fn check_all(
-            board: &mut Board,
-            depth: u8,
-            counts: &mut (u64, u64, u64, u64, u64),
-        ) {
+        fn check_all(board: &mut Board, depth: u8, counts: &mut (u64, u64, u64, u64, u64)) {
             let moves = board.generate_legal_moves();
             for &mv in &moves {
                 let expected = {
@@ -1175,7 +1237,11 @@ mod tests {
                     board.undo_move(mv, undo);
                     in_check
                 };
-                assert_eq!(board.gives_check(&mv), expected, "gives_check mismatch for {mv:?}");
+                assert_eq!(
+                    board.gives_check(&mv),
+                    expected,
+                    "gives_check mismatch for {mv:?}"
+                );
                 counts.0 += 1;
                 counts.1 += u64::from(expected);
                 counts.2 += u64::from(mv.move_type == MoveType::Castle);
@@ -1200,7 +1266,9 @@ mod tests {
         // Deterministic pseudo-random playouts (LCG) from the same positions.
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = move || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 33) as usize
         };
         for fen in fens {
@@ -1266,7 +1334,13 @@ mod tests {
         let mut all: Vec<Move> = Vec::new();
         for b in &boards {
             all.extend(b.generate_pseudo_legal_moves());
-            all.extend(Board { side_to_move: b.side_to_move.opposite(), ..b.clone() }.generate_pseudo_legal_moves());
+            all.extend(
+                Board {
+                    side_to_move: b.side_to_move.opposite(),
+                    ..b.clone()
+                }
+                .generate_pseudo_legal_moves(),
+            );
         }
         let mut scratch = Vec::new();
         for (b, fen) in boards.iter().zip(fens) {
@@ -1289,21 +1363,21 @@ mod tests {
         let fens = [
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
-            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",           // rook pin along a rank
-            "4k3/8/8/8/1b6/8/3N4/4K3 w - - 0 1",                   // knight pinned by a bishop
-            "4k3/4r3/8/8/8/4B3/8/4K3 w - - 0 1",                   // bishop pinned on the file
-            "4k3/8/8/8/8/2q5/3P4/4K3 w - - 0 1",                   // pawn pinned diagonally, may capture the pinner? no
-            "4k3/8/8/q1pP1K2/8/8/8/8 w - c6 0 1",                  // en passant exposing the king on a rank
-            "8/8/8/8/k2Pp2Q/8/8/3K4 b - d3 0 1",                   // en passant, queen on the rank
-            "4k3/8/8/8/8/8/4q3/4K3 w - - 0 1",                     // in check, king may capture
-            "4k3/8/8/8/8/5n2/8/4K1R1 w - - 0 1",                   // not in check, pinned nothing
-            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",                // castling both sides
-            "r3k2r/8/8/8/8/5q2/8/R3K2R w KQkq - 0 1",              // castling through an attacked square
-            "4k3/8/8/2b5/8/8/3B4/4K3 w - - 0 1",                   // two bishops: only the blocker is pinned
-            "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",             // promotions
-            "4k3/8/8/8/8/8/8/4K3 w - - 0 1",                       // bare kings
-            "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1",                      // stalemate
-            "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1",                      // checkmate
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", // rook pin along a rank
+            "4k3/8/8/8/1b6/8/3N4/4K3 w - - 0 1",         // knight pinned by a bishop
+            "4k3/4r3/8/8/8/4B3/8/4K3 w - - 0 1",         // bishop pinned on the file
+            "4k3/8/8/8/8/2q5/3P4/4K3 w - - 0 1", // pawn pinned diagonally, may capture the pinner? no
+            "4k3/8/8/q1pP1K2/8/8/8/8 w - c6 0 1", // en passant exposing the king on a rank
+            "8/8/8/8/k2Pp2Q/8/8/3K4 b - d3 0 1", // en passant, queen on the rank
+            "4k3/8/8/8/8/8/4q3/4K3 w - - 0 1",   // in check, king may capture
+            "4k3/8/8/8/8/5n2/8/4K1R1 w - - 0 1", // not in check, pinned nothing
+            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", // castling both sides
+            "r3k2r/8/8/8/8/5q2/8/R3K2R w KQkq - 0 1", // castling through an attacked square
+            "4k3/8/8/2b5/8/8/3B4/4K3 w - - 0 1", // two bishops: only the blocker is pinned
+            "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1", // promotions
+            "4k3/8/8/8/8/8/8/4K3 w - - 0 1",     // bare kings
+            "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1",    // stalemate
+            "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1",    // checkmate
         ];
         for fen in fens {
             let mut board = Board::from_fen(fen).unwrap();
@@ -1315,13 +1389,18 @@ mod tests {
             // The tactical and quiet probes share the same filter.
             let mut tacticals = Vec::new();
             board.generate_legal_tacticals_into(&mut tacticals);
-            let expected: Vec<_> = reference.iter().copied().filter(|m| m.is_tactical()).collect();
+            let expected: Vec<_> = reference
+                .iter()
+                .copied()
+                .filter(|m| m.is_tactical())
+                .collect();
             assert_eq!(tacticals, expected, "tacticals differ in {}", fen);
             let mut scratch = Vec::new();
             assert_eq!(
                 board.has_legal_quiet(&mut scratch),
                 reference.iter().any(|m| !m.is_tactical()),
-                "quiet probe differs in {}", fen
+                "quiet probe differs in {}",
+                fen
             );
         }
     }

@@ -43,9 +43,14 @@ fn parse(line: &str) -> Position {
     let fields: Vec<&str> = line.split_whitespace().collect();
     let ops = fields[4..].join(" ");
     let ucis = op(&ops, "c9").split_whitespace();
-    let pts = op(&ops, "c8").split_whitespace().map(|p| p.parse().unwrap());
+    let pts = op(&ops, "c8")
+        .split_whitespace()
+        .map(|p| p.parse().unwrap());
     let moves: Vec<(String, u32)> = ucis.map(str::to_string).zip(pts).collect();
-    assert!(moves.iter().any(|&(_, p)| p == 10), "no 10-point move in {line}");
+    assert!(
+        moves.iter().any(|&(_, p)| p == 10),
+        "no 10-point move in {line}"
+    );
     Position {
         id: op(&ops, "id").to_string(),
         fen: fields[..4].join(" "),
@@ -127,7 +132,11 @@ fn sts_subset_at_fixed_nodes_stays_above_the_floor() {
     let mut solved = 0;
     let mut points = 0;
     for (p, m) in positions.iter().zip(&moves) {
-        let got = p.moves.iter().find(|(u, _)| u == m).map_or(0, |&(_, pts)| pts);
+        let got = p
+            .moves
+            .iter()
+            .find(|(u, _)| u == m)
+            .map_or(0, |&(_, pts)| pts);
         solved += usize::from(got == 10);
         points += got;
         if got < 10 {

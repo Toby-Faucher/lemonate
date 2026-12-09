@@ -2,9 +2,9 @@
 // Source: https://www.chessprogramming.org/PeSTO%27s_Evaluation_Function
 // Values from Rofchade, tuned using Texel's tuning method
 
-use crate::types::piece::PieceType;
-use crate::types::Color;
 use crate::Board;
+use crate::types::Color;
+use crate::types::piece::PieceType;
 
 use super::phase::GamePhase;
 
@@ -99,11 +99,19 @@ const PST_BIAS: i64 = 4096;
 /// white and black accumulate separately so no field ever borrows.
 const PACKED_PST: [[u64; 64]; 6] = {
     const MG_TABLES: [[i32; 64]; 6] = [
-        MG_PAWN_TABLE, MG_KNIGHT_TABLE, MG_BISHOP_TABLE, MG_ROOK_TABLE, MG_QUEEN_TABLE,
+        MG_PAWN_TABLE,
+        MG_KNIGHT_TABLE,
+        MG_BISHOP_TABLE,
+        MG_ROOK_TABLE,
+        MG_QUEEN_TABLE,
         MG_KING_TABLE,
     ];
     const EG_TABLES: [[i32; 64]; 6] = [
-        EG_PAWN_TABLE, EG_KNIGHT_TABLE, EG_BISHOP_TABLE, EG_ROOK_TABLE, EG_QUEEN_TABLE,
+        EG_PAWN_TABLE,
+        EG_KNIGHT_TABLE,
+        EG_BISHOP_TABLE,
+        EG_ROOK_TABLE,
+        EG_QUEEN_TABLE,
         EG_KING_TABLE,
     ];
     let mut t = [[0u64; 64]; 6];
@@ -249,10 +257,8 @@ mod tests {
 
     #[test]
     fn weighted_default_matches_unweighted() {
-        let board = Board::from_fen(
-            "r1bqkbnr/pppppppp/8/8/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 1",
-        )
-        .unwrap();
+        let board = Board::from_fen("r1bqkbnr/pppppppp/8/8/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 1")
+            .unwrap();
         let eval = PieceSquareTableEval::new();
         let phase = eval.phase.calculate(&board);
 
@@ -267,7 +273,10 @@ mod tests {
     #[test]
     fn known_fen_scores_unchanged() {
         let cases = [
-            ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 0),
+            (
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                0,
+            ),
             ("8/8/8/8/8/4k3/8/4K3 w - - 0 1", -34),
             (
                 "r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R w KQ - 0 1",

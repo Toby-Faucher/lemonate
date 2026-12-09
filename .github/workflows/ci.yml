@@ -65,6 +65,18 @@ jobs:
         run: rustup toolchain install && cargo clippy --version
       - run: cargo clippy --all-targets -- -D warnings
 
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # rustfmt comes from the toolchain pinned in rust-toolchain.toml, so formatting changes
+      # arrive only with a toolchain bump. Fix a failure with `cargo fmt`.
+      - name: Toolchain
+        run: rustup toolchain install && cargo fmt --version
+      - run: cargo fmt --check
+
   bench-tooling:
     name: bench tooling
     runs-on: ubuntu-latest

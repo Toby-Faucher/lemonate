@@ -52,7 +52,11 @@ fn parse_args() -> Result<Config, String> {
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
-        let num = || value.parse::<u64>().map_err(|_| format!("{flag}: not a number: {value}"));
+        let num = || {
+            value
+                .parse::<u64>()
+                .map_err(|_| format!("{flag}: not a number: {value}"))
+        };
         match flag.as_str() {
             "--out" => cfg.out = PathBuf::from(value),
             "--games" => cfg.games = num()?,
@@ -62,7 +66,10 @@ fn parse_args() -> Result<Config, String> {
             "--chunk" => cfg.chunk = num()?,
             "--chunks" => {
                 let (a, b) = value.split_once("..").ok_or("--chunks takes FIRST..END")?;
-                let parse = |x: &str| x.parse::<u64>().map_err(|_| format!("--chunks: bad number {x}"));
+                let parse = |x: &str| {
+                    x.parse::<u64>()
+                        .map_err(|_| format!("--chunks: bad number {x}"))
+                };
                 cfg.chunk_range = Some((parse(a)?, parse(b)?));
             }
             "--random-plies" => cfg.random_plies = num()? as u32,
@@ -121,7 +128,14 @@ enum End {
     DrawAdjudicated,
 }
 
-const END_NAMES: [&str; 6] = ["mate", "stalemate", "draw rule", "repetition", "resign", "draw adjudicated"];
+const END_NAMES: [&str; 6] = [
+    "mate",
+    "stalemate",
+    "draw rule",
+    "repetition",
+    "resign",
+    "draw adjudicated",
+];
 
 #[derive(Default)]
 struct GameStats {
@@ -175,7 +189,11 @@ fn play_game(cfg: &Config, engine: &mut SearchEngine, game: u64, out: &mut Vec<u
         if moves.is_empty() {
             if board.is_in_check() {
                 stats.end = End::Mate;
-                break if board.side_to_move() == Color::White { 0 } else { 2 };
+                break if board.side_to_move() == Color::White {
+                    0
+                } else {
+                    2
+                };
             }
             stats.end = End::Stalemate;
             break 1;
@@ -190,17 +208,36 @@ fn play_game(cfg: &Config, engine: &mut SearchEngine, game: u64, out: &mut Vec<u
             break 1;
         };
         let score = result.score;
-        let white_score = if board.side_to_move() == Color::White { score } else { -score };
+        let white_score = if board.side_to_move() == Color::White {
+            score
+        } else {
+            -score
+        };
 
         if !board.is_in_check() && !best.is_tactical() && !is_mate_score(score) {
             let clamped = score.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16;
-            kept.push((ChessBoard::from_board(&board, clamped, 0), board.side_to_move()));
+            kept.push((
+                ChessBoard::from_board(&board, clamped, 0),
+                board.side_to_move(),
+            ));
         }
 
         // Adjudication on the search score.
-        white_wins_streak = if white_score >= RESIGN_SCORE { white_wins_streak + 1 } else { 0 };
-        black_wins_streak = if white_score <= -RESIGN_SCORE { black_wins_streak + 1 } else { 0 };
-        draw_streak = if score.abs() <= DRAW_SCORE { draw_streak + 1 } else { 0 };
+        white_wins_streak = if white_score >= RESIGN_SCORE {
+            white_wins_streak + 1
+        } else {
+            0
+        };
+        black_wins_streak = if white_score <= -RESIGN_SCORE {
+            black_wins_streak + 1
+        } else {
+            0
+        };
+        draw_streak = if score.abs() <= DRAW_SCORE {
+            draw_streak + 1
+        } else {
+            0
+        };
         if white_wins_streak >= RESIGN_PLIES {
             stats.end = End::Resign;
             break 2;
@@ -229,7 +266,11 @@ fn play_game(cfg: &Config, engine: &mut SearchEngine, game: u64, out: &mut Vec<u
     };
 
     for (mut cb, stm) in kept {
-        cb.result = if stm == Color::White { white_result } else { 2 - white_result };
+        cb.result = if stm == Color::White {
+            white_result
+        } else {
+            2 - white_result
+        };
         out.extend_from_slice(&cb.to_bytes());
         stats.positions += 1;
     }
@@ -264,7 +305,12 @@ fn main() {
     let start = Instant::now();
     eprintln!(
         "datagen: chunks {first_chunk}..{chunks} of {all_chunks} ({} games, {} per chunk), {} nodes, {} threads, seed {}, into {}",
-        cfg.games, cfg.chunk, cfg.nodes, cfg.threads, cfg.seed, cfg.out.display()
+        cfg.games,
+        cfg.chunk,
+        cfg.nodes,
+        cfg.threads,
+        cfg.seed,
+        cfg.out.display()
     );
 
     std::thread::scope(|s| {

@@ -37,20 +37,23 @@ mod transposition;
 
 pub use history::{ContinuationHistory, HistoryTable, PieceTo};
 pub use killer_moves::KillerMoveTable;
-pub use move_ordering::{is_good_capture, see, order_captures_into, MoveOrderer, ScoredMove, MAX_MOVES};
-pub use smp::{parallel_search, MAX_THREADS};
+pub use move_ordering::{
+    MAX_MOVES, MoveOrderer, ScoredMove, is_good_capture, order_captures_into, see,
+};
+pub use smp::{MAX_THREADS, parallel_search};
 pub use time_manager::{
-    InfoEvent, InfoSink, Ponder, ScoreBound, SearchLimits, TimeControl, TimeManager, SHARED_NODE_BATCH,
+    InfoEvent, InfoSink, Ponder, SHARED_NODE_BATCH, ScoreBound, SearchLimits, TimeControl,
+    TimeManager,
 };
 pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTable};
 
-use crate::board::{Move, MoveType};
+use crate::Board;
 use crate::board::BoardState;
+use crate::board::{Move, MoveType};
 use crate::nnue::NnueStack;
 use crate::types::PieceType;
-use crate::Board;
-use std::sync::Arc;
 use params::tp;
+use std::sync::Arc;
 
 /// Mate score constant (high value indicating checkmate).
 pub const MATE_SCORE: i32 = 100_000;
@@ -82,16 +85,15 @@ pub const LMR_FULL_DEPTH_MOVES: usize = 3;
 /// Precomputed LMR table indexed by [depth][move_count], from `params::lmr_cell`;
 /// see the `lmr_table_matches_formula` test.
 #[cfg(not(feature = "tune"))]
-static LMR_TABLE: std::sync::LazyLock<[[i32; 256]; 129]> =
-    std::sync::LazyLock::new(|| {
-        let mut table = [[0i32; 256]; 129];
-        for (depth, row) in table.iter_mut().enumerate() {
-            for (move_count, cell) in row.iter_mut().enumerate() {
-                *cell = params::lmr_cell(depth, move_count, params::LMR_BASE, params::LMR_DIVISOR);
-            }
+static LMR_TABLE: std::sync::LazyLock<[[i32; 256]; 129]> = std::sync::LazyLock::new(|| {
+    let mut table = [[0i32; 256]; 129];
+    for (depth, row) in table.iter_mut().enumerate() {
+        for (move_count, cell) in row.iter_mut().enumerate() {
+            *cell = params::lmr_cell(depth, move_count, params::LMR_BASE, params::LMR_DIVISOR);
         }
-        table
-    });
+    }
+    table
+});
 
 /// Tune build: the LMR table follows the `LMR_BASE` / `LMR_DIVISOR` options. It is filled on
 /// first use and rebuilt by `setoption` (never during a search); every reduction fits a byte.
@@ -109,7 +111,10 @@ pub(crate) fn rebuild_lmr_table() {
     let (base, divisor) = (tp!(LMR_BASE), tp!(LMR_DIVISOR));
     for (depth, row) in LMR_TABLE.iter().enumerate() {
         for (move_count, cell) in row.iter().enumerate() {
-            cell.store(params::lmr_cell(depth, move_count, base, divisor) as u8, Relaxed);
+            cell.store(
+                params::lmr_cell(depth, move_count, base, divisor) as u8,
+                Relaxed,
+            );
         }
     }
 }
@@ -394,7 +399,8 @@ impl SearchEngine {
         if let Some(shared) = &self.shared {
             shared.store(hash, score, depth, entry_type, best_move, eval);
         } else {
-            self.tt.store(hash, score, depth, entry_type, best_move, eval);
+            self.tt
+                .store(hash, score, depth, entry_type, best_move, eval);
         }
     }
 
@@ -581,7 +587,8 @@ impl SearchEngine {
                 } else {
                     result.score - score
                 };
-                self.time_manager.adjust_after_iteration(stable_iters, changed, drop);
+                self.time_manager
+                    .adjust_after_iteration(stable_iters, changed, drop);
             } else {
                 stable_iters = 1;
             }
@@ -639,17 +646,28 @@ impl SearchEngine {
     /// first. A line the clock cut short keeps its result from the previous iteration.
     ///
     /// Line 1 is the normal search, so `MultiPV 1` searches exactly the same tree as before.
-    fn search_other_lines(&mut self, board: &mut Board, depth: u8, best: &SearchResult) -> Vec<PvLine> {
+    fn search_other_lines(
+        &mut self,
+        board: &mut Board,
+        depth: u8,
+        best: &SearchResult,
+    ) -> Vec<PvLine> {
         let previous = std::mem::take(&mut self.prev_lines);
         let base = self.root_moves.clone();
         let mut candidates = board.generate_legal_moves();
         if let Some(r) = &base
-            && candidates.iter().any(|mv| r.iter().any(|rm| is_same_move(rm, mv)))
+            && candidates
+                .iter()
+                .any(|mv| r.iter().any(|rm| is_same_move(rm, mv)))
         {
             candidates.retain(|mv| r.iter().any(|rm| is_same_move(rm, mv)));
         }
 
-        let mut lines = vec![PvLine { depth, score: best.score, pv: best.pv.clone() }];
+        let mut lines = vec![PvLine {
+            depth,
+            score: best.score,
+            pv: best.pv.clone(),
+        }];
         let mut reported: Vec<Move> = best.best_move.into_iter().collect();
         let mut stopped = false;
         while lines.len() < self.multipv {
@@ -664,7 +682,10 @@ impl SearchEngine {
             let first = rest[0];
             let previous_score = previous
                 .iter()
-                .find(|l| l.pv.first().is_some_and(|m| rest.iter().any(|r| is_same_move(r, m))))
+                .find(|l| {
+                    l.pv.first()
+                        .is_some_and(|m| rest.iter().any(|r| is_same_move(r, m)))
+                })
                 .map(|l| l.score);
             self.root_moves = Some(rest);
             self.pv_len = [0; PV_SIZE];
@@ -698,7 +719,11 @@ impl SearchEngine {
                 if lines.len() >= self.multipv {
                     break;
                 }
-                if line.pv.first().is_some_and(|m| !reported.iter().any(|r| is_same_move(r, m))) {
+                if line
+                    .pv
+                    .first()
+                    .is_some_and(|m| !reported.iter().any(|r| is_same_move(r, m)))
+                {
                     reported.push(line.pv[0]);
                     lines.push(line);
                 }
@@ -741,7 +766,11 @@ impl SearchEngine {
 
             let full_window = alpha <= -INFINITY && beta >= INFINITY;
             if !full_window && (score <= alpha || score >= beta) {
-                let bound = if score >= beta { ScoreBound::Lower } else { ScoreBound::Upper };
+                let bound = if score >= beta {
+                    ScoreBound::Lower
+                } else {
+                    ScoreBound::Upper
+                };
                 self.report_bound(depth, score, bound);
             }
             if score <= alpha && !full_window {
@@ -794,7 +823,11 @@ impl SearchEngine {
             return;
         }
         if let Some(sink) = &self.info_sink {
-            sink.emit_event(InfoEvent::CurrMove { depth: self.stats.depth, mv, number });
+            sink.emit_event(InfoEvent::CurrMove {
+                depth: self.stats.depth,
+                mv,
+                number,
+            });
         }
     }
 
@@ -979,7 +1012,11 @@ impl SearchEngine {
             && self.can_null_move(board, ply)
         {
             let margin = tp!(REVERSE_FUTILITY_MARGIN) * depth
-                - if improving { tp!(RFP_IMPROVING_MARGIN) } else { 0 };
+                - if improving {
+                    tp!(RFP_IMPROVING_MARGIN)
+                } else {
+                    0
+                };
             if static_eval - margin >= beta {
                 return static_eval - margin;
             }
@@ -1007,7 +1044,11 @@ impl SearchEngine {
         // score, the hash move is the only good one here and is searched a ply deeper.
         // The verification reuses this ply's buffers and is stored nowhere.
         // Double extensions on the line so far (the parent's count); children read this ply's.
-        let doubles = if ply == 0 { 0 } else { self.double_exts[ply as usize - 1] };
+        let doubles = if ply == 0 {
+            0
+        } else {
+            self.double_exts[ply as usize - 1]
+        };
         let mut singular_ext = 0;
         if ply > 0
             && excluded.is_none()
@@ -1017,7 +1058,9 @@ impl SearchEngine {
             && entry.entry_type != EntryType::UpperBound
             && !is_mate_score(entry.score)
             && (hash_first.is_some()
-                || self.move_buffers[ply as usize].iter().any(|m| is_same_move(m, &hm)))
+                || self.move_buffers[ply as usize]
+                    .iter()
+                    .any(|m| is_same_move(m, &hm)))
         {
             let tt_score = TranspositionTable::adjust_score_for_retrieval(entry.score, ply);
             let singular_beta = tt_score - tp!(SINGULAR_BETA_MARGIN) * depth / 16;
@@ -1034,7 +1077,10 @@ impl SearchEngine {
             }
             if score < singular_beta {
                 // Only the hash move holds: extend it, by two plies when the rest are far worse.
-                singular_ext = if !is_pv && score < singular_beta - tp!(DOUBLE_EXT_MARGIN) && doubles < MAX_DOUBLE_EXTS {
+                singular_ext = if !is_pv
+                    && score < singular_beta - tp!(DOUBLE_EXT_MARGIN)
+                    && doubles < MAX_DOUBLE_EXTS
+                {
                     2
                 } else {
                     1
@@ -1119,7 +1165,8 @@ impl SearchEngine {
                     }
                     let killer_moves = self.killers.get_killers(ply);
                     let context = self.continuation_context(ply);
-                    let rows = context.map(|c| c.map_or(&NO_CONTINUATION, |p| self.continuation.row(p)));
+                    let rows =
+                        context.map(|c| c.map_or(&NO_CONTINUATION, |p| self.continuation.row(p)));
                     orderer = Some(MoveOrderer::new(
                         board,
                         &self.move_buffers[ply as usize],
@@ -1191,8 +1238,8 @@ impl SearchEngine {
                 && depth >= tp!(LMR_MIN_DEPTH)
                 && !is_tactical
                 && !in_check;
-            let gives_check = (futility_prunable || lmp_prunable || lmr_applies)
-                .then(|| board.gives_check(&mv));
+            let gives_check =
+                (futility_prunable || lmp_prunable || lmr_applies).then(|| board.gives_check(&mv));
             if futility_prunable && gives_check == Some(false) {
                 continue;
             }
@@ -1236,10 +1283,18 @@ impl SearchEngine {
             if move_count == 1 {
                 score = -self.negamax(board, depth - 1 + ext, -beta, -alpha, ply + 1, None);
             } else {
-                score = -self.negamax(board, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, None);
+                score = -self.negamax(
+                    board,
+                    depth - 1 - reduction,
+                    -alpha - 1,
+                    -alpha,
+                    ply + 1,
+                    None,
+                );
                 // A reduced scout that beat alpha is repeated at full depth, still null-window.
                 if score > alpha && reduction > 0 {
-                    score = -self.negamax(board, depth - 1 + ext, -alpha - 1, -alpha, ply + 1, None);
+                    score =
+                        -self.negamax(board, depth - 1 + ext, -alpha - 1, -alpha, ply + 1, None);
                 }
                 // Only a move that lands strictly inside the window needs the full-window search
                 // (in a non-PV node beta == alpha + 1, so this never fires there).
@@ -1278,8 +1333,7 @@ impl SearchEngine {
                         self.pv[p][0] = mv;
                         let mut len = 1usize;
                         if p + 1 < PV_SIZE {
-                            let cl =
-                                (self.pv_len[p + 1] as usize).min(PV_SIZE - 1 - p);
+                            let cl = (self.pv_len[p + 1] as usize).min(PV_SIZE - 1 - p);
                             let (lo, hi) = self.pv.split_at_mut(p + 1);
                             lo[p][1..1 + cl].copy_from_slice(&hi[0][..cl]);
                             len += cl;
@@ -1336,7 +1390,14 @@ impl SearchEngine {
 
         if excluded.is_none() {
             let stored_score = TranspositionTable::adjust_score_for_storage(best_score, ply);
-            self.tt_store(hash, stored_score, depth as u8, entry_type, best_move, tt_eval);
+            self.tt_store(
+                hash,
+                stored_score,
+                depth as u8,
+                entry_type,
+                best_move,
+                tt_eval,
+            );
         }
 
         best_score
@@ -1355,13 +1416,7 @@ impl SearchEngine {
     ///
     /// # Returns
     /// The score after all tactical sequences resolve.
-    fn quiescence(
-        &mut self,
-        board: &mut Board,
-        mut alpha: i32,
-        beta: i32,
-        ply: u8,
-    ) -> i32 {
+    fn quiescence(&mut self, board: &mut Board, mut alpha: i32, beta: i32, ply: u8) -> i32 {
         // Enforce node limit exactly, before counting this node.
         if self.time_manager.limit_reached() {
             return 0;
@@ -1632,7 +1687,11 @@ impl SearchEngine {
         if !buf.is_empty() {
             return None;
         }
-        Some(if board.is_in_check() { -MATE_SCORE + ply as i32 } else { 0 })
+        Some(if board.is_in_check() {
+            -MATE_SCORE + ply as i32
+        } else {
+            0
+        })
     }
 
     /// Check if null move pruning is allowed in this position.
@@ -1779,7 +1838,8 @@ impl SearchEngine {
         let history = board.game_history_hashes();
         let reach = (board.halfmove_clock() as usize).min(history.len());
         self.path.clear();
-        self.path.extend_from_slice(&history[history.len() - reach..]);
+        self.path
+            .extend_from_slice(&history[history.len() - reach..]);
         self.path_root = self.path.len();
     }
 
@@ -1826,7 +1886,8 @@ impl SearchEngine {
 
     /// Get the hash move from the transposition table.
     fn get_hash_move(&self, board: &Board) -> Option<Move> {
-        self.tt_probe(board.position_hash(), board).and_then(|e| e.best_move)
+        self.tt_probe(board.position_hash(), board)
+            .and_then(|e| e.best_move)
     }
 
     /// Resize the transposition table.
@@ -1876,9 +1937,23 @@ mod tests {
         assert!(result.best_move.is_some());
         let mv = result.best_move.unwrap();
         // Qa8# is mate.
-        assert_eq!(mv.to.file(), 0, "Expected a-file, got file {}", mv.to.file());
-        assert_eq!(mv.to.rank(), 7, "Expected 8th rank, got rank {}", mv.to.rank());
-        assert!(is_mate_score(result.score), "Expected mate score, got {}", result.score);
+        assert_eq!(
+            mv.to.file(),
+            0,
+            "Expected a-file, got file {}",
+            mv.to.file()
+        );
+        assert_eq!(
+            mv.to.rank(),
+            7,
+            "Expected 8th rank, got rank {}",
+            mv.to.rank()
+        );
+        assert!(
+            is_mate_score(result.score),
+            "Expected mate score, got {}",
+            result.score
+        );
     }
 
     #[test]
@@ -1893,8 +1968,18 @@ mod tests {
         assert!(result.best_move.is_some());
         let mv = result.best_move.unwrap();
         // Knight should take queen on c5.
-        assert_eq!(mv.to.file(), 2, "Expected c-file, got file {}", mv.to.file());
-        assert_eq!(mv.to.rank(), 4, "Expected 5th rank, got rank {}", mv.to.rank());
+        assert_eq!(
+            mv.to.file(),
+            2,
+            "Expected c-file, got file {}",
+            mv.to.file()
+        );
+        assert_eq!(
+            mv.to.rank(),
+            4,
+            "Expected 5th rank, got rank {}",
+            mv.to.rank()
+        );
         assert!(mv.captured.is_some());
         assert_eq!(mv.captured.unwrap().piece_type, PieceType::Queen);
     }
@@ -1935,7 +2020,11 @@ mod tests {
             && mv.captured.is_some()
         {
             // If it's a capture, it should be a good capture.
-            assert!(result.score >= -100, "Blundered piece: score = {}", result.score);
+            assert!(
+                result.score >= -100,
+                "Blundered piece: score = {}",
+                result.score
+            );
         }
     }
 
@@ -1952,9 +2041,23 @@ mod tests {
         // White should find Ra8#.
         assert!(result.best_move.is_some());
         let mv = result.best_move.unwrap();
-        assert_eq!(mv.to.file(), 0, "Expected a-file, got file {}", mv.to.file()); // a-file
-        assert_eq!(mv.to.rank(), 7, "Expected 8th rank, got rank {}", mv.to.rank()); // 8th rank (a8)
-        assert!(is_mate_score(result.score), "Expected mate score, got {}", result.score);
+        assert_eq!(
+            mv.to.file(),
+            0,
+            "Expected a-file, got file {}",
+            mv.to.file()
+        ); // a-file
+        assert_eq!(
+            mv.to.rank(),
+            7,
+            "Expected 8th rank, got rank {}",
+            mv.to.rank()
+        ); // 8th rank (a8)
+        assert!(
+            is_mate_score(result.score),
+            "Expected mate score, got {}",
+            result.score
+        );
     }
 
     #[test]
@@ -2007,7 +2110,8 @@ mod tests {
             let ln_depth = (depth as f64).ln();
             let ln_move_count = (move_count as f64).ln();
             let divisor = params::LMR_DIVISOR as f64 / 100.0;
-            let reduction = (ln_depth * ln_move_count / divisor + params::LMR_BASE as f64 / 100.0) as i32;
+            let reduction =
+                (ln_depth * ln_move_count / divisor + params::LMR_BASE as f64 / 100.0) as i32;
             reduction.min(depth - 1).max(1)
         }
 
@@ -2042,7 +2146,10 @@ mod tests {
         let score = engine.quiescence(&mut board, -INFINITY, INFINITY, 0);
 
         assert!(engine.stats.qnodes > 1, "quiescence searched no promotion");
-        assert!(score >= queened, "promotion scored {score}, the queen position is worth {queened}");
+        assert!(
+            score >= queened,
+            "promotion scored {score}, the queen position is worth {queened}"
+        );
     }
 
     #[test]
@@ -2085,13 +2192,24 @@ mod tests {
         engine.time_manager = TimeManager::new(&SearchLimits::depth(5));
         engine.time_manager.start();
         let hash = board.position_hash();
-        let before = engine.tt_probe(hash, &board).map(|e| (e.score, e.depth, e.best_move));
+        let before = engine
+            .tt_probe(hash, &board)
+            .map(|e| (e.score, e.depth, e.best_move));
         let mut b = board.clone();
         engine.negamax(&mut b, 4, -INFINITY, INFINITY, 0, Some(best));
         assert!(engine.pv_len[0] > 0);
-        assert!(!is_same_move(&engine.pv[0][0], &best), "excluded move was chosen");
-        let after = engine.tt_probe(hash, &board).map(|e| (e.score, e.depth, e.best_move));
-        assert_eq!(before.map(|x| (x.0, x.1)), after.map(|x| (x.0, x.1)), "TT written");
+        assert!(
+            !is_same_move(&engine.pv[0][0], &best),
+            "excluded move was chosen"
+        );
+        let after = engine
+            .tt_probe(hash, &board)
+            .map(|e| (e.score, e.depth, e.best_move));
+        assert_eq!(
+            before.map(|x| (x.0, x.1)),
+            after.map(|x| (x.0, x.1)),
+            "TT written"
+        );
     }
 
     #[test]
@@ -2103,7 +2221,10 @@ mod tests {
         let only_e4 = parse_uci_move("e2e4", &legal).unwrap();
         let mut engine = SearchEngine::new();
 
-        let result = engine.search(&board, SearchLimits::depth(3).with_root_moves(vec![only_e4]));
+        let result = engine.search(
+            &board,
+            SearchLimits::depth(3).with_root_moves(vec![only_e4]),
+        );
         let best = result.best_move.expect("Should find a move");
 
         assert_eq!(best.from, only_e4.from);
@@ -2112,9 +2233,12 @@ mod tests {
 
     #[test]
     fn multipv_one_searches_the_same_tree_and_reports_no_lines() {
-        let board = Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4").unwrap();
+        let board =
+            Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4")
+                .unwrap();
         let plain = SearchEngine::with_hash_size(1).search(&board, SearchLimits::depth(7));
-        let one = SearchEngine::with_hash_size(1).search(&board, SearchLimits::depth(7).with_multipv(1));
+        let one =
+            SearchEngine::with_hash_size(1).search(&board, SearchLimits::depth(7).with_multipv(1));
         assert_eq!(plain.stats.total_nodes(), one.stats.total_nodes());
         assert_eq!(plain.pv, one.pv);
         assert!(one.lines.is_empty());
@@ -2123,18 +2247,38 @@ mod tests {
     #[test]
     fn multipv_lines_are_distinct_and_led_by_the_best_move() {
         // Scholar's mate threat: Qxf7# is the only mate, so it leads by far.
-        let board = Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4").unwrap();
-        let result = SearchEngine::with_hash_size(1).search(&board, SearchLimits::depth(5).with_multipv(4));
+        let board =
+            Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4")
+                .unwrap();
+        let result =
+            SearchEngine::with_hash_size(1).search(&board, SearchLimits::depth(5).with_multipv(4));
         assert_eq!(result.lines.len(), 4);
         assert_eq!(result.lines[0].pv, result.pv);
         assert_eq!(result.lines[0].pv.first().copied(), result.best_move);
-        assert!(is_mate_score(result.lines[0].score), "{:?}", result.lines[0]);
+        assert!(
+            is_mate_score(result.lines[0].score),
+            "{:?}",
+            result.lines[0]
+        );
         let firsts: Vec<Move> = result.lines.iter().map(|l| l.pv[0]).collect();
         for (i, a) in firsts.iter().enumerate() {
-            assert!(!firsts[i + 1..].contains(a), "repeated root move in {firsts:?}");
+            assert!(
+                !firsts[i + 1..].contains(a),
+                "repeated root move in {firsts:?}"
+            );
         }
-        assert!(result.lines[1..].windows(2).all(|w| w[0].score >= w[1].score), "{:?}", result.lines);
-        assert!(result.lines[1..].iter().all(|l| l.score < result.lines[0].score));
+        assert!(
+            result.lines[1..]
+                .windows(2)
+                .all(|w| w[0].score >= w[1].score),
+            "{:?}",
+            result.lines
+        );
+        assert!(
+            result.lines[1..]
+                .iter()
+                .all(|l| l.score < result.lines[0].score)
+        );
     }
 
     #[test]
@@ -2142,9 +2286,16 @@ mod tests {
         use crate::uci::parse_uci_move;
         let board = Board::starting_position();
         let legal = board.generate_legal_moves();
-        let allowed: Vec<Move> = ["e2e4", "d2d4"].iter().map(|m| parse_uci_move(m, &legal).unwrap()).collect();
-        let result = SearchEngine::with_hash_size(1)
-            .search(&board, SearchLimits::depth(4).with_multipv(3).with_root_moves(allowed.clone()));
+        let allowed: Vec<Move> = ["e2e4", "d2d4"]
+            .iter()
+            .map(|m| parse_uci_move(m, &legal).unwrap())
+            .collect();
+        let result = SearchEngine::with_hash_size(1).search(
+            &board,
+            SearchLimits::depth(4)
+                .with_multipv(3)
+                .with_root_moves(allowed.clone()),
+        );
         assert_eq!(result.lines.len(), 2, "{:?}", result.lines);
         assert!(result.lines.iter().all(|l| allowed.contains(&l.pv[0])));
     }
@@ -2225,9 +2376,11 @@ mod tests {
             (b'a' + best_move.to.file()) as char,
             (b'1' + best_move.to.rank()) as char
         );
-        eprintln!("Best move at depth 10: {}{}, score: {}", from_str, to_str, result.score);
+        eprintln!(
+            "Best move at depth 10: {}{}, score: {}",
+            from_str, to_str, result.score
+        );
     }
-
 
     #[test]
     fn reported_pv_is_a_legal_line_from_the_root() {
@@ -2250,7 +2403,9 @@ mod tests {
                 assert!(
                     b.generate_legal_moves().contains(mv),
                     "illegal PV move {:?} in {}: pv = {:?}",
-                    mv, fen, r.pv
+                    mv,
+                    fen,
+                    r.pv
                 );
                 assert!(b.make_move(*mv));
             }
@@ -2271,7 +2426,11 @@ mod tests {
         ] {
             let r = best(fen, 6);
             assert_eq!(r.score, 0, "{} searched as {}", fen, r.score);
-            assert!(r.best_move.is_some(), "a drawn position still needs a move: {}", fen);
+            assert!(
+                r.best_move.is_some(),
+                "a drawn position still needs a move: {}",
+                fen
+            );
         }
     }
 
@@ -2282,15 +2441,27 @@ mod tests {
         // With nothing to capture the best achievable score collapses to a draw.
         let drawn = best("8/8/8/4k3/8/8/8/K6R w - - 99 80", 4);
         let fresh = best("8/8/8/4k3/8/8/8/K6R w - - 0 80", 4);
-        assert!(fresh.score > 300, "rook up should be winning, got {}", fresh.score);
-        assert!(drawn.score.abs() < 50, "clock at 99 should be ~drawn, got {}", drawn.score);
+        assert!(
+            fresh.score > 300,
+            "rook up should be winning, got {}",
+            fresh.score
+        );
+        assert!(
+            drawn.score.abs() < 50,
+            "clock at 99 should be ~drawn, got {}",
+            drawn.score
+        );
     }
 
     #[test]
     fn checkmate_beats_the_fifty_move_draw() {
         // Qg7# delivers mate on the 100th half-move; that is mate, not a draw.
         let r = best("7k/8/6K1/8/8/8/6Q1/8 w - - 99 80", 3);
-        assert!(is_mate_score(r.score), "expected a mate score, got {}", r.score);
+        assert!(
+            is_mate_score(r.score),
+            "expected a mate score, got {}",
+            r.score
+        );
     }
 
     /// Play a list of UCI moves from the start position with history enabled.
@@ -2345,14 +2516,18 @@ mod tests {
         // 1.e4 (nobody can take on e3), then the knights dance twice: the position after
         // 1.e4 occurs at plies 1, 5 and, after ...Ng1, 9. The first occurrence followed a
         // double push, so it must hash the same as the later ones.
-        let root = play(&["e2e4", "g8f6", "g1f3", "f6g8", "f3g1", "g8f6", "g1f3", "f6g8"]);
+        let root = play(&[
+            "e2e4", "g8f6", "g1f3", "f6g8", "f3g1", "g8f6", "g1f3", "f6g8",
+        ]);
         assert!(repeats_after(&root, "f3g1"));
     }
 
     #[test]
     fn pawn_move_resets_repetition_scope() {
         // The pawn push is irreversible, so earlier positions can never recur.
-        let root = play(&["g1f3", "g8f6", "f3g1", "f6g8", "e2e4", "e7e5", "f1c4", "f8c5"]);
+        let root = play(&[
+            "g1f3", "g8f6", "f3g1", "f6g8", "e2e4", "e7e5", "f1c4", "f8c5",
+        ]);
         assert!(!repeats_after(&root, "c4f1"));
     }
 
@@ -2366,7 +2541,10 @@ mod tests {
             engine.path.push(board.position_hash());
             let mv = find_move(&board, m);
             assert!(board.make_move(mv));
-            assert!(!engine.is_repetition(&board, board.position_hash()), "after {m}");
+            assert!(
+                !engine.is_repetition(&board, board.position_hash()),
+                "after {m}"
+            );
         }
         engine.path.push(board.position_hash());
         let mv = find_move(&board, "f6g8");
@@ -2381,7 +2559,9 @@ mod tests {
         let fen = "6k1/8/8/8/8/1q6/8/K6R w - - 0 1";
         let mut board = Board::from_fen(fen).unwrap();
         board.enable_history();
-        for m in ["h1h2", "b3b4", "h2h1", "b4b3", "h1h2", "b3b4", "h2h1", "b4b3"] {
+        for m in [
+            "h1h2", "b3b4", "h2h1", "b4b3", "h1h2", "b3b4", "h2h1", "b4b3",
+        ] {
             let mv = find_move(&board, m);
             assert!(board.make_move(mv));
         }
@@ -2389,7 +2569,10 @@ mod tests {
         let r = SearchEngine::new().search(&board, SearchLimits::depth(5));
         assert_eq!(r.score, 0, "should take the draw, got {}", r.score);
         let mv = r.best_move.unwrap();
-        assert_eq!((mv.from.file(), mv.from.rank(), mv.to.file(), mv.to.rank()), (7, 0, 7, 1));
+        assert_eq!(
+            (mv.from.file(), mv.from.rank(), mv.to.file(), mv.to.rank()),
+            (7, 0, 7, 1)
+        );
     }
 
     /// Events a search reports, recorded by a test sink.
@@ -2413,7 +2596,10 @@ mod tests {
         let board = Board::starting_position();
         let mut engine = SearchEngine::new();
         let events = record_events(&mut engine, &board, 6);
-        assert_eq!(events, (1..=6).map(|d| format!("iter {d}")).collect::<Vec<_>>());
+        assert_eq!(
+            events,
+            (1..=6).map(|d| format!("iter {d}")).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -2423,20 +2609,34 @@ mod tests {
         engine.info_extras_ms = 0;
         let events = record_events(&mut engine, &board, 3);
         // Depth 1 searches every root move once: currmove 1 1 .. 1 20, then the iteration.
-        let first: Vec<String> = events.iter().take_while(|e| !e.starts_with("iter")).cloned().collect();
-        assert_eq!(first, (1..=20).map(|n| format!("currmove 1 {n}")).collect::<Vec<_>>());
+        let first: Vec<String> = events
+            .iter()
+            .take_while(|e| !e.starts_with("iter"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            first,
+            (1..=20)
+                .map(|n| format!("currmove 1 {n}"))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(events.iter().filter(|e| e.starts_with("iter")).count(), 3);
     }
 
     #[test]
     fn the_extra_lines_do_not_change_the_search() {
-        let board = Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4").unwrap();
+        let board =
+            Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4")
+                .unwrap();
         let mut quiet = SearchEngine::new();
         let a = quiet.search(&board, SearchLimits::depth(9));
         let mut chatty = SearchEngine::new();
         chatty.info_extras_ms = 0;
         let sink = InfoSink::with_events(|_| {});
         let b = chatty.search(&board, SearchLimits::depth(9).with_info_sink(sink));
-        assert_eq!((a.stats.nodes, a.best_move, a.score), (b.stats.nodes, b.best_move, b.score));
+        assert_eq!(
+            (a.stats.nodes, a.best_move, a.score),
+            (b.stats.nodes, b.best_move, b.score)
+        );
     }
 }

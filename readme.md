@@ -114,7 +114,7 @@ is measurably slower than the tolerance in `bench/config.json` (1%). A tip with 
 passes at once. Results are stored as git notes on the commit (`bench/bench.py checks` lists them).
 To push past a known, intended slowdown: `LEMONATE_BENCH=skip git push`. Without the hook, run
 `bench/bench.py check` yourself before pushing. GitHub Actions runs only the fast checks (build,
-tests, clippy, tooling tests, caltrop); benchmarks never run there.
+tests, clippy, `cargo fmt --check`, tooling tests, caltrop); benchmarks never run there.
 
 `research/CATALOG.md` lists every experiment that has been tried, including the ones that failed.
 

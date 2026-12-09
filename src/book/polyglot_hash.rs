@@ -12,8 +12,8 @@
 //! Piece type encoding is color-interleaved:
 //! 0=black pawn, 1=white pawn, 2=black knight, 3=white knight, etc.
 
-use crate::types::{Color, PieceType, Square};
 use crate::Board;
+use crate::types::{Color, PieceType, Square};
 
 /// The 781 Polyglot random values from the official specification.
 #[rustfmt::skip]
