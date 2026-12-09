@@ -39,7 +39,9 @@ pub use history::{ContinuationHistory, HistoryTable, PieceTo};
 pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{is_good_capture, see, order_captures_into, MoveOrderer, ScoredMove, MAX_MOVES};
 pub use smp::{parallel_search, MAX_THREADS};
-pub use time_manager::{InfoSink, Ponder, SearchLimits, TimeControl, TimeManager};
+pub use time_manager::{
+    InfoSink, Ponder, SearchLimits, TimeControl, TimeManager, SHARED_NODE_BATCH,
+};
 pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTable};
 
 use crate::board::{Move, MoveType};
