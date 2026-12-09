@@ -1,18 +1,17 @@
-use crate::bitboard::{Bitboard, ADJACENT_FILES, FILES, RANKS};
-use crate::types::{Color, Square};
+use crate::bitboard::{Bitboard, FILE_A, FILE_H, FILES};
+#[cfg(test)]
+use crate::bitboard::{ADJACENT_FILES, RANKS};
+use crate::types::Color;
+#[cfg(test)]
+use crate::types::Square;
 use crate::Board;
 
 use super::phase::GamePhase;
 
-// Precomputed attack-span masks, indexed `[color as usize][square]` with
-// White = 0, Black = 1 (matching the `Color` discriminant order).
-//
-// `PASSED_MASK` holds `FILES[f] | ADJACENT_FILES[f]` intersected with the
-// ranks in front of the pawn: ranks above (`rank+1..8`) for White, ranks
-// below (`0..rank`) for Black. `CONNECTED_MASK` holds the exact 4 squares
-// `is_connected_pawn` used to probe (same-rank neighbours plus one
-// support-rank neighbour per side), including edge-file behavior where
-// off-board squares contribute no bits.
+// The production path below computes passed/connected/backward pawns
+// bitboard-parallel (fills and shifts). The mask tables are kept only
+// for the `#[cfg(test)]` reference helpers the unit tests assert against.
+#[cfg(test)]
 const fn build_passed_masks() -> [[u64; 64]; 2] {
     let mut tables = [[0u64; 64]; 2];
     let mut sq = 0usize;
@@ -41,6 +40,7 @@ const fn build_passed_masks() -> [[u64; 64]; 2] {
     tables
 }
 
+#[cfg(test)]
 const fn connected_bit(file: isize, rank: isize) -> u64 {
     if file >= 0 && file < 8 && rank >= 0 && rank < 8 {
         1u64 << ((rank as usize) * 8 + (file as usize))
@@ -49,6 +49,7 @@ const fn connected_bit(file: isize, rank: isize) -> u64 {
     }
 }
 
+#[cfg(test)]
 const fn build_connected_masks() -> [[u64; 64]; 2] {
     let mut tables = [[0u64; 64]; 2];
     let mut sq = 0usize;
@@ -70,8 +71,28 @@ const fn build_connected_masks() -> [[u64; 64]; 2] {
     tables
 }
 
+#[cfg(test)]
 static PASSED_MASK: [[u64; 64]; 2] = build_passed_masks();
+#[cfg(test)]
 static CONNECTED_MASK: [[u64; 64]; 2] = build_connected_masks();
+
+/// Fill towards rank 8 (every square north-or-equal of a set bit's file).
+#[inline(always)]
+fn fill_north(mut x: u64) -> u64 {
+    x |= x << 8;
+    x |= x << 16;
+    x |= x << 32;
+    x
+}
+
+/// Fill towards rank 1.
+#[inline(always)]
+fn fill_south(mut x: u64) -> u64 {
+    x |= x >> 8;
+    x |= x >> 16;
+    x |= x >> 32;
+    x
+}
 
 // Penalty/bonus values (centipawns)
 // Tuned values - adjust based on testing
@@ -170,88 +191,100 @@ impl PawnStructureEval {
         color: Color,
         weights: &super::EvalWeights,
     ) -> (i32, i32) {
-        let mut mg_score = 0;
-        let mut eg_score = 0;
+        let p = our_pawns.0;
+        let e = enemy_pawns.0;
 
-        // Hoisted per-file occupancy: 8 ANDs + popcounts once per color,
-        // instead of `our_pawns & FILES[file]` / `& ADJACENT_FILES[file]`
-        // per pawn. Adjacent-file presence is derived from neighbour file
-        // counts, which is exactly `(our & ADJACENT_FILES[f]).is_empty()`:
-        // file 0 neighbours only file 1, file 7 only file 6.
+        // Per-file counts give doubled/isolated directly: a file with
+        // count > 1 contributes `count` doubled pawns, and a pawn is
+        // isolated iff neither neighbour file holds a friendly pawn.
         let mut file_counts = [0u32; 8];
-        let mut f = 0usize;
-        while f < 8 {
-            file_counts[f] = (our_pawns.0 & FILES[f].0).count_ones();
-            f += 1;
+        for (f, c) in file_counts.iter_mut().enumerate() {
+            *c = (p & FILES[f].0).count_ones();
         }
-        let mut has_adjacent = [false; 8];
-        let mut g = 0usize;
-        while g < 8 {
-            has_adjacent[g] = if g == 0 {
-                file_counts[1] > 0
-            } else if g == 7 {
-                file_counts[6] > 0
+        let mut doubled = 0i32;
+        let mut isolated = 0i32;
+        for f in 0..8 {
+            let c = file_counts[f];
+            if c > 1 {
+                doubled += c as i32;
+            }
+            let adj = if f == 0 {
+                file_counts[1]
+            } else if f == 7 {
+                file_counts[6]
             } else {
-                file_counts[g - 1] > 0 || file_counts[g + 1] > 0
+                file_counts[f - 1] + file_counts[f + 1]
             };
-            g += 1;
+            if adj == 0 {
+                isolated += c as i32;
+            }
         }
+        let mut mg_score = weights.doubled_pawn_mg * doubled + weights.isolated_pawn_mg * isolated;
+        let mut eg_score = weights.doubled_pawn_eg * doubled + weights.isolated_pawn_eg * isolated;
 
-        let mut pawns = our_pawns;
+        // Bitboard-parallel passed / connected / backward sets.
+        // `adj_p` holds the squares one file to either side of our pawns
+        // (same rank); source-file masks stop edge wraps.
+        let adj_p = ((p & !FILE_H.0) << 1) | ((p & !FILE_A.0) >> 1);
+        let adj_e = e | ((e & !FILE_H.0) << 1) | ((e & !FILE_A.0) >> 1);
+        let (passed, connected, backward) = if color == Color::White {
+            // An enemy pawn blocks a passed pawn from an adjacent-or-same
+            // file on a higher rank: fill `adj_e` south from one rank
+            // below each enemy pawn (strictly-higher test).
+            let passed = p & !fill_south(adj_e >> 8);
+            // Support: same-rank neighbours, or one rank below-either side.
+            let support = adj_p | ((p & !FILE_H.0) << 9) | ((p & !FILE_A.0) << 7);
+            let connected = p & support;
+            // Backward: unconnected, has an adjacent pawn, every adjacent
+            // pawn ahead (none at-or-behind), and an enemy pawn attacks
+            // the stop square (two ranks ahead, adjacent file).
+            let has_adjacent = p & (fill_north(adj_p) | fill_south(adj_p));
+            let not_ahead = p & fill_north(adj_p);
+            let attackers = ((e & !FILE_A.0) >> 17) | ((e & !FILE_H.0) >> 15);
+            let backward = p & !connected & has_adjacent & !not_ahead & attackers;
+            (passed, connected, backward)
+        } else {
+            let passed = p & !fill_north(adj_e << 8);
+            let support = adj_p | ((p & !FILE_H.0) >> 7) | ((p & !FILE_A.0) >> 9);
+            let connected = p & support;
+            let has_adjacent = p & (fill_north(adj_p) | fill_south(adj_p));
+            let not_ahead = p & fill_south(adj_p);
+            let attackers = ((e & !FILE_A.0) << 15) | ((e & !FILE_H.0) << 17);
+            let backward = p & !connected & has_adjacent & !not_ahead & attackers;
+            (passed, connected, backward)
+        };
 
-        while pawns.0 != 0 {
-            let sq = pawns.pop_lsb().unwrap();
-            let file = sq.file() as usize;
-            let rank = sq.rank() as usize;
+        let n_connected = connected.count_ones() as i32;
+        mg_score += weights.connected_pawn_mg * n_connected;
+        eg_score += weights.connected_pawn_eg * n_connected;
+        let n_backward = backward.count_ones() as i32;
+        mg_score += weights.backward_pawn_mg * n_backward;
+        eg_score += weights.backward_pawn_eg * n_backward;
 
-            let eval_rank = if color == Color::White {
-                rank
-            } else {
-                7 - rank
-            };
-
-            //doubled pawn check
-            if file_counts[file] > 1 {
-                mg_score += weights.doubled_pawn_mg;
-                eg_score += weights.doubled_pawn_eg;
-            }
-
-            //iso pawn check
-            if !has_adjacent[file] {
-                mg_score += weights.isolated_pawn_mg;
-                eg_score += weights.isolated_pawn_eg;
-            }
-
-            //Passed pawn check
-            if self.is_passed_pawn(sq, enemy_pawns, color) {
-                mg_score += weights.passed_pawn_mg[eval_rank];
-                eg_score += weights.passed_pawn_eg[eval_rank];
-            }
-
-            //Connected pawn check
-            if self.is_connected_pawn(sq, our_pawns, color) {
-                mg_score += weights.connected_pawn_mg;
-                eg_score += weights.connected_pawn_eg;
-            }
-
-            //Backward pawn check
-            if self.is_backward_pawn(sq, our_pawns, enemy_pawns, color) {
-                mg_score += weights.backward_pawn_mg;
-                eg_score += weights.backward_pawn_eg;
-            }
+        // Passed bonuses are rank-weighted; only passed pawns are walked.
+        let mut rest = passed;
+        while rest != 0 {
+            let idx = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let eval_rank = if color == Color::White { idx >> 3 } else { 7 - (idx >> 3) };
+            mg_score += weights.passed_pawn_mg[eval_rank];
+            eg_score += weights.passed_pawn_eg[eval_rank];
         }
 
         (mg_score, eg_score)
     }
 
+    #[cfg(test)]
     fn is_passed_pawn(&self, sq: Square, enemy_pawns: Bitboard, color: Color) -> bool {
         (enemy_pawns.0 & PASSED_MASK[color as usize][sq.index()]) == 0
     }
 
+    #[cfg(test)]
     fn is_connected_pawn(&self, sq: Square, our_pawns: Bitboard, color: Color) -> bool {
         (our_pawns.0 & CONNECTED_MASK[color as usize][sq.index()]) != 0
     }
 
+    #[cfg(test)]
     fn is_backward_pawn(
         &self,
         sq: Square,
