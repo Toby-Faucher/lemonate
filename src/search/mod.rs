@@ -784,8 +784,24 @@ impl SearchEngine {
         self.info_sink.is_some() && self.time_manager.elapsed_ms() >= self.info_extras_ms
     }
 
+    /// Report the root move about to be searched (`currmove`), once the extras are due.
+    /// Out of line and cold: it runs only at the root, and keeping it out of `negamax`'s
+    /// move loop keeps that loop's code as it was.
+    #[cold]
+    #[inline(never)]
+    fn report_currmove(&self, mv: Move, number: usize) {
+        if !self.info_extras_due() {
+            return;
+        }
+        if let Some(sink) = &self.info_sink {
+            sink.emit_event(InfoEvent::CurrMove { depth: self.stats.depth, mv, number });
+        }
+    }
+
     /// Report a root search that failed outside its aspiration window (`score ... lowerbound`
     /// or `upperbound`), with the line the failed search left in the PV table.
+    #[cold]
+    #[inline(never)]
     fn report_bound(&mut self, depth: u8, score: i32, bound: ScoreBound) {
         if !self.info_extras_due() {
             return;
@@ -1138,11 +1154,8 @@ impl SearchEngine {
             }
 
             move_count += 1;
-            if ply == 0 && self.info_extras_due() {
-                let depth = self.stats.depth;
-                if let Some(sink) = &self.info_sink {
-                    sink.emit_event(InfoEvent::CurrMove { depth, mv, number: move_count });
-                }
+            if ply == 0 {
+                self.report_currmove(mv, move_count);
             }
             let is_capture = mv.captured.is_some();
             let is_tactical = self.is_tactical(&mv);
