@@ -534,6 +534,19 @@ impl UciEngine {
         // Only one search at a time; stop (and discard) any active one.
         self.abort_search();
 
+        for msg in &params.errors {
+            self.report_error(stdout, msg);
+        }
+        // An increment or moves-to-go without the side to move's clock cannot make a time
+        // budget; say so, then search as if they were absent (a bare `go` searches until `stop`).
+        let (clock, inc) = match self.board.side_to_move() {
+            Color::White => (params.wtime, params.winc),
+            Color::Black => (params.btime, params.binc),
+        };
+        if clock.is_none() && (inc.is_some() || params.movestogo.is_some()) {
+            self.report_error(stdout, "go: winc/binc/movestogo need the side to move's wtime/btime; ignored");
+        }
+
         // A book move needs no search. Analysis requests (infinite, ponder, fixed depth or
         // nodes, mate search, searchmoves) are left to the engine.
         let analysis = params.infinite

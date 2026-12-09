@@ -109,6 +109,9 @@ pub struct GoParams {
     pub movetime: Option<u64>,
     /// Search until "stop" command.
     pub infinite: bool,
+    /// Problems found while parsing (a keyword with no value, `movestogo 0`), reported to the
+    /// GUI as `info string error` lines; the rest of the command is still used.
+    pub errors: Vec<String>,
 }
 
 /// Parse a UCI command from a line of input.
@@ -198,38 +201,53 @@ fn parse_position<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> UciCommand 
 }
 
 /// Parse "go" command parameters, streaming the tokens (no collected vec).
-/// A keyword's value is the next token whatever it is, as before.
+/// A keyword takes the next token as its value unless that token is itself a keyword, so
+/// `go wtime depth 5` keeps `depth 5` (and reports `wtime` as missing its value).
 fn parse_go<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> GoParams {
     let mut params = GoParams::default();
     let mut tokens = tokens.peekable();
 
     while let Some(token) = tokens.next() {
+        if token == "searchmoves" {
+            while tokens.peek().is_some_and(|t| !is_go_keyword(t)) {
+                params.searchmoves.push(tokens.next().unwrap().to_string());
+            }
+            continue;
+        }
+        if token == "ponder" || token == "infinite" {
+            params.ponder |= token == "ponder";
+            params.infinite |= token == "infinite";
+            continue;
+        }
+        if !is_go_keyword(token) {
+            continue;
+        }
+        // Every other keyword takes a value.
+        let value = match tokens.peek() {
+            Some(t) if !is_go_keyword(t) => tokens.next().and_then(parse_uci_int),
+            _ => {
+                params.errors.push(format!("go: {token} needs a value"));
+                continue;
+            }
+        };
         match token {
-            "searchmoves" => {
-                while tokens.peek().is_some_and(|t| !is_go_keyword(t)) {
-                    params.searchmoves.push(tokens.next().unwrap().to_string());
+            "wtime" => params.wtime = value,
+            "btime" => params.btime = value,
+            "winc" => params.winc = value,
+            "binc" => params.binc = value,
+            "movestogo" => {
+                params.movestogo = match value {
+                    Some(0) => {
+                        params.errors.push("go: movestogo 0 ignored".to_string());
+                        None
+                    }
+                    v => v.map(|v| v.min(u32::MAX as u64) as u32),
                 }
             }
-            "ponder" => params.ponder = true,
-            "wtime" => params.wtime = tokens.next().and_then(parse_uci_int),
-            "btime" => params.btime = tokens.next().and_then(parse_uci_int),
-            "winc" => params.winc = tokens.next().and_then(parse_uci_int),
-            "binc" => params.binc = tokens.next().and_then(parse_uci_int),
-            "movestogo" => {
-                params.movestogo =
-                    tokens.next().and_then(parse_uci_int).map(|v| v.min(u32::MAX as u64) as u32)
-            }
-            "depth" => {
-                params.depth =
-                    tokens.next().and_then(parse_uci_int).map(|v| v.min(u8::MAX as u64) as u8)
-            }
-            "nodes" => params.nodes = tokens.next().and_then(parse_uci_int),
-            "mate" => {
-                params.mate =
-                    tokens.next().and_then(parse_uci_int).map(|v| v.min(u32::MAX as u64) as u32)
-            }
-            "movetime" => params.movetime = tokens.next().and_then(parse_uci_int),
-            "infinite" => params.infinite = true,
+            "depth" => params.depth = value.map(|v| v.min(u8::MAX as u64) as u8),
+            "nodes" => params.nodes = value,
+            "mate" => params.mate = value.map(|v| v.min(u32::MAX as u64) as u32),
+            "movetime" => params.movetime = value,
             _ => {}
         }
     }
@@ -734,6 +752,40 @@ mod tests {
             }
             _ => panic!("Expected Position command"),
         }
+    }
+
+    fn go(line: &str) -> GoParams {
+        match parse_command(line) {
+            UciCommand::Go(params) => params,
+            _ => panic!("expected go"),
+        }
+    }
+
+    #[test]
+    fn a_keyword_is_never_taken_as_another_keywords_value() {
+        let p = go("go wtime depth 5");
+        assert_eq!((p.wtime, p.depth), (None, Some(5)));
+        assert_eq!(p.errors, vec!["go: wtime needs a value".to_string()]);
+        let p = go("go movetime");
+        assert_eq!(p.movetime, None);
+        assert_eq!(p.errors.len(), 1);
+        let p = go("go wtime 1000 btime 900 winc 10 binc 10 movestogo 20 infinite");
+        assert_eq!((p.wtime, p.btime, p.winc, p.binc, p.movestogo), (Some(1000), Some(900), Some(10), Some(10), Some(20)));
+        assert!(p.infinite && p.errors.is_empty());
+    }
+
+    #[test]
+    fn movestogo_zero_is_dropped_and_reported() {
+        let p = go("go movestogo 0 wtime 1000 btime 1000");
+        assert_eq!((p.movestogo, p.wtime), (None, Some(1000)));
+        assert_eq!(p.errors, vec!["go: movestogo 0 ignored".to_string()]);
+    }
+
+    #[test]
+    fn negative_values_still_read_as_zero() {
+        let p = go("go wtime -5 btime -5 winc -1");
+        assert_eq!((p.wtime, p.btime, p.winc), (Some(0), Some(0), Some(0)));
+        assert!(p.errors.is_empty());
     }
 
     #[test]
