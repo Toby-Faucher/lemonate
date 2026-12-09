@@ -422,23 +422,27 @@ impl Board {
 
         // Filter out squares with friendly pieces
         let friendly = self.color_bitboard[color as usize];
+        let enemy = self.color_bitboard[color.opposite() as usize];
         let valid_targets = attacks & !friendly;
 
-        // Generate moves for each valid target
-        for to in valid_targets {
-            let captured = self.piece_at(to);
-            let move_type = if captured.is_some() {
-                MoveType::Capture
-            } else {
-                MoveType::Normal
-            };
-
+        // Quiets first, then captures (as in knight generation): the common
+        // quiet case needs no mailbox lookup to learn nothing was captured.
+        for to in valid_targets & !enemy {
             moves.push(Move {
                 from,
                 to,
-                move_type,
+                move_type: MoveType::Normal,
                 piece,
-                captured,
+                captured: None,
+            });
+        }
+        for to in valid_targets & enemy {
+            moves.push(Move {
+                from,
+                to,
+                move_type: MoveType::Capture,
+                piece,
+                captured: self.piece_at(to),
             });
         }
     }
@@ -455,23 +459,27 @@ impl Board {
 
         // Filter out squares with friendly pieces
         let friendly = self.color_bitboard[color as usize];
+        let enemy = self.color_bitboard[color.opposite() as usize];
         let valid_targets = attacks & !friendly;
 
-        // Generate moves for each valid target
-        for to in valid_targets {
-            let captured = self.piece_at(to);
-            let move_type = if captured.is_some() {
-                MoveType::Capture
-            } else {
-                MoveType::Normal
-            };
-
+        // Quiets first, then captures (as in knight generation): the common
+        // quiet case needs no mailbox lookup to learn nothing was captured.
+        for to in valid_targets & !enemy {
             moves.push(Move {
                 from,
                 to,
-                move_type,
+                move_type: MoveType::Normal,
                 piece,
-                captured,
+                captured: None,
+            });
+        }
+        for to in valid_targets & enemy {
+            moves.push(Move {
+                from,
+                to,
+                move_type: MoveType::Capture,
+                piece,
+                captured: self.piece_at(to),
             });
         }
     }
@@ -488,23 +496,27 @@ impl Board {
 
         // Filter out squares with friendly pieces
         let friendly = self.color_bitboard[color as usize];
+        let enemy = self.color_bitboard[color.opposite() as usize];
         let valid_targets = attacks & !friendly;
 
-        // Generate moves for each valid target
-        for to in valid_targets {
-            let captured = self.piece_at(to);
-            let move_type = if captured.is_some() {
-                MoveType::Capture
-            } else {
-                MoveType::Normal
-            };
-
+        // Quiets first, then captures (as in knight generation): the common
+        // quiet case needs no mailbox lookup to learn nothing was captured.
+        for to in valid_targets & !enemy {
             moves.push(Move {
                 from,
                 to,
-                move_type,
+                move_type: MoveType::Normal,
                 piece,
-                captured,
+                captured: None,
+            });
+        }
+        for to in valid_targets & enemy {
+            moves.push(Move {
+                from,
+                to,
+                move_type: MoveType::Capture,
+                piece,
+                captured: self.piece_at(to),
             });
         }
     }
@@ -523,21 +535,25 @@ impl Board {
         let friendly = self.color_bitboard[color as usize];
         let valid_targets = attacks & !friendly;
 
-        // Generate normal king moves
-        for to in valid_targets {
-            let captured = self.piece_at(to);
-            let move_type = if captured.is_some() {
-                MoveType::Capture
-            } else {
-                MoveType::Normal
-            };
-
+        // Generate normal king moves (quiets, then captures; see the
+        // slider generators for why).
+        let enemy = self.color_bitboard[color.opposite() as usize];
+        for to in valid_targets & !enemy {
             moves.push(Move {
                 from,
                 to,
-                move_type,
+                move_type: MoveType::Normal,
                 piece,
-                captured,
+                captured: None,
+            });
+        }
+        for to in valid_targets & enemy {
+            moves.push(Move {
+                from,
+                to,
+                move_type: MoveType::Capture,
+                piece,
+                captured: self.piece_at(to),
             });
         }
 
