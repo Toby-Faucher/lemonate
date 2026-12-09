@@ -26,6 +26,7 @@
 //! └── TimeManager               - Time allocation and termination
 //! ```
 
+mod counter_moves;
 mod history;
 mod killer_moves;
 mod large_buffer;
@@ -35,6 +36,7 @@ mod smp;
 mod time_manager;
 mod transposition;
 
+pub use counter_moves::CounterMoveTable;
 pub use history::{ContinuationHistory, HistoryTable, PieceTo};
 pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{is_good_capture, see, order_captures_into, MoveOrderer, ScoredMove, MAX_MOVES};
@@ -254,6 +256,8 @@ pub struct SearchEngine {
     shared: Option<Arc<SharedTT>>,
     /// Killer move table.
     killers: KillerMoveTable,
+    /// Counter move table (quiet replies to opponent's previous move).
+    counters: CounterMoveTable,
     /// History heuristic table.
     history: HistoryTable,
     /// Continuation history (replies to the moves one and two plies back).
@@ -299,6 +303,7 @@ impl SearchEngine {
             tt: TranspositionTable::default(),
             shared: None,
             killers: KillerMoveTable::new(),
+            counters: CounterMoveTable::new(),
             history: HistoryTable::new(),
             continuation: ContinuationHistory::new(),
             played: [None; PV_SIZE + 2],
@@ -335,6 +340,7 @@ impl SearchEngine {
     pub fn new_game(&mut self) {
         self.tt.clear();
         self.killers.clear();
+        self.counters.clear();
         self.history.clear();
         self.continuation.clear();
         self.stats.reset();
@@ -453,8 +459,9 @@ impl SearchEngine {
         // Age history table for fresh search.
         self.history.age();
 
-        // Clear killers for new search.
+        // Clear killers and counter moves for new search.
         self.killers.clear();
+        self.counters.clear();
 
         // Increment TT age.
         self.tt_new_search();
@@ -494,8 +501,9 @@ impl SearchEngine {
         // Age history table for fresh search.
         self.history.age();
 
-        // Clear killers for new search.
+        // Clear killers and counter moves for new search.
         self.killers.clear();
+        self.counters.clear();
 
         // NOTE: no tt_new_search() here — see doc comment above.
 
@@ -1064,13 +1072,20 @@ impl SearchEngine {
                         generated = true;
                     }
                     let killer_moves = self.killers.get_killers(ply);
+                    // Get the counter move for the opponent's previous move.
+                    let counter_move = if ply > 0 {
+                        self.played[ply as usize - 1].and_then(|prev| self.counters.get(prev))
+                    } else {
+                        None
+                    };
                     let context = self.continuation_context(ply);
                     let rows = context.map(|c| c.map_or(&NO_CONTINUATION, |p| self.continuation.row(p)));
-                    orderer = Some(MoveOrderer::new(
+                    orderer = Some(MoveOrderer::with_counter(
                         board,
                         &self.move_buffers[ply as usize],
                         hash_move,
                         killer_moves,
+                        counter_move,
                         &self.history,
                         &rows,
                     ));
@@ -1616,6 +1631,14 @@ impl SearchEngine {
 
         // Update killer moves.
         self.killers.store(ply, *mv);
+
+        // Update counter move table: store the quiet cutoff move as the
+        // answer to the opponent's previous move (skip at root / after null).
+        if ply > 0 {
+            if let Some(prev) = self.played[ply as usize - 1] {
+                self.counters.store(prev, *mv);
+            }
+        }
 
         // Update history heuristic.
         self.history.update(color, mv, quiets_tried, depth);

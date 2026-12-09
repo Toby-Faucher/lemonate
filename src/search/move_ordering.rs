@@ -31,6 +31,8 @@ pub mod scores {
     /// Killer move bonus.
     pub const KILLER_PRIMARY: i32 = 40_000_000;
     pub const KILLER_SECONDARY: i32 = 39_000_000;
+    /// Counter move bonus (just below killers).
+    pub const COUNTER_MOVE: i32 = 38_000_000;
     /// Base score for quiet moves (history added to this).
     pub const QUIET_BASE: i32 = 0;
     /// Bad capture penalty.
@@ -99,6 +101,8 @@ pub struct MoveOrderer {
     hash_move: Option<Move>,
     /// Killer moves copied out for this ply.
     killers: [Option<Move>; KILLERS_PER_PLY],
+    /// Counter move to the opponent's previous move (quiet, ranked just below killers).
+    counter: Option<Move>,
 }
 
 impl MoveOrderer {
@@ -120,6 +124,19 @@ impl MoveOrderer {
         history: &HistoryTable,
         continuations: &[&PieceToScores],
     ) -> Self {
+        Self::with_counter(board, moves, hash_move, killers, None, history, continuations)
+    }
+
+    /// Like `new`, with the counter move to the opponent's previous move.
+    pub fn with_counter(
+        board: &Board,
+        moves: &[Move],
+        hash_move: Option<Move>,
+        killers: [Option<Move>; KILLERS_PER_PLY],
+        counter: Option<Move>,
+        history: &HistoryTable,
+        continuations: &[&PieceToScores],
+    ) -> Self {
         debug_assert!(moves.len() <= MAX_MOVES);
         let mut orderer = Self {
             moves: [ScoredMove::new(Move::NONE, 0); MAX_MOVES],
@@ -127,6 +144,7 @@ impl MoveOrderer {
             current: 0,
             hash_move,
             killers,
+            counter,
         };
         for (i, mv) in moves.iter().take(MAX_MOVES).enumerate() {
             orderer.moves[i].mv = *mv;
@@ -174,6 +192,12 @@ impl MoveOrderer {
                 } else {
                     scores::KILLER_SECONDARY
                 };
+                continue;
+            }
+
+            // Counter move gets priority just below killers.
+            if self.counter == Some(mv) {
+                self.moves[i].score = scores::COUNTER_MOVE;
                 continue;
             }
 
@@ -768,5 +792,119 @@ mod tests {
 
         // Hash move should be first.
         assert_eq!(orderer.next(&board), Some(quiet));
+    }
+
+    #[test]
+    fn test_counter_move_ordering() {
+        // Counter move should be ordered just below killers, above history.
+        let board = Board::default();
+        let mut killers = KillerMoveTable::new();
+        let mut history = HistoryTable::new();
+
+        let quiet1 = make_move("e2", "e4", PieceType::Pawn, Color::White);
+        let quiet2 = make_move("d2", "d4", PieceType::Pawn, Color::White); // This will be the counter move
+        let quiet3 = make_move("g1", "f3", PieceType::Knight, Color::White);
+
+        // Store a killer move.
+        killers.store(5, quiet1);
+
+        // Give quiet3 a high history score.
+        for _ in 0..10 {
+            history.update_cutoff(Color::White, &quiet3, 5);
+        }
+
+        // The opponent's previous move (e.g., black played e7e5).
+        // We'll create a counter move table with quiet2 as the counter to that move.
+        // For this test, we use MoveOrderer::with_counter directly.
+        let counter = Some(quiet2);
+
+        let moves = vec![quiet1, quiet2, quiet3];
+        let mut orderer = MoveOrderer::with_counter(
+            &board,
+            &moves,
+            None,
+            killers.get_killers(5),
+            counter,
+            &history,
+            &[],
+        );
+
+        // Order should be: killer (quiet1), counter (quiet2), then history (quiet3).
+        assert_eq!(orderer.next(&board), Some(quiet1), "Killer should be first");
+        assert_eq!(orderer.next(&board), Some(quiet2), "Counter should be second");
+        assert_eq!(orderer.next(&board), Some(quiet3), "History should be third");
+    }
+
+    #[test]
+    fn test_counter_move_not_duplicate_killer() {
+        // If counter move equals a killer, it should not be searched twice.
+        let board = Board::default();
+        let mut killers = KillerMoveTable::new();
+        let history = HistoryTable::new();
+
+        let quiet1 = make_move("e2", "e4", PieceType::Pawn, Color::White);
+        let quiet2 = make_move("d2", "d4", PieceType::Pawn, Color::White);
+
+        // Store quiet2 as a killer.
+        killers.store(3, quiet2);
+
+        // Also set quiet2 as the counter move.
+        let counter = Some(quiet2);
+
+        let moves = vec![quiet1, quiet2];
+        let mut orderer = MoveOrderer::with_counter(
+            &board,
+            &moves,
+            None,
+            killers.get_killers(3),
+            counter,
+            &history,
+            &[],
+        );
+
+        // Should only return each move once.
+        let first = orderer.next(&board);
+        let second = orderer.next(&board);
+        let third = orderer.next(&board);
+
+        // quiet2 should be first (as killer), quiet1 second, then done.
+        assert_eq!(first, Some(quiet2));
+        assert_eq!(second, Some(quiet1));
+        assert_eq!(third, None);
+    }
+
+    #[test]
+    fn test_counter_move_not_duplicate_hash() {
+        // If counter move equals hash move, it should not be searched twice.
+        let board = Board::default();
+        let killers = KillerMoveTable::new();
+        let history = HistoryTable::new();
+
+        let quiet1 = make_move("e2", "e4", PieceType::Pawn, Color::White);
+        let quiet2 = make_move("d2", "d4", PieceType::Pawn, Color::White);
+
+        // Set quiet2 as both hash move and counter move.
+        let counter = Some(quiet2);
+
+        let moves = vec![quiet1, quiet2];
+        let mut orderer = MoveOrderer::with_counter(
+            &board,
+            &moves,
+            Some(quiet2),
+            killers.get_killers(0),
+            counter,
+            &history,
+            &[],
+        );
+
+        // Should only return each move once.
+        let first = orderer.next(&board);
+        let second = orderer.next(&board);
+        let third = orderer.next(&board);
+
+        // quiet2 should be first (as hash move), quiet1 second, then done.
+        assert_eq!(first, Some(quiet2));
+        assert_eq!(second, Some(quiet1));
+        assert_eq!(third, None);
     }
 }
