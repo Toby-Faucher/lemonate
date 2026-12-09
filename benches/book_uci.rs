@@ -4,7 +4,9 @@
 //! (deterministic book moves for `Best` selection, identical parsed positions).
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
 use lemonate::book::{polyglot_hash, BookManager, BookMoveSelection};
-use lemonate::uci::{format_info, move_to_uci, parse_command, parse_uci_move, UciCommand};
+use lemonate::uci::{
+    format_info, move_to_uci, parse_command, parse_uci_move, resolve_uci_move, UciCommand,
+};
 use lemonate::{Board, SearchResult};
 use std::io::Write;
 
@@ -195,17 +197,17 @@ fn bench_uci_parse(c: &mut Criterion) {
             black_box(n)
         })
     });
-    // What `handle_position` does per ply end-to-end, against the same
-    // precomputed plies is not possible (it mutates); instead time applying
-    // the whole move list from a fresh board each iteration.
+    // What `handle_position` does per ply end-to-end: resolve each move
+    // against the mutating board (the pre-change version generated all
+    // legal moves into a fresh Vec per ply; the baseline was taken on
+    // this same bench name against that code).
     let move_strs: Vec<String> = moves.clone();
     c.bench_function("position_apply/long_game", |b| {
         b.iter_batched(
-            Board::starting_position,
-            |mut board| {
+            || (Board::starting_position(), Vec::new()),
+            |(mut board, mut scratch)| {
                 for s in &move_strs {
-                    let legal = board.generate_legal_moves();
-                    if let Some(mv) = parse_uci_move(s, &legal) {
+                    if let Some(mv) = resolve_uci_move(&mut board, s, &mut scratch) {
                         board.make_move(mv);
                     }
                 }
