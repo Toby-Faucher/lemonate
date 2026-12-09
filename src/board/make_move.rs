@@ -269,23 +269,22 @@ impl Board {
         }
     }
 
-    /// Update castling rights based on the move
+    /// Update castling rights based on the move. Most moves leave the
+    /// rights unchanged; only then is the hash touched.
     fn update_castling_rights(&mut self, mv: Move) {
-        // XOR out old castling rights from hash
-        self.position_hash ^= self.castling_rights_hash();
-
         let color = mv.piece.color;
+        let mut rights = self.castling_rights;
 
         // King move removes all castling rights for that color
         if mv.piece.piece_type == PieceType::King {
             match color {
                 Color::White => {
-                    self.castling_rights.white_kingside = false;
-                    self.castling_rights.white_queenside = false;
+                    rights.white_kingside = false;
+                    rights.white_queenside = false;
                 }
                 Color::Black => {
-                    self.castling_rights.black_kingside = false;
-                    self.castling_rights.black_queenside = false;
+                    rights.black_kingside = false;
+                    rights.black_queenside = false;
                 }
             }
         }
@@ -293,10 +292,10 @@ impl Board {
         // Rook move from starting square removes that side's castling
         if mv.piece.piece_type == PieceType::Rook {
             match (color, mv.from.file(), mv.from.rank()) {
-                (Color::White, 0, 0) => self.castling_rights.white_queenside = false,
-                (Color::White, 7, 0) => self.castling_rights.white_kingside = false,
-                (Color::Black, 0, 7) => self.castling_rights.black_queenside = false,
-                (Color::Black, 7, 7) => self.castling_rights.black_kingside = false,
+                (Color::White, 0, 0) => rights.white_queenside = false,
+                (Color::White, 7, 0) => rights.white_kingside = false,
+                (Color::Black, 0, 7) => rights.black_queenside = false,
+                (Color::Black, 7, 7) => rights.black_kingside = false,
                 _ => {}
             }
         }
@@ -306,16 +305,19 @@ impl Board {
             && captured.piece_type == PieceType::Rook
         {
             match (captured.color, mv.to.file(), mv.to.rank()) {
-                (Color::White, 0, 0) => self.castling_rights.white_queenside = false,
-                (Color::White, 7, 0) => self.castling_rights.white_kingside = false,
-                (Color::Black, 0, 7) => self.castling_rights.black_queenside = false,
-                (Color::Black, 7, 7) => self.castling_rights.black_kingside = false,
+                (Color::White, 0, 0) => rights.white_queenside = false,
+                (Color::White, 7, 0) => rights.white_kingside = false,
+                (Color::Black, 0, 7) => rights.black_queenside = false,
+                (Color::Black, 7, 7) => rights.black_kingside = false,
                 _ => {}
             }
         }
 
-        // XOR in new castling rights to hash
-        self.position_hash ^= self.castling_rights_hash();
+        if rights != self.castling_rights {
+            self.position_hash ^= Self::hash_of_castling_rights(self.castling_rights);
+            self.position_hash ^= Self::hash_of_castling_rights(rights);
+            self.castling_rights = rights;
+        }
     }
 
     /// Update en passant square based on the move
@@ -364,17 +366,21 @@ impl Board {
 
     /// Get hash for current castling rights
     pub(crate) fn castling_rights_hash(&self) -> u64 {
+        Self::hash_of_castling_rights(self.castling_rights)
+    }
+
+    fn hash_of_castling_rights(rights: CastlingRights) -> u64 {
         let mut bits = 0u8;
-        if self.castling_rights.white_kingside {
+        if rights.white_kingside {
             bits |= 1 << 0;
         }
-        if self.castling_rights.white_queenside {
+        if rights.white_queenside {
             bits |= 1 << 1;
         }
-        if self.castling_rights.black_kingside {
+        if rights.black_kingside {
             bits |= 1 << 2;
         }
-        if self.castling_rights.black_queenside {
+        if rights.black_queenside {
             bits |= 1 << 3;
         }
         zobrist_castling_hash(bits)

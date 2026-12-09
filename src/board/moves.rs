@@ -91,11 +91,26 @@ impl Board {
         let ctx = self.legality_context();
 
         let mut w = 0;
-        for r in 0..buf.len() {
-            let mv = buf[r];
-            if self.is_legal_with(mv, ctx) {
-                buf[w] = mv;
-                w += 1;
+        if !ctx.test_all && ctx.pinned.is_empty() {
+            // Common case: not in check and nothing pinned, so only king
+            // moves and en passant can be illegal. Testing mv.from against
+            // an empty pinned set per move would be pure overhead.
+            for r in 0..buf.len() {
+                let mv = buf[r];
+                let needs_test = mv.piece.piece_type == PieceType::King
+                    || mv.move_type == MoveType::EnPassant;
+                if !needs_test || self.is_legal_move_fast(mv) {
+                    buf[w] = mv;
+                    w += 1;
+                }
+            }
+        } else {
+            for r in 0..buf.len() {
+                let mv = buf[r];
+                if self.is_legal_with(mv, ctx) {
+                    buf[w] = mv;
+                    w += 1;
+                }
             }
         }
         buf.truncate(w);
@@ -216,13 +231,15 @@ impl Board {
             return false;
         }
         scratch.clear();
+        let friendly = self.color_bitboard[self.side_to_move as usize];
+        let enemy = self.color_bitboard[self.side_to_move.opposite() as usize];
         match mv.piece.piece_type {
-            PieceType::Pawn => self.generate_pawn_moves(mv.from, scratch),
-            PieceType::Knight => self.generate_knight_moves(mv.from, scratch),
-            PieceType::Bishop => self.generate_bishop_moves(mv.from, scratch),
-            PieceType::Rook => self.generate_rook_moves(mv.from, scratch),
-            PieceType::Queen => self.generate_queen_moves(mv.from, scratch),
-            PieceType::King => self.generate_king_moves(mv.from, scratch),
+            PieceType::Pawn => self.generate_pawn_moves(mv.from, enemy, scratch),
+            PieceType::Knight => self.generate_knight_moves(mv.from, friendly, enemy, scratch),
+            PieceType::Bishop => self.generate_bishop_moves(mv.from, friendly, enemy, scratch),
+            PieceType::Rook => self.generate_rook_moves(mv.from, friendly, enemy, scratch),
+            PieceType::Queen => self.generate_queen_moves(mv.from, friendly, enemy, scratch),
+            PieceType::King => self.generate_king_moves(mv.from, friendly, enemy, scratch),
         }
         if !scratch.contains(&mv) {
             return false;
@@ -349,31 +366,32 @@ impl Board {
         moves.clear();
         let color = self.side_to_move;
         let color_idx = color as usize;
+        // Loaded once per node instead of once per piece.
+        let friendly = self.color_bitboard[color_idx];
+        let enemy = self.color_bitboard[color.opposite() as usize];
+        let by_type = &self.piece_bitboards[color_idx];
 
-        for piece_type in [
-            PieceType::Pawn,
-            PieceType::Knight,
-            PieceType::Bishop,
-            PieceType::Rook,
-            PieceType::Queen,
-            PieceType::King,
-        ] {
-            let piece_bb = self.piece_bitboards[color_idx][piece_type as usize];
-
-            for square in piece_bb {
-                match piece_type {
-                    PieceType::Pawn => self.generate_pawn_moves(square, &mut *moves),
-                    PieceType::Knight => self.generate_knight_moves(square, &mut *moves),
-                    PieceType::Bishop => self.generate_bishop_moves(square, &mut *moves),
-                    PieceType::Rook => self.generate_rook_moves(square, &mut *moves),
-                    PieceType::Queen => self.generate_queen_moves(square, &mut *moves),
-                    PieceType::King => self.generate_king_moves(square, &mut *moves),
-                }
-            }
+        for square in by_type[PieceType::Pawn as usize] {
+            self.generate_pawn_moves(square, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::Knight as usize] {
+            self.generate_knight_moves(square, friendly, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::Bishop as usize] {
+            self.generate_bishop_moves(square, friendly, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::Rook as usize] {
+            self.generate_rook_moves(square, friendly, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::Queen as usize] {
+            self.generate_queen_moves(square, friendly, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::King as usize] {
+            self.generate_king_moves(square, friendly, enemy, &mut *moves);
         }
     }
 
-    fn generate_knight_moves(&self, from: Square, moves: &mut Vec<Move>) {
+    fn generate_knight_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Knight,
@@ -381,9 +399,6 @@ impl Board {
         };
 
         let attacks = ATTACK_TABLE.knight_attacks(from);
-
-        let friendly = self.color_bitboard[color as usize];
-        let enemy = self.color_bitboard[color.opposite() as usize];
 
         let quiet_targets = attacks & !friendly & !enemy;
 
@@ -410,7 +425,7 @@ impl Board {
         }
     }
 
-    fn generate_bishop_moves(&self, from: Square, moves: &mut Vec<Move>) {
+    fn generate_bishop_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Bishop,
@@ -421,18 +436,16 @@ impl Board {
         let attacks = ATTACK_TABLE.bishop_attacks(from, self.all_pieces);
 
         // Filter out squares with friendly pieces
-        let friendly = self.color_bitboard[color as usize];
         let valid_targets = attacks & !friendly;
 
-        // Generate moves for each valid target
+        // In square order (the search's move ordering breaks ties by generation order), but
+        // only a capture needs the mailbox lookup: the enemy bitboard says which ones are.
         for to in valid_targets {
-            let captured = self.piece_at(to);
-            let move_type = if captured.is_some() {
-                MoveType::Capture
+            let (move_type, captured) = if enemy.is_set(to) {
+                (MoveType::Capture, self.piece_at(to))
             } else {
-                MoveType::Normal
+                (MoveType::Normal, None)
             };
-
             moves.push(Move {
                 from,
                 to,
@@ -443,7 +456,7 @@ impl Board {
         }
     }
 
-    fn generate_rook_moves(&self, from: Square, moves: &mut Vec<Move>) {
+    fn generate_rook_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Rook,
@@ -454,18 +467,16 @@ impl Board {
         let attacks = ATTACK_TABLE.rook_attacks(from, self.all_pieces);
 
         // Filter out squares with friendly pieces
-        let friendly = self.color_bitboard[color as usize];
         let valid_targets = attacks & !friendly;
 
-        // Generate moves for each valid target
+        // In square order (the search's move ordering breaks ties by generation order), but
+        // only a capture needs the mailbox lookup: the enemy bitboard says which ones are.
         for to in valid_targets {
-            let captured = self.piece_at(to);
-            let move_type = if captured.is_some() {
-                MoveType::Capture
+            let (move_type, captured) = if enemy.is_set(to) {
+                (MoveType::Capture, self.piece_at(to))
             } else {
-                MoveType::Normal
+                (MoveType::Normal, None)
             };
-
             moves.push(Move {
                 from,
                 to,
@@ -476,7 +487,7 @@ impl Board {
         }
     }
 
-    fn generate_queen_moves(&self, from: Square, moves: &mut Vec<Move>) {
+    fn generate_queen_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Queen,
@@ -487,18 +498,16 @@ impl Board {
         let attacks = ATTACK_TABLE.queen_attacks(from, self.all_pieces);
 
         // Filter out squares with friendly pieces
-        let friendly = self.color_bitboard[color as usize];
         let valid_targets = attacks & !friendly;
 
-        // Generate moves for each valid target
+        // In square order (the search's move ordering breaks ties by generation order), but
+        // only a capture needs the mailbox lookup: the enemy bitboard says which ones are.
         for to in valid_targets {
-            let captured = self.piece_at(to);
-            let move_type = if captured.is_some() {
-                MoveType::Capture
+            let (move_type, captured) = if enemy.is_set(to) {
+                (MoveType::Capture, self.piece_at(to))
             } else {
-                MoveType::Normal
+                (MoveType::Normal, None)
             };
-
             moves.push(Move {
                 from,
                 to,
@@ -509,7 +518,7 @@ impl Board {
         }
     }
 
-    fn generate_king_moves(&self, from: Square, moves: &mut Vec<Move>) {
+    fn generate_king_moves(&self, from: Square, friendly: Bitboard, enemy: Bitboard, moves: &mut Vec<Move>) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::King,
@@ -520,18 +529,16 @@ impl Board {
         let attacks = ATTACK_TABLE.king_attacks(from);
 
         // Filter out squares with friendly pieces
-        let friendly = self.color_bitboard[color as usize];
         let valid_targets = attacks & !friendly;
 
-        // Generate normal king moves
+        // In square order (the search's move ordering breaks ties by generation order), but
+        // only a capture needs the mailbox lookup: the enemy bitboard says which ones are.
         for to in valid_targets {
-            let captured = self.piece_at(to);
-            let move_type = if captured.is_some() {
-                MoveType::Capture
+            let (move_type, captured) = if enemy.is_set(to) {
+                (MoveType::Capture, self.piece_at(to))
             } else {
-                MoveType::Normal
+                (MoveType::Normal, None)
             };
-
             moves.push(Move {
                 from,
                 to,
@@ -552,12 +559,8 @@ impl Board {
             color,
         };
 
-        // Can't castle if in check
-        if self.is_square_attacked(from, color.opposite()) {
-            return;
-        }
-
-        // Fast path: no rights at all (common case).
+        // Fast path: no rights at all (common case). Checked before the
+        // attack tests below so nodes that cannot castle pay nothing.
         if self.castling_rights == CastlingRights::none() {
             return;
         }
@@ -587,6 +590,25 @@ impl Board {
                     color,
                 })
         };
+        // Cheap structural preconditions for either side (right held, rook
+        // home, transit squares empty, ignoring attacks). When neither side
+        // is structurally clear -- the usual case, pieces still stand
+        // between king and rook -- skip every attack test.
+        let home_rank = king_home.rank();
+        let empty = |file: u8| !self.all_pieces.is_set(Square::from_coords(file, home_rank));
+        let (ks_right, qs_right) = match color {
+            Color::White => (self.castling_rights.white_kingside(), self.castling_rights.white_queenside()),
+            Color::Black => (self.castling_rights.black_kingside(), self.castling_rights.black_queenside()),
+        };
+        let ks_clear = ks_right && rook_home(ks_rook_sq) && empty(5) && empty(6);
+        let qs_clear = qs_right && rook_home(qs_rook_sq) && empty(3) && empty(2) && empty(1);
+        if !ks_clear && !qs_clear {
+            return;
+        }
+        // Can't castle out of check.
+        if self.is_square_attacked(from, color.opposite()) {
+            return;
+        }
 
         match color {
             Color::White => {
@@ -684,7 +706,7 @@ impl Board {
         }
     }
 
-    fn generate_pawn_moves(&self, from: Square, moves: &mut Vec<Move>) {
+    fn generate_pawn_moves(&self, from: Square, enemy: Bitboard, moves: &mut Vec<Move>) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Pawn,
@@ -702,7 +724,6 @@ impl Board {
 
         // Pawn captures (including normal captures and en passant)
         let attacks = ATTACK_TABLE.pawn_attacks(from, color);
-        let enemy = self.color_bitboard[color.opposite() as usize];
         let capture_targets = attacks & enemy;
 
         for to in capture_targets {
@@ -755,10 +776,12 @@ impl Board {
 
         // Single pawn push
         let new_rank = (rank as i8 + direction) as u8;
+        let mut single_empty = false;
         if new_rank < 8 {
             let to = Square::from_coords(file, new_rank);
 
             if !self.all_pieces.is_set(to) {
+                single_empty = true;
                 // Check if this is a promotion
                 if new_rank == promotion_rank {
                     // Generate all 4 promotion moves
@@ -788,16 +811,14 @@ impl Board {
             }
         }
 
-        // Double pawn push from starting position
-        if rank == start_rank {
-            let single_push_rank = (rank as i8 + direction) as u8;
+        // Double pawn push from starting position: the single-push square
+        // is already known empty (checked above) when it is in range, which
+        // it always is from the start rank.
+        if rank == start_rank && single_empty {
             let double_push_rank = (rank as i8 + 2 * direction) as u8;
-
-            let single_push_sq = Square::from_coords(file, single_push_rank);
             let double_push_sq = Square::from_coords(file, double_push_rank);
 
-            // Both squares must be empty
-            if !self.all_pieces.is_set(single_push_sq) && !self.all_pieces.is_set(double_push_sq) {
+            if !self.all_pieces.is_set(double_push_sq) {
                 moves.push(Move {
                     from,
                     to: double_push_sq,
