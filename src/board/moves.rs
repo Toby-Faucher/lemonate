@@ -400,7 +400,6 @@ impl Board {
 
         let attacks = ATTACK_TABLE.knight_attacks(from);
 
-
         let quiet_targets = attacks & !friendly & !enemy;
 
         for to in quiet_targets {
@@ -439,24 +438,20 @@ impl Board {
         // Filter out squares with friendly pieces
         let valid_targets = attacks & !friendly;
 
-        // Quiets first, then captures (as in knight generation): the common
-        // quiet case needs no mailbox lookup to learn nothing was captured.
-        for to in valid_targets & !enemy {
+        // In square order (the search's move ordering breaks ties by generation order), but
+        // only a capture needs the mailbox lookup: the enemy bitboard says which ones are.
+        for to in valid_targets {
+            let (move_type, captured) = if enemy.is_set(to) {
+                (MoveType::Capture, self.piece_at(to))
+            } else {
+                (MoveType::Normal, None)
+            };
             moves.push(Move {
                 from,
                 to,
-                move_type: MoveType::Normal,
+                move_type,
                 piece,
-                captured: None,
-            });
-        }
-        for to in valid_targets & enemy {
-            moves.push(Move {
-                from,
-                to,
-                move_type: MoveType::Capture,
-                piece,
-                captured: self.piece_at(to),
+                captured,
             });
         }
     }
@@ -474,24 +469,20 @@ impl Board {
         // Filter out squares with friendly pieces
         let valid_targets = attacks & !friendly;
 
-        // Quiets first, then captures (as in knight generation): the common
-        // quiet case needs no mailbox lookup to learn nothing was captured.
-        for to in valid_targets & !enemy {
+        // In square order (the search's move ordering breaks ties by generation order), but
+        // only a capture needs the mailbox lookup: the enemy bitboard says which ones are.
+        for to in valid_targets {
+            let (move_type, captured) = if enemy.is_set(to) {
+                (MoveType::Capture, self.piece_at(to))
+            } else {
+                (MoveType::Normal, None)
+            };
             moves.push(Move {
                 from,
                 to,
-                move_type: MoveType::Normal,
+                move_type,
                 piece,
-                captured: None,
-            });
-        }
-        for to in valid_targets & enemy {
-            moves.push(Move {
-                from,
-                to,
-                move_type: MoveType::Capture,
-                piece,
-                captured: self.piece_at(to),
+                captured,
             });
         }
     }
@@ -509,24 +500,20 @@ impl Board {
         // Filter out squares with friendly pieces
         let valid_targets = attacks & !friendly;
 
-        // Quiets first, then captures (as in knight generation): the common
-        // quiet case needs no mailbox lookup to learn nothing was captured.
-        for to in valid_targets & !enemy {
+        // In square order (the search's move ordering breaks ties by generation order), but
+        // only a capture needs the mailbox lookup: the enemy bitboard says which ones are.
+        for to in valid_targets {
+            let (move_type, captured) = if enemy.is_set(to) {
+                (MoveType::Capture, self.piece_at(to))
+            } else {
+                (MoveType::Normal, None)
+            };
             moves.push(Move {
                 from,
                 to,
-                move_type: MoveType::Normal,
+                move_type,
                 piece,
-                captured: None,
-            });
-        }
-        for to in valid_targets & enemy {
-            moves.push(Move {
-                from,
-                to,
-                move_type: MoveType::Capture,
-                piece,
-                captured: self.piece_at(to),
+                captured,
             });
         }
     }
@@ -544,24 +531,20 @@ impl Board {
         // Filter out squares with friendly pieces
         let valid_targets = attacks & !friendly;
 
-        // Generate normal king moves (quiets, then captures; see the
-        // slider generators for why).
-        for to in valid_targets & !enemy {
+        // In square order (the search's move ordering breaks ties by generation order), but
+        // only a capture needs the mailbox lookup: the enemy bitboard says which ones are.
+        for to in valid_targets {
+            let (move_type, captured) = if enemy.is_set(to) {
+                (MoveType::Capture, self.piece_at(to))
+            } else {
+                (MoveType::Normal, None)
+            };
             moves.push(Move {
                 from,
                 to,
-                move_type: MoveType::Normal,
+                move_type,
                 piece,
-                captured: None,
-            });
-        }
-        for to in valid_targets & enemy {
-            moves.push(Move {
-                from,
-                to,
-                move_type: MoveType::Capture,
-                piece,
-                captured: self.piece_at(to),
+                captured,
             });
         }
 
