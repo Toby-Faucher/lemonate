@@ -29,6 +29,10 @@ use std::io::{self, Read};
 use std::path::Path;
 
 /// A single entry from a Polyglot opening book.
+///
+/// `#[repr(C)]` pins the field order, so a loaded file can be read straight
+/// into a `Vec<BookEntry>` and byte-swapped in place (see [`BookManager::load`]).
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct BookEntry {
     /// Polyglot Zobrist hash of the position
@@ -96,23 +100,37 @@ impl BookManager {
                 format!("size {len} is not a multiple of 16 bytes (truncated or not a Polyglot book)"),
             ));
         }
-        let mut bytes = Vec::with_capacity(len as usize);
-        file.read_to_end(&mut bytes)?;
+        // Read the file straight into the entries vec (one allocation, no
+        // intermediate byte buffer and no per-entry copy), then swap each
+        // big-endian field to native order in place. On a big-endian target
+        // the file order already is native order.
+        let n = (len / 16) as usize;
+        // Zero-filled first: a `&mut [u8]` over uninitialised memory is undefined behaviour,
+        // whatever the reader does with it. The memset is cheap next to the read.
+        let mut entries = vec![BookEntry { key: 0, raw_move: 0, weight: 0, learn: 0 }; n];
+        // SAFETY: the vec holds `n` initialised BookEntry values, `n * 16 == len` bytes, with
+        // no padding (`#[repr(C)]`, 8+2+2+4 = 16 bytes, asserted below), and every bit pattern
+        // is a valid BookEntry (all fields are integers), so viewing them as bytes and writing
+        // any bytes into them is sound.
+        const _: () = assert!(std::mem::size_of::<BookEntry>() == 16);
+        let bytes: &mut [u8] =
+            unsafe { std::slice::from_raw_parts_mut(entries.as_mut_ptr() as *mut u8, len as usize) };
+        file.read_exact(bytes)?;
+        #[cfg(target_endian = "little")]
+        for e in &mut entries {
+            e.key = e.key.swap_bytes();
+            e.raw_move = e.raw_move.swap_bytes();
+            e.weight = e.weight.swap_bytes();
+            e.learn = e.learn.swap_bytes();
+        }
 
-        self.entries = bytes
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .map(|buf| BookEntry {
-                key: u64::from_be_bytes(buf[0..8].try_into().unwrap()),
-                raw_move: u16::from_be_bytes(buf[8..10].try_into().unwrap()),
-                weight: u16::from_be_bytes(buf[10..12].try_into().unwrap()),
-                learn: u32::from_be_bytes(buf[12..16].try_into().unwrap()),
-            })
-            .collect();
-
-        // Sort by key for binary search
-        self.entries.sort_by_key(|e| e.key);
+        // Sort by key for binary search. Books in the wild are already
+        // sorted; only pay for the sort when they are not. The stable sort
+        // keeps the file order among entries that share a key, as before.
+        if !entries.windows(2).all(|w| w[0].key <= w[1].key) {
+            entries.sort_by_key(|e| e.key);
+        }
+        self.entries = entries;
 
         Ok(())
     }
@@ -132,37 +150,26 @@ impl BookManager {
         self.entries.is_empty()
     }
 
+    /// The entries matching `board`'s position, as a slice of the loaded
+    /// book (entries for one position are contiguous after sorting). No
+    /// allocation: the common probe paths work on this directly.
+    fn matching_entries(&self, board: &Board) -> &[BookEntry] {
+        if self.entries.is_empty() {
+            return &[];
+        }
+        let key = polyglot_hash(board);
+        // First entry with this key, then the (short) run of equal keys.
+        let start = self.entries.partition_point(|e| e.key < key);
+        let mut end = start;
+        while end < self.entries.len() && self.entries[end].key == key {
+            end += 1;
+        }
+        &self.entries[start..end]
+    }
+
     /// Find all book entries matching the given position.
     pub fn probe_entries(&self, board: &Board) -> Vec<BookEntry> {
-        if self.entries.is_empty() {
-            return Vec::new();
-        }
-
-        let key = polyglot_hash(board);
-
-        // Binary search to find first matching entry
-        let idx = match self.entries.binary_search_by_key(&key, |e| e.key) {
-            Ok(i) => i,
-            Err(_) => return Vec::new(),
-        };
-
-        // Collect all entries with matching key (they're contiguous after sort)
-        let mut results = Vec::new();
-
-        // Search backwards for first entry with this key
-        let mut start = idx;
-        while start > 0 && self.entries[start - 1].key == key {
-            start -= 1;
-        }
-
-        // Collect all entries with this key
-        let mut i = start;
-        while i < self.entries.len() && self.entries[i].key == key {
-            results.push(self.entries[i]);
-            i += 1;
-        }
-
-        results
+        self.matching_entries(board).to_vec()
     }
 
     /// Probe the book and return a move if found.
@@ -170,21 +177,15 @@ impl BookManager {
     /// The move is selected based on the current `selection` strategy.
     /// Returns `None` if no book move is found for the position.
     pub fn probe(&self, board: &Board) -> Option<Move> {
-        let entries = self.probe_entries(board);
+        let entries = self.matching_entries(board);
         if entries.is_empty() {
             return None;
         }
 
         let entry = match self.selection {
-            BookMoveSelection::Best => {
-                entries.iter().max_by_key(|e| e.weight).copied()
-            }
-            BookMoveSelection::WeightedRandom => {
-                weighted_random_select(&entries)
-            }
-            BookMoveSelection::UniformRandom => {
-                uniform_random_select(&entries)
-            }
+            BookMoveSelection::Best => entries.iter().max_by_key(|e| e.weight).copied(),
+            BookMoveSelection::WeightedRandom => weighted_random_select(entries),
+            BookMoveSelection::UniformRandom => uniform_random_select(entries),
         }?;
 
         decode_polyglot_move(entry.raw_move, board)
@@ -192,10 +193,10 @@ impl BookManager {
 
     /// Probe and return all book moves with their weights.
     pub fn probe_all(&self, board: &Board) -> Vec<(Move, u16)> {
-        let entries = self.probe_entries(board);
+        let entries = self.matching_entries(board);
         let mut moves = Vec::with_capacity(entries.len());
 
-        for entry in entries {
+        for &entry in entries {
             if let Some(mv) = decode_polyglot_move(entry.raw_move, board) {
                 moves.push((mv, entry.weight));
             }
@@ -504,6 +505,85 @@ mod tests {
         assert_eq!(entry.key, 0x463B96181691FC9C);
         assert_eq!(entry.raw_move, 796);
         assert_eq!(entry.weight, 100);
+    }
+
+    /// Write a small synthetic Polyglot book with known entries for the
+    /// starting position and the position after 1. e4, in the given order.
+    fn write_synthetic_book(path: &Path, order: &[(u64, u16, u16)]) {
+        use std::io::Write;
+        let mut f = std::fs::File::create(path).unwrap();
+        for &(key, mv, w) in order {
+            f.write_all(&key.to_be_bytes()).unwrap();
+            f.write_all(&mv.to_be_bytes()).unwrap();
+            f.write_all(&w.to_be_bytes()).unwrap();
+            f.write_all(&0u32.to_be_bytes()).unwrap();
+        }
+    }
+
+    fn poly_move(from: u16, to: u16) -> u16 {
+        let (ff, fr) = (from % 8, from / 8);
+        let (tf, tr) = (to % 8, to / 8);
+        (fr << 9) | (ff << 6) | (tr << 3) | tf
+    }
+
+    #[test]
+    fn sorted_and_shuffled_books_probe_identically() {
+        // Same entries, one file sorted by key (as real books are) and one
+        // shuffled: probing either must give the same moves and weights.
+        let start = 0x463B_9618_1691_FC9Cu64;
+        let after_e4 = 0x823C_9B50_FD11_4196u64;
+        // (key, raw move, weight): e2e4/d2d4 from startpos, e7e5 after e4,
+        // plus filler keys either side so the hits are not at the edges.
+        let mut entries = vec![
+            (0x0000_0000_0000_0001u64, poly_move(0, 8), 7u16),
+            (start, poly_move(12, 28), 100), // e2e4
+            (start, poly_move(11, 27), 50),  // d2d4
+            (start, poly_move(6, 21), 30),   // g1f3
+            (after_e4, poly_move(52, 36), 80), // e7e5
+            (0xFFFF_FFFF_FFFF_FFFFu64, poly_move(0, 8), 9),
+        ];
+        let sorted_path = std::env::temp_dir().join(format!("lemonate-book-sorted-{}.bin", std::process::id()));
+        let shuffled_path = std::env::temp_dir().join(format!("lemonate-book-shuffled-{}.bin", std::process::id()));
+        let mut shuffled = entries.clone();
+        shuffled.reverse();
+        entries.sort_by_key(|e| e.0);
+        write_synthetic_book(&sorted_path, &entries);
+        write_synthetic_book(&shuffled_path, &shuffled);
+
+        let probe_all = |path: &Path| -> Vec<(String, u16)> {
+            let mut m = BookManager::new();
+            m.selection = BookMoveSelection::Best;
+            m.load(path).unwrap();
+            assert_eq!(m.len(), 6);
+            let at_start: Vec<(String, u16)> = m
+                .probe_all(&Board::starting_position())
+                .iter()
+                .map(|(mv, w)| (format!("{}{}", mv.from.to_algebraic(), mv.to.to_algebraic()), *w))
+                .collect();
+            let after = Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1").unwrap();
+            let after_e4_moves: Vec<(String, u16)> = m
+                .probe_all(&after)
+                .iter()
+                .map(|(mv, w)| (format!("{}{}", mv.from.to_algebraic(), mv.to.to_algebraic()), *w))
+                .collect();
+            let best = m.probe(&Board::starting_position()).unwrap();
+            let missing = Board::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+            assert!(m.probe_entries(&missing).is_empty());
+            assert_eq!(best.from.to_algebraic(), "e2");
+            assert_eq!(best.to.to_algebraic(), "e4");
+            at_start.into_iter().chain(after_e4_moves).collect()
+        };
+
+        let expected = vec![
+            ("e2e4".to_string(), 100),
+            ("d2d4".to_string(), 50),
+            ("g1f3".to_string(), 30),
+            ("e7e5".to_string(), 80),
+        ];
+        assert_eq!(probe_all(&sorted_path), expected);
+        assert_eq!(probe_all(&shuffled_path), expected);
+        std::fs::remove_file(&sorted_path).ok();
+        std::fs::remove_file(&shuffled_path).ok();
     }
 
     #[test]

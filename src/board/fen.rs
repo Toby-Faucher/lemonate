@@ -15,11 +15,21 @@ impl Board {
     }
 
     fn parse_fen(fen: &str, check: bool) -> Result<Self, FenError> {
-        let parts: Vec<&str> = fen.split_whitespace().collect();
+        // Collect the fields into a fixed stack array (no allocation):
+        // FEN parsing sits on the UCI `position` path.
+        let mut parts = [""; 6];
+        let mut nparts = 0;
+        for part in fen.split_whitespace() {
+            if nparts == 6 {
+                return Err(FenError::InvalidFormat);
+            }
+            parts[nparts] = part;
+            nparts += 1;
+        }
         // The halfmove clock and fullmove number are optional: EPD-style records and many
         // book and puzzle files stop after the en passant field.
         // A FEN with only the halfmove clock (five fields) is accepted too, as other engines do.
-        if !(4..=6).contains(&parts.len()) {
+        if !(4..=6).contains(&nparts) {
             return Err(FenError::InvalidFormat);
         }
 
@@ -41,13 +51,15 @@ impl Board {
             Some(Square::from_algebraic(parts[3])?)
         };
 
-        board.halfmove_clock = match parts.get(4) {
-            Some(f) => f.parse().map_err(|_| FenError::InvalidHalfMove)?,
-            None => 0,
+        board.halfmove_clock = if nparts > 4 {
+            parts[4].parse().map_err(|_| FenError::InvalidHalfMove)?
+        } else {
+            0
         };
-        board.fullmove_number = match parts.get(5) {
-            Some(f) => f.parse().map_err(|_| FenError::InvalidFullMove)?,
-            None => 1,
+        board.fullmove_number = if nparts > 5 {
+            parts[5].parse().map_err(|_| FenError::InvalidFullMove)?
+        } else {
+            1
         };
 
         if check {
@@ -120,19 +132,19 @@ impl Board {
     /// Castling rights whose king or rook is not on its home square cannot be used. Drop them,
     /// so the hash matches the same position reached by moves.
     fn drop_impossible_castling_rights(&mut self) {
-        let has = |board: &Board, sq: &str, piece_type: PieceType, color: Color| {
-            let sq = Square::from_algebraic(sq).unwrap();
+        let has = |board: &Board, sq: Square, piece_type: PieceType, color: Color| {
             board.piece_at(sq) == Some(Piece { piece_type, color })
         };
+        // Home squares: e1, h1, a1, e8, h8, a8.
         let (wk, bk) = (
-            has(self, "e1", PieceType::King, Color::White),
-            has(self, "e8", PieceType::King, Color::Black),
+            has(self, Square::from_coords(4, 0), PieceType::King, Color::White),
+            has(self, Square::from_coords(4, 7), PieceType::King, Color::Black),
         );
         let rights = [
-            (wk && has(self, "h1", PieceType::Rook, Color::White)),
-            (wk && has(self, "a1", PieceType::Rook, Color::White)),
-            (bk && has(self, "h8", PieceType::Rook, Color::Black)),
-            (bk && has(self, "a8", PieceType::Rook, Color::Black)),
+            (wk && has(self, Square::from_coords(7, 0), PieceType::Rook, Color::White)),
+            (wk && has(self, Square::from_coords(0, 0), PieceType::Rook, Color::White)),
+            (bk && has(self, Square::from_coords(7, 7), PieceType::Rook, Color::Black)),
+            (bk && has(self, Square::from_coords(0, 7), PieceType::Rook, Color::Black)),
         ];
         let cr = &mut self.castling_rights;
         cr.white_kingside &= rights[0];
@@ -142,13 +154,14 @@ impl Board {
     }
 
     fn parse_piece_placement(&mut self, placement: &str) -> Result<(), FenError> {
-        let ranks: Vec<&str> = placement.split('/').collect();
-
-        if ranks.len() != 8 {
+        // Eight ranks means exactly seven separators; counting them first
+        // keeps the rank-count error ahead of any piece error, as before,
+        // without collecting the ranks into a Vec.
+        if placement.bytes().filter(|&b| b == b'/').count() != 7 {
             return Err(FenError::InvalidPiecePlacement);
         }
 
-        for (rank_idx, rank_str) in ranks.iter().enumerate() {
+        for (rank_idx, rank_str) in placement.split('/').enumerate() {
             let rank = 7 - rank_idx;
             let mut file = 0;
 

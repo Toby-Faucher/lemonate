@@ -233,11 +233,11 @@ pub fn polyglot_hash(board: &Board) -> u64 {
             PieceType::Queen,
             PieceType::King,
         ] {
-            let poly_piece = polyglot_piece_index(piece_type, color);
+            let base = 64 * polyglot_piece_index(piece_type, color);
             let mut bb = board.piece_bitboard(color, piece_type);
             while let Some(sq) = bb.pop_lsb() {
-                let index = 64 * poly_piece + 8 * sq.rank() as usize + sq.file() as usize;
-                hash ^= POLYGLOT_RANDOM[index];
+                // Square index is rank * 8 + file, the Polyglot layout.
+                hash ^= POLYGLOT_RANDOM[base + sq.index()];
             }
         }
     }

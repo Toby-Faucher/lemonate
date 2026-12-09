@@ -2,7 +2,7 @@
 //!
 //! Handles parsing UCI commands from stdin and formatting responses.
 
-use crate::board::{Move, MoveType};
+use crate::board::{Board, Move, MoveType};
 use crate::search::{is_mate_score, mate_in, PvLine, SearchResult};
 
 /// Advertised `MultiPV` option range.
@@ -197,82 +197,41 @@ fn parse_position<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> UciCommand 
     UciCommand::Position { fen, moves }
 }
 
-/// Parse "go" command parameters.
+/// Parse "go" command parameters, streaming the tokens (no collected vec).
+/// A keyword's value is the next token whatever it is, as before.
 fn parse_go<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> GoParams {
     let mut params = GoParams::default();
+    let mut tokens = tokens.peekable();
 
-    let tokens: Vec<&str> = tokens.collect();
-    let mut i = 0;
-
-    while i < tokens.len() {
-        match tokens[i] {
+    while let Some(token) = tokens.next() {
+        match token {
             "searchmoves" => {
-                i += 1;
-                while i < tokens.len() && !is_go_keyword(tokens[i]) {
-                    params.searchmoves.push(tokens[i].to_string());
-                    i += 1;
+                while tokens.peek().is_some_and(|t| !is_go_keyword(t)) {
+                    params.searchmoves.push(tokens.next().unwrap().to_string());
                 }
-                continue;
             }
             "ponder" => params.ponder = true,
-            "wtime" => {
-                if i + 1 < tokens.len() {
-                    params.wtime = parse_uci_int(tokens[i + 1]);
-                    i += 1;
-                }
-            }
-            "btime" => {
-                if i + 1 < tokens.len() {
-                    params.btime = parse_uci_int(tokens[i + 1]);
-                    i += 1;
-                }
-            }
-            "winc" => {
-                if i + 1 < tokens.len() {
-                    params.winc = parse_uci_int(tokens[i + 1]);
-                    i += 1;
-                }
-            }
-            "binc" => {
-                if i + 1 < tokens.len() {
-                    params.binc = parse_uci_int(tokens[i + 1]);
-                    i += 1;
-                }
-            }
+            "wtime" => params.wtime = tokens.next().and_then(parse_uci_int),
+            "btime" => params.btime = tokens.next().and_then(parse_uci_int),
+            "winc" => params.winc = tokens.next().and_then(parse_uci_int),
+            "binc" => params.binc = tokens.next().and_then(parse_uci_int),
             "movestogo" => {
-                if i + 1 < tokens.len() {
-                    params.movestogo = parse_uci_int(tokens[i + 1]).map(|v| v.min(u32::MAX as u64) as u32);
-                    i += 1;
-                }
+                params.movestogo =
+                    tokens.next().and_then(parse_uci_int).map(|v| v.min(u32::MAX as u64) as u32)
             }
             "depth" => {
-                if i + 1 < tokens.len() {
-                    params.depth = parse_uci_int(tokens[i + 1]).map(|v| v.min(u8::MAX as u64) as u8);
-                    i += 1;
-                }
+                params.depth =
+                    tokens.next().and_then(parse_uci_int).map(|v| v.min(u8::MAX as u64) as u8)
             }
-            "nodes" => {
-                if i + 1 < tokens.len() {
-                    params.nodes = parse_uci_int(tokens[i + 1]);
-                    i += 1;
-                }
-            }
+            "nodes" => params.nodes = tokens.next().and_then(parse_uci_int),
             "mate" => {
-                if i + 1 < tokens.len() {
-                    params.mate = parse_uci_int(tokens[i + 1]).map(|v| v.min(u32::MAX as u64) as u32);
-                    i += 1;
-                }
+                params.mate =
+                    tokens.next().and_then(parse_uci_int).map(|v| v.min(u32::MAX as u64) as u32)
             }
-            "movetime" => {
-                if i + 1 < tokens.len() {
-                    params.movetime = parse_uci_int(tokens[i + 1]);
-                    i += 1;
-                }
-            }
+            "movetime" => params.movetime = tokens.next().and_then(parse_uci_int),
             "infinite" => params.infinite = true,
             _ => {}
         }
-        i += 1;
     }
 
     params
@@ -324,13 +283,16 @@ pub fn format_uci_id() -> String {
     output
 }
 
-/// UCI score text: `cp N` or `mate N`.
-fn format_score(score: i32) -> String {
+/// Append the UCI score text (`cp N` or `mate N`) to `out`.
+fn write_score(out: &mut String, score: i32) {
+    use std::fmt::Write as _;
     match mate_in(score) {
         Some(moves) if is_mate_score(score) => {
-            format!("mate {}", if score > 0 { moves } else { -moves })
+            let _ = write!(out, "mate {}", if score > 0 { moves } else { -moves });
         }
-        _ => format!("cp {}", score),
+        _ => {
+            let _ = write!(out, "cp {}", score);
+        }
     }
 }
 
@@ -343,23 +305,32 @@ fn format_info_line(
     multipv: Option<usize>,
     pv: &[Move],
 ) -> String {
-    let mut info = format!(
-        "info depth {} seldepth {} score {}",
-        depth,
-        result.stats.seldepth,
-        format_score(score)
+    use std::fmt::Write as _;
+    // One allocation for the whole line (was one per field, plus two per
+    // PV move for its UCI text): write straight into the result string.
+    let mut info = String::with_capacity(96 + pv.len() * 6);
+    let _ = write!(
+        info,
+        "info depth {} seldepth {} score ",
+        depth, result.stats.seldepth
     );
-    info.push_str(&format!(" nodes {}", result.stats.total_nodes()));
-    info.push_str(&format!(" nps {}", result.stats.nps(elapsed_ms)));
-    info.push_str(&format!(" hashfull {}", result.stats.hashfull));
-    info.push_str(&format!(" time {}", elapsed_ms));
+    write_score(&mut info, score);
+    let _ = write!(
+        info,
+        " nodes {} nps {} hashfull {} time {}",
+        result.stats.total_nodes(),
+        result.stats.nps(elapsed_ms),
+        result.stats.hashfull,
+        elapsed_ms
+    );
     if let Some(k) = multipv {
-        info.push_str(&format!(" multipv {}", k));
+        let _ = write!(info, " multipv {}", k);
     }
     if !pv.is_empty() {
         info.push_str(" pv");
         for mv in pv {
-            info.push_str(&format!(" {}", move_to_uci(mv)));
+            info.push(' ');
+            info.push_str(&move_to_uci(mv));
         }
     }
     info
@@ -371,13 +342,14 @@ pub fn format_info(result: &SearchResult, elapsed_ms: u128) -> String {
     if result.lines.is_empty() {
         return format_info_line(result, elapsed_ms, result.depth, result.score, None, &result.pv);
     }
-    result
-        .lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| format_info_line(result, elapsed_ms, l.depth, l.score, Some(i + 1), &l.pv))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::new();
+    for (i, l) in result.lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format_info_line(result, elapsed_ms, l.depth, l.score, Some(i + 1), &l.pv));
+    }
+    out
 }
 
 /// What the last streamed `info` line of a search said: enough to tell whether the final result
@@ -435,55 +407,58 @@ pub fn format_final_info(
 
 /// Format bestmove response, with the expected reply as `ponder` when the PV has one.
 pub fn format_bestmove(mv: &Move, pv: &[Move]) -> String {
-    match pv {
-        [first, reply, ..] if first == mv => {
-            format!("bestmove {} ponder {}", move_to_uci(mv), move_to_uci(reply))
-        }
-        _ => format!("bestmove {}", move_to_uci(mv)),
+    let mut out = String::with_capacity(24);
+    out.push_str("bestmove ");
+    out.push_str(&move_to_uci(mv));
+    if let [first, reply, ..] = pv
+        && first == mv
+    {
+        out.push_str(" ponder ");
+        out.push_str(&move_to_uci(reply));
     }
+    out
 }
 
 /// Convert a Move to UCI notation (e.g., "e2e4", "e7e8q").
-pub fn move_to_uci(mv: &Move) -> String {
-    let from = square_to_algebraic(mv.from);
-    let to = square_to_algebraic(mv.to);
-
-    match mv.move_type {
-        MoveType::Promotion(piece_type) => {
-            let promo = match piece_type {
-                PieceType::Queen => 'q',
-                PieceType::Rook => 'r',
-                PieceType::Bishop => 'b',
-                PieceType::Knight => 'n',
-                _ => 'q',
-            };
-            format!("{}{}{}", from, to, promo)
-        }
-        _ => format!("{}{}", from, to),
-    }
-}
-
-/// Convert a Square to algebraic notation (e.g., "e4").
-fn square_to_algebraic(square: Square) -> String {
-    let file = (b'a' + square.file()) as char;
-    let rank = (b'1' + square.rank()) as char;
-    format!("{}{}", file, rank)
-}
-
-/// Parse a UCI move string and find the matching legal move.
 ///
-/// Returns None if the move string is invalid or not legal.
-pub fn parse_uci_move(s: &str, legal_moves: &[Move]) -> Option<Move> {
-    let s = s.trim().to_lowercase();
-    let bytes = s.as_bytes();
+/// One allocation: the squares are pushed as chars instead of formatting
+/// two temporary strings and then a third for the result.
+pub fn move_to_uci(mv: &Move) -> String {
+    fn push_square(out: &mut String, square: Square) {
+        out.push((b'a' + square.file()) as char);
+        out.push((b'1' + square.rank()) as char);
+    }
+    let is_promo = matches!(mv.move_type, MoveType::Promotion(_));
+    let mut out = String::with_capacity(if is_promo { 5 } else { 4 });
+    push_square(&mut out, mv.from);
+    push_square(&mut out, mv.to);
+    if let MoveType::Promotion(piece_type) = mv.move_type {
+        out.push(match piece_type {
+            PieceType::Queen => 'q',
+            PieceType::Rook => 'r',
+            PieceType::Bishop => 'b',
+            PieceType::Knight => 'n',
+            _ => 'q',
+        });
+    }
+    out
+}
 
+/// The squares and promotion piece named by a UCI move string.
+///
+/// Case-insensitive and allocation-free: letters are folded to lowercase
+/// byte by byte instead of lowercasing the whole string (which allocated).
+/// Files must be a-h and ranks 1-8; anything else is `None`, never a panic.
+/// A fifth byte that is not q/r/b/n (any non-promotion suffix, or a
+/// multibyte character) reads as "no promotion", exactly as the
+/// lowercasing version read it.
+fn parse_uci_squares(s: &str) -> Option<(Square, Square, Option<PieceType>)> {
+    let bytes = s.trim().as_bytes();
     if bytes.len() < 4 {
         return None;
     }
-
-    // Strict ranges: files a-h, ranks 1-8. Anything else returns None
-    // instead of panicking on arithmetic underflow.
     fn file(c: u8) -> Option<u8> {
+        let c = c.to_ascii_lowercase();
         if (b'a'..=b'h').contains(&c) {
             Some(c - b'a')
         } else {
@@ -497,22 +472,27 @@ pub fn parse_uci_move(s: &str, legal_moves: &[Move]) -> Option<Move> {
             None
         }
     }
-
     let from = Square::from_coords(file(bytes[0])?, rank(bytes[1])?);
     let to = Square::from_coords(file(bytes[2])?, rank(bytes[3])?);
-
-    // Check for promotion.
-    let promotion = if s.len() >= 5 {
-        match s.chars().nth(4)? {
-            'q' => Some(PieceType::Queen),
-            'r' => Some(PieceType::Rook),
-            'b' => Some(PieceType::Bishop),
-            'n' => Some(PieceType::Knight),
+    let promotion = if bytes.len() >= 5 {
+        match bytes[4].to_ascii_lowercase() {
+            b'q' => Some(PieceType::Queen),
+            b'r' => Some(PieceType::Rook),
+            b'b' => Some(PieceType::Bishop),
+            b'n' => Some(PieceType::Knight),
             _ => None,
         }
     } else {
         None
     };
+    Some((from, to, promotion))
+}
+
+/// Parse a UCI move string and find the matching legal move.
+///
+/// Returns None if the move string is invalid or not legal.
+pub fn parse_uci_move(s: &str, legal_moves: &[Move]) -> Option<Move> {
+    let (from, to, promotion) = parse_uci_squares(s)?;
 
     // Find matching legal move.
     legal_moves
@@ -528,6 +508,51 @@ pub fn parse_uci_move(s: &str, legal_moves: &[Move]) -> Option<Move> {
                 }
         })
         .copied()
+}
+
+/// Resolve a UCI move string against `board` directly, without generating
+/// every legal move: build the one candidate move the string names (piece,
+/// captured piece and type from the board, castling and en passant in their
+/// generated form) and ask the board whether exactly that move is legal,
+/// which only generates the moving piece's moves into `scratch`.
+///
+/// Returns the same move as [`parse_uci_move`] against the board's legal
+/// moves (the tests check this exhaustively over square pairs on castling,
+/// en passant and promotion positions), or `None` if the string is invalid
+/// or the move is not legal. A promotion suffix on a non-promotion move
+/// (or its absence on a promotion move) never resolves, as before.
+pub fn resolve_uci_move(board: &mut Board, s: &str, scratch: &mut Vec<Move>) -> Option<Move> {
+    let (from, to, promotion) = parse_uci_squares(s)?;
+    let piece = board.piece_at(from)?;
+
+    // UCI castling is the king's two-square move; the generated castle move
+    // carries no captured piece. A promotion suffix takes precedence, so
+    // e.g. "e1g1q" does not resolve, matching parse_uci_move.
+    let castle = promotion.is_none()
+        && piece.piece_type == PieceType::King
+        && from.file() == 4
+        && from.rank() == to.rank()
+        && (to.file() == 6 || to.file() == 2);
+    let en_passant = promotion.is_none()
+        && !castle
+        && piece.piece_type == PieceType::Pawn
+        && board.en_passant_square() == Some(to);
+
+    let (move_type, captured) = if let Some(p) = promotion {
+        (MoveType::Promotion(p), board.piece_at(to))
+    } else if castle {
+        (MoveType::Castle, None)
+    } else if en_passant {
+        // The captured pawn stands beside the origin, on the destination file.
+        (MoveType::EnPassant, board.piece_at(Square::from_coords(to.file(), from.rank())))
+    } else if let Some(captured) = board.piece_at(to) {
+        (MoveType::Capture, Some(captured))
+    } else {
+        (MoveType::Normal, None)
+    };
+
+    let mv = Move { from, to, move_type, piece, captured };
+    board.is_legal_generated(mv, scratch).then_some(mv)
 }
 
 #[cfg(test)]
@@ -817,5 +842,52 @@ mod tests {
         }
 
         assert!(parse_uci_move("e2e4", &legal).is_some());
+    }
+
+    #[test]
+    fn resolve_uci_move_matches_parse_uci_move_everywhere() {
+        // Every from/to pair, with no suffix, a promotion suffix, and a junk
+        // suffix, on positions exercising castling, en passant and
+        // promotions: resolving against the board must give exactly the
+        // move parse_uci_move finds in the legal list (or both None).
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",          // castling both sides
+            "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1",
+            "4k3/8/8/3Pp3/8/8/8/4K3 w - e6 0 1",            // en passant d5e6
+            "1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1",             // promotions a7a8, a7b8
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        ];
+        let squares: Vec<String> = (0..64u8)
+            .map(|i| format!("{}{}", (b'a' + i % 8) as char, (b'1' + i / 8) as char))
+            .collect();
+        let mut scratch = Vec::new();
+        for fen in fens {
+            let mut board = Board::from_fen(fen).unwrap();
+            let legal = board.generate_legal_moves();
+            for from in &squares {
+                for to in &squares {
+                    for suffix in ["", "q", "x", "Q"] {
+                        let s = format!("{from}{to}{suffix}");
+                        assert_eq!(
+                            resolve_uci_move(&mut board, &s, &mut scratch),
+                            parse_uci_move(&s, &legal),
+                            "{s} on {fen}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uci_moves_are_case_insensitive_without_allocating() {
+        let mut board = Board::starting_position();
+        let mut scratch = Vec::new();
+        let e4 = resolve_uci_move(&mut board, "E2E4", &mut scratch).unwrap();
+        assert_eq!(move_to_uci(&e4), "e2e4");
+        // Trusted whitespace around the move is accepted, as before.
+        assert_eq!(resolve_uci_move(&mut board, "  e2e4\t", &mut scratch), Some(e4));
+        assert_eq!(resolve_uci_move(&mut board, "e2e", &mut scratch), None);
     }
 }

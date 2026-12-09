@@ -15,7 +15,7 @@ use crate::types::Color;
 
 use super::protocol::{
     clamp_hash_mb, clamp_overhead_ms, format_bestmove, format_final_info, format_info, format_uci_id, parse_command,
-    parse_uci_move, StreamedInfo,
+    parse_uci_move, resolve_uci_move, StreamedInfo,
     GoParams, UciCommand, HASH_DEFAULT_MB, MULTIPV_MAX, OVERHEAD_DEFAULT_MS,
 };
 
@@ -480,9 +480,13 @@ impl UciEngine {
         };
         board.enable_history();
 
+        // Resolve each move against the board directly (only the moving
+        // piece's moves are generated, into a reused buffer) instead of
+        // generating all legal moves per ply: a long `moves` list pays
+        // move generation once per piece moved, not once per position.
+        let mut scratch: Vec<Move> = Vec::new();
         for move_str in moves {
-            let legal_moves = board.generate_legal_moves();
-            match parse_uci_move(move_str, &legal_moves) {
+            match resolve_uci_move(&mut board, move_str, &mut scratch) {
                 Some(mv) => {
                     board.make_move(mv);
                 }
