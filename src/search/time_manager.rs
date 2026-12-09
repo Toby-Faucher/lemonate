@@ -527,13 +527,10 @@ impl TimeManager {
     #[inline]
     pub fn add_nodes(&mut self, nodes: u64) {
         self.nodes_searched += nodes;
-        if self.shared_nodes.is_some() {
+        if let Some(shared) = &self.shared_nodes {
             self.unflushed_nodes += nodes;
             if self.unflushed_nodes >= SHARED_NODE_BATCH {
-                self.shared_nodes
-                    .as_ref()
-                    .unwrap()
-                    .fetch_add(self.unflushed_nodes, Ordering::Relaxed);
+                shared.fetch_add(self.unflushed_nodes, Ordering::Relaxed);
                 self.unflushed_nodes = 0;
             }
         }
