@@ -181,6 +181,33 @@ fn single_thread_default_does_not_need_a_shared_table() {
     assert_ne!(bestmove(&out).expect("bestmove"), "0000");
 }
 
+#[test]
+fn threads_four_node_limit_then_a_second_go() {
+    // `go nodes` at Threads=4 bounds the total across workers (not per
+    // worker), and the helper early-stop must not leak into the next `go`.
+    let mut e = Engine::start();
+    e.send("setoption name Threads value 4");
+    e.send("position startpos");
+    e.send("go nodes 20000");
+    let out = e.until("bestmove", Duration::from_secs(20)).expect("no bestmove");
+    assert_ne!(bestmove(&out).expect("bestmove"), "0000", "{out:?}");
+    let nodes: u64 = out
+        .iter()
+        .rfind(|l| l.starts_with("info depth"))
+        .and_then(|l| info_word(l, "nodes"))
+        .and_then(|n| n.parse().ok())
+        .expect("final info line has nodes");
+    assert!(
+        nodes <= 20000 + 4 * 1024 + 1024,
+        "Threads=4 go nodes 20000 reported {nodes} nodes"
+    );
+
+    e.send("position startpos moves e2e4 e7e5");
+    e.send("go nodes 20000");
+    let out = e.until("bestmove", Duration::from_secs(20)).expect("second go unanswered");
+    assert_ne!(bestmove(&out).expect("bestmove"), "0000", "{out:?}");
+}
+
 // ---- opening book (OwnBook / BookFile) ----
 
 /// Write a minimal Polyglot book (16-byte big-endian entries, sorted by key) and return its path.

@@ -10,7 +10,7 @@
 
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,10 @@ impl Ponder {
         self.hit_at.get().map_or(Duration::ZERO, |t| t.elapsed())
     }
 }
+
+/// Nodes an SMP worker searches between adding them to the shared node
+/// counter (see `SearchLimits::shared_nodes`).
+pub const SHARED_NODE_BATCH: u64 = 1024;
 
 /// Default number of moves to assume remaining in sudden death.
 const DEFAULT_MOVES_TO_GO: u32 = 30;
@@ -131,6 +135,17 @@ pub struct SearchLimits {
     /// Shared stop flag allowing another thread to halt the search
     /// (UCI `stop` command, optional).
     pub stop_signal: Option<Arc<AtomicBool>>,
+    /// Helper-only stop flag for Lazy SMP: set by the coordinator when
+    /// worker 0 finishes its search, so helpers stop promptly instead of
+    /// running to their own limits. Fresh per parallel search and never
+    /// shared with the next search; the UCI `stop_signal` above is left
+    /// alone (optional).
+    pub smp_stop_signal: Option<Arc<AtomicBool>>,
+    /// Shared node counter for Lazy SMP node limits: when present (and
+    /// `max_nodes` is set), `max_nodes` limits the sum across workers
+    /// rather than each worker. Workers add their nodes in batches of
+    /// `SHARED_NODE_BATCH`. Created fresh per parallel search (optional).
+    pub shared_nodes: Option<Arc<AtomicU64>>,
     /// Time reserved for GUI and communication latency, taken off the budget (UCI
     /// `Move Overhead`). Applies to `movetime` and game-clock searches.
     pub overhead_ms: u64,
@@ -151,6 +166,8 @@ impl SearchLimits {
             max_nodes: None,
             root_moves: None,
             stop_signal: None,
+            smp_stop_signal: None,
+            shared_nodes: None,
             overhead_ms: 0,
             info_sink: None,
             multipv: 1,
@@ -166,6 +183,8 @@ impl SearchLimits {
             max_nodes: None,
             root_moves: None,
             stop_signal: None,
+            smp_stop_signal: None,
+            shared_nodes: None,
             overhead_ms: 0,
             info_sink: None,
             multipv: 1,
@@ -181,6 +200,8 @@ impl SearchLimits {
             max_nodes: None,
             root_moves: None,
             stop_signal: None,
+            smp_stop_signal: None,
+            shared_nodes: None,
             overhead_ms: 0,
             info_sink: None,
             multipv: 1,
@@ -200,6 +221,8 @@ impl SearchLimits {
             max_nodes: None,
             root_moves: None,
             stop_signal: None,
+            smp_stop_signal: None,
+            shared_nodes: None,
             overhead_ms: 0,
             info_sink: None,
             multipv: 1,
@@ -240,6 +263,18 @@ impl SearchLimits {
     /// Install a shared stop flag checked by the search.
     pub fn with_stop_signal(mut self, signal: Arc<AtomicBool>) -> Self {
         self.stop_signal = Some(signal);
+        self
+    }
+
+    /// Install the helper-only SMP stop flag (see `smp_stop_signal`).
+    pub fn with_smp_stop_signal(mut self, signal: Arc<AtomicBool>) -> Self {
+        self.smp_stop_signal = Some(signal);
+        self
+    }
+
+    /// Install the shared SMP node counter (see `shared_nodes`).
+    pub fn with_shared_nodes(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.shared_nodes = Some(counter);
         self
     }
 
@@ -286,6 +321,14 @@ pub struct TimeManager {
     dynamic_soft: bool,
     /// Shared stop flag set by another thread (UCI `stop`).
     stop_signal: Option<Arc<AtomicBool>>,
+    /// Helper-only stop flag set by the SMP coordinator when worker 0
+    /// finishes (Lazy SMP early stop).
+    smp_stop_signal: Option<Arc<AtomicBool>>,
+    /// Shared SMP node counter; `node_limit` then bounds the sum across
+    /// workers, flushed in batches of `SHARED_NODE_BATCH`.
+    shared_nodes: Option<Arc<AtomicU64>>,
+    /// Nodes searched locally since the last flush to `shared_nodes`.
+    unflushed_nodes: u64,
     /// `go ponder` state: the time limits count from `ponderhit`.
     ponder: Option<Arc<Ponder>>,
 }
@@ -335,6 +378,9 @@ impl TimeManager {
             use_time_limit,
             dynamic_soft: matches!(limits.time_control, TimeControl::GameClock { .. }),
             stop_signal: limits.stop_signal.clone(),
+            smp_stop_signal: limits.smp_stop_signal.clone(),
+            shared_nodes: limits.shared_nodes.clone(),
+            unflushed_nodes: 0,
             ponder: limits.ponder.clone(),
         }
     }
@@ -344,6 +390,7 @@ impl TimeManager {
         self.start_time = Instant::now();
         self.stopped = false;
         self.nodes_searched = 0;
+        self.unflushed_nodes = 0;
     }
 
     /// Check if we should stop searching.
@@ -363,10 +410,15 @@ impl TimeManager {
             return true;
         }
 
-        // Check node limit.
-        if let Some(limit) = self.node_limit
-            && self.nodes_searched >= limit
+        // Check the helper-only signal: worker 0 has finished.
+        if let Some(signal) = &self.smp_stop_signal
+            && signal.load(Ordering::Relaxed)
         {
+            return true;
+        }
+
+        // Check node limit (local, plus the shared SMP total when present).
+        if self.limit_reached() {
             return true;
         }
 
@@ -384,7 +436,13 @@ impl TimeManager {
     #[inline]
     pub fn limit_reached(&self) -> bool {
         match self.node_limit {
-            Some(limit) => self.nodes_searched >= limit,
+            Some(limit) => {
+                self.nodes_searched >= limit
+                    || self
+                        .shared_nodes
+                        .as_ref()
+                        .is_some_and(|shared| shared.load(Ordering::Relaxed) >= limit)
+            }
             None => false,
         }
     }
@@ -402,6 +460,16 @@ impl TimeManager {
         if let Some(signal) = &self.stop_signal
             && signal.load(Ordering::Relaxed)
         {
+            return false;
+        }
+
+        if let Some(signal) = &self.smp_stop_signal
+            && signal.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+
+        if self.limit_reached() {
             return false;
         }
 
@@ -452,9 +520,20 @@ impl TimeManager {
     }
 
     /// Update node count for node limit checking.
+    ///
+    /// With a shared SMP counter, nodes are flushed to it in batches of
+    /// `SHARED_NODE_BATCH` so the atomic is touched rarely; without one
+    /// this is a single local add, exactly as before.
     #[inline]
     pub fn add_nodes(&mut self, nodes: u64) {
         self.nodes_searched += nodes;
+        if let Some(shared) = &self.shared_nodes {
+            self.unflushed_nodes += nodes;
+            if self.unflushed_nodes >= SHARED_NODE_BATCH {
+                shared.fetch_add(self.unflushed_nodes, Ordering::Relaxed);
+                self.unflushed_nodes = 0;
+            }
+        }
     }
 
     /// Get the current node count.
@@ -614,6 +693,9 @@ impl Default for TimeManager {
             use_time_limit: false,
             dynamic_soft: false,
             stop_signal: None,
+            smp_stop_signal: None,
+            shared_nodes: None,
+            unflushed_nodes: 0,
             ponder: None,
         }
     }
@@ -758,6 +840,43 @@ mod tests {
         tm.add_nodes(500);
         assert!(tm.should_stop());
         assert_eq!(tm.nodes(), 1000);
+    }
+
+    #[test]
+    fn test_smp_stop_signal_halts_helpers() {
+        let smp_stop = Arc::new(AtomicBool::new(false));
+        let limits = SearchLimits::depth(10).with_smp_stop_signal(Arc::clone(&smp_stop));
+        let tm = TimeManager::new(&limits);
+        assert!(!tm.should_stop() && tm.can_start_iteration());
+
+        smp_stop.store(true, Ordering::Relaxed);
+        assert!(tm.should_stop());
+        assert!(!tm.can_start_iteration());
+    }
+
+    #[test]
+    fn test_shared_nodes_flush_in_batches_and_bound_the_total() {
+        let shared = Arc::new(AtomicU64::new(0));
+        let limits = SearchLimits::infinite()
+            .with_nodes(2 * SHARED_NODE_BATCH)
+            .with_shared_nodes(Arc::clone(&shared));
+        let mut first = TimeManager::new(&limits);
+        let mut second = TimeManager::new(&limits);
+
+        // A partial batch stays local until it fills.
+        first.add_nodes(SHARED_NODE_BATCH - 1);
+        assert_eq!(shared.load(Ordering::Relaxed), 0);
+        assert!(!first.limit_reached() && !second.limit_reached());
+
+        // The batch that fills flushes; the other worker then sees the total.
+        first.add_nodes(1);
+        assert_eq!(shared.load(Ordering::Relaxed), SHARED_NODE_BATCH);
+        assert!(!second.limit_reached());
+
+        second.add_nodes(2 * SHARED_NODE_BATCH);
+        assert_eq!(shared.load(Ordering::Relaxed), 3 * SHARED_NODE_BATCH);
+        assert!(first.limit_reached() && first.should_stop());
+        assert!(!first.can_start_iteration());
     }
 
     #[test]
