@@ -552,12 +552,8 @@ impl Board {
             color,
         };
 
-        // Can't castle if in check
-        if self.is_square_attacked(from, color.opposite()) {
-            return;
-        }
-
-        // Fast path: no rights at all (common case).
+        // Fast path: no rights at all (common case). Checked before the
+        // attack tests below so nodes that cannot castle pay nothing.
         if self.castling_rights == CastlingRights::none() {
             return;
         }
@@ -587,6 +583,25 @@ impl Board {
                     color,
                 })
         };
+        // Cheap structural preconditions for either side (right held, rook
+        // home, transit squares empty, ignoring attacks). When neither side
+        // is structurally clear -- the usual case, pieces still stand
+        // between king and rook -- skip every attack test.
+        let home_rank = king_home.rank();
+        let empty = |file: u8| !self.all_pieces.is_set(Square::from_coords(file, home_rank));
+        let (ks_right, qs_right) = match color {
+            Color::White => (self.castling_rights.white_kingside(), self.castling_rights.white_queenside()),
+            Color::Black => (self.castling_rights.black_kingside(), self.castling_rights.black_queenside()),
+        };
+        let ks_clear = ks_right && rook_home(ks_rook_sq) && empty(5) && empty(6);
+        let qs_clear = qs_right && rook_home(qs_rook_sq) && empty(3) && empty(2) && empty(1);
+        if !ks_clear && !qs_clear {
+            return;
+        }
+        // Can't castle out of check.
+        if self.is_square_attacked(from, color.opposite()) {
+            return;
+        }
 
         match color {
             Color::White => {
