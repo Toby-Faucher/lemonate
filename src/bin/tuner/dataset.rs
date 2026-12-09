@@ -16,7 +16,10 @@ pub fn load_dataset(path: &str) -> Vec<LabeledPosition> {
     let contents = std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("failed to read dataset {path}: {e}"));
 
-    let mut positions = Vec::new();
+    // One read of the whole file (above) and no per-line allocation:
+    // lines are borrowed slices of `contents`. Reserve roughly one
+    // slot per typical EPD line so the vector does not regrow.
+    let mut positions = Vec::with_capacity(contents.len() / 72 + 1);
     for (line_no, line) in contents.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
