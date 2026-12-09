@@ -54,6 +54,23 @@ fn floor_power_of_two(n: usize) -> usize {
     1 << (usize::BITS - 1 - n.leading_zeros())
 }
 
+/// Prefetch the cache line holding `p` for reading. A no-op where there is no
+/// known instruction for it; the probe that follows simply waits as before.
+#[inline]
+fn prefetch_ptr<T>(p: &T) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SSE prefetch, part of the x86-64 baseline.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(p as *const T as *const i8, std::arch::x86_64::_MM_HINT_T0);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = p;
+    }
+}
+
 /// Entry types indicating the nature of the stored score.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryType {
@@ -241,6 +258,13 @@ impl TranspositionTable {
     pub fn probe(&self, hash: u64, board: &Board) -> Option<TranspositionEntry> {
         let slot = self.entries[self.index(hash)].load();
         (slot.hash == hash && !slot.is_empty()).then(|| slot.unpack(board))
+    }
+
+    /// Prefetch the slot `hash` maps to, so its cache line arrives while the caller
+    /// finishes making the move that produced `hash`.
+    #[inline]
+    pub fn prefetch(&self, hash: u64) {
+        prefetch_ptr(&self.entries[self.index(hash)]);
     }
 
     /// Store a new entry in the table.
@@ -674,6 +698,12 @@ impl SharedTT {
     #[inline]
     fn index(&self, hash: u64) -> usize {
         (hash as usize) & self.mask
+    }
+
+    /// Prefetch the slot `hash` maps to (see [`TranspositionTable::prefetch`]).
+    #[inline]
+    pub fn prefetch(&self, hash: u64) {
+        prefetch_ptr(&self.entries[self.index(hash)]);
     }
 
     /// Probe the table for `board`'s position (`hash` is its position hash), returning an owned

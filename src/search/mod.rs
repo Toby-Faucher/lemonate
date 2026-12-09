@@ -362,6 +362,15 @@ impl SearchEngine {
         }
     }
 
+    /// Prefetch the active transposition table slot for `hash`.
+    #[inline]
+    fn tt_prefetch(&self, hash: u64) {
+        match &self.shared {
+            Some(shared) => shared.prefetch(hash),
+            None => self.tt.prefetch(hash),
+        }
+    }
+
     /// Store into the active transposition table (shared when set, else private).
     #[inline]
     fn tt_store(
@@ -1111,6 +1120,8 @@ impl SearchEngine {
             // legal set, already validated during generation).
             let undo = self.make(board, mv);
             self.played[ply as usize] = Some(PieceTo::of(&mv));
+            // Bring the child's TT line in while pruning/reduction bookkeeping runs.
+            self.tt_prefetch(board.position_hash());
 
             // Futility pruning - skip quiet moves that can't raise alpha.
             // Never prune moves that give check: they are tactical even
@@ -1432,6 +1443,7 @@ impl SearchEngine {
 
             // Make the move (unchecked: from this position's legal set).
             let undo = self.make(board, mv);
+            self.tt_prefetch(board.position_hash());
             let score = -self.quiescence(board, -beta, -alpha, ply + 1);
             self.unmake(board, mv, undo);
 
