@@ -88,6 +88,39 @@ pub const EG_KING_TABLE: [i32; 64] = [
     16, 7, -9, -27, -11, 4, 13, 14, 4, -5, -17, -53, -34, -21, -11, -28, -14, -24, -43,
 ];
 
+/// Bias making every packed PST entry positive: material+PST values
+/// lie in [-167, 1084], so biased values fit in 13 bits and up to 64
+/// same-colour pieces cannot carry out of their 32-bit field.
+const PST_BIAS: i64 = 4096;
+
+/// Material+PST packed as `(eg + bias) << 32 | (mg + bias)`, built from
+/// the default mg/eg tables above. One load and one add per piece
+/// replaces two table loads and four adds in the default-weights path;
+/// white and black accumulate separately so no field ever borrows.
+const PACKED_PST: [[u64; 64]; 6] = {
+    const MG_TABLES: [[i32; 64]; 6] = [
+        MG_PAWN_TABLE, MG_KNIGHT_TABLE, MG_BISHOP_TABLE, MG_ROOK_TABLE, MG_QUEEN_TABLE,
+        MG_KING_TABLE,
+    ];
+    const EG_TABLES: [[i32; 64]; 6] = [
+        EG_PAWN_TABLE, EG_KNIGHT_TABLE, EG_BISHOP_TABLE, EG_ROOK_TABLE, EG_QUEEN_TABLE,
+        EG_KING_TABLE,
+    ];
+    let mut t = [[0u64; 64]; 6];
+    let mut i = 0;
+    while i < 6 {
+        let mut sq = 0;
+        while sq < 64 {
+            let mg = (MG_VALUE[i] + MG_TABLES[i][sq]) as i64 + PST_BIAS;
+            let eg = (EG_VALUE[i] + EG_TABLES[i][sq]) as i64 + PST_BIAS;
+            t[i][sq] = ((eg as u64) << 32) | (mg as u64);
+            sq += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
 pub struct PieceSquareTableEval {
     phase: GamePhase,
 }
@@ -112,7 +145,41 @@ impl PieceSquareTableEval {
     /// calculation across all eval terms. Scores are bit-identical to
     /// `evaluate` when passed `self.phase.calculate(board)`.
     pub fn evaluate_with_phase(&self, board: &Board, phase: i32) -> i32 {
-        self.evaluate_with_phase_and_weights(board, phase, &super::EvalWeights::DEFAULT)
+        self.evaluate_packed_default(board, phase)
+    }
+
+    /// Default-weights PST score from [`PACKED_PST`]: the same mg/eg
+    /// sums as `evaluate_with_phase_and_weights(.., &EvalWeights::DEFAULT)`,
+    /// accumulated one packed add per piece.
+    pub(crate) fn evaluate_packed_default(&self, board: &Board, phase: i32) -> i32 {
+        let (mut w_pack, mut b_pack) = (0u64, 0u64);
+        for piece_type in [
+            PieceType::Pawn,
+            PieceType::Knight,
+            PieceType::Bishop,
+            PieceType::Rook,
+            PieceType::Queen,
+            PieceType::King,
+        ] {
+            let table = &PACKED_PST[piece_type as usize];
+            let mut white_bb = board.piece_bitboard(Color::White, piece_type);
+            while white_bb.0 != 0 {
+                let square = white_bb.pop_lsb().unwrap().index();
+                w_pack += table[square];
+            }
+            let mut black_bb = board.piece_bitboard(Color::Black, piece_type);
+            while black_bb.0 != 0 {
+                let square = black_bb.pop_lsb().unwrap().index() ^ 56;
+                b_pack += table[square];
+            }
+        }
+        let n_w = board.color_bitboard(Color::White).count_pieces() as i64;
+        let n_b = board.color_bitboard(Color::Black).count_pieces() as i64;
+        let mg_score = ((w_pack as u32 as i64 - PST_BIAS * n_w)
+            - (b_pack as u32 as i64 - PST_BIAS * n_b)) as i32;
+        let eg_score = (((w_pack >> 32) as u32 as i64 - PST_BIAS * n_w)
+            - ((b_pack >> 32) as u32 as i64 - PST_BIAS * n_b)) as i32;
+        self.phase.taper(mg_score, eg_score, phase)
     }
 
     /// Same as `evaluate_with_phase`, but scores PST terms from an

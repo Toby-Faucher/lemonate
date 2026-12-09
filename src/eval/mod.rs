@@ -55,7 +55,7 @@ impl Evaluator {
             return 0;
         }
         // The pawn table holds default-weight terms, so it is only used here.
-        let score = self.white_pov(board, &EvalWeights::DEFAULT, pawns);
+        let score = self.white_pov(board, &EvalWeights::DEFAULT, pawns, true);
 
         // Return score from side-to-move's perspective for negamax
         let pov = if board.side_to_move() == Color::White {
@@ -71,11 +71,17 @@ impl Evaluator {
     /// Used by the tuner to score training positions consistently
     /// regardless of which side is to move.
     pub fn static_eval_white_pov(&self, board: &Board, weights: &EvalWeights) -> i32 {
-        self.white_pov(board, weights, None)
+        self.white_pov(board, weights, None, false)
     }
 
     /// `pawns`, when given, must only ever have been filled with `weights`.
-    fn white_pov(&self, board: &Board, weights: &EvalWeights, pawns: Option<&mut PawnTable>) -> i32 {
+    fn white_pov(
+        &self,
+        board: &Board,
+        weights: &EvalWeights,
+        pawns: Option<&mut PawnTable>,
+        packed_default: bool,
+    ) -> i32 {
         let phase = self.phase.calculate(board);
         let white_pawns = board.piece_bitboard(Color::White, crate::PieceType::Pawn);
         let black_pawns = board.piece_bitboard(Color::Black, crate::PieceType::Pawn);
@@ -86,7 +92,12 @@ impl Evaluator {
         };
         // Mobility walks every piece's attacks once and hands them to king safety.
         let (mobility, attacks) = self.mobility.evaluate_with_attacks(board, phase, weights);
-        self.pst.evaluate_with_phase_and_weights(board, phase, weights)
+        let pst = if packed_default {
+            self.pst.evaluate_packed_default(board, phase)
+        } else {
+            self.pst.evaluate_with_phase_and_weights(board, phase, weights)
+        };
+        pst
             + self.pawn_structure.taper(pawn_mg, pawn_eg, phase)
             + self
                 .king_safety
