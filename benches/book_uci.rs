@@ -239,7 +239,9 @@ fn bench_uci_parse(c: &mut Criterion) {
         b.iter(|| {
             let mut n = 0;
             for mv in &legal {
-                n += move_to_uci(black_box(mv)).len();
+                // black_box the String itself so the allocation and its
+                // contents cannot be optimised away as dead.
+                n += black_box(move_to_uci(mv)).len();
             }
             black_box(n)
         })

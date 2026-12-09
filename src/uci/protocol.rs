@@ -283,13 +283,16 @@ pub fn format_uci_id() -> String {
     output
 }
 
-/// UCI score text: `cp N` or `mate N`.
-fn format_score(score: i32) -> String {
+/// Append the UCI score text (`cp N` or `mate N`) to `out`.
+fn write_score(out: &mut String, score: i32) {
+    use std::fmt::Write as _;
     match mate_in(score) {
         Some(moves) if is_mate_score(score) => {
-            format!("mate {}", if score > 0 { moves } else { -moves })
+            let _ = write!(out, "mate {}", if score > 0 { moves } else { -moves });
         }
-        _ => format!("cp {}", score),
+        _ => {
+            let _ = write!(out, "cp {}", score);
+        }
     }
 }
 
@@ -302,23 +305,32 @@ fn format_info_line(
     multipv: Option<usize>,
     pv: &[Move],
 ) -> String {
-    let mut info = format!(
-        "info depth {} seldepth {} score {}",
-        depth,
-        result.stats.seldepth,
-        format_score(score)
+    use std::fmt::Write as _;
+    // One allocation for the whole line (was one per field, plus two per
+    // PV move for its UCI text): write straight into the result string.
+    let mut info = String::with_capacity(96 + pv.len() * 6);
+    let _ = write!(
+        info,
+        "info depth {} seldepth {} score ",
+        depth, result.stats.seldepth
     );
-    info.push_str(&format!(" nodes {}", result.stats.total_nodes()));
-    info.push_str(&format!(" nps {}", result.stats.nps(elapsed_ms)));
-    info.push_str(&format!(" hashfull {}", result.stats.hashfull));
-    info.push_str(&format!(" time {}", elapsed_ms));
+    write_score(&mut info, score);
+    let _ = write!(
+        info,
+        " nodes {} nps {} hashfull {} time {}",
+        result.stats.total_nodes(),
+        result.stats.nps(elapsed_ms),
+        result.stats.hashfull,
+        elapsed_ms
+    );
     if let Some(k) = multipv {
-        info.push_str(&format!(" multipv {}", k));
+        let _ = write!(info, " multipv {}", k);
     }
     if !pv.is_empty() {
         info.push_str(" pv");
         for mv in pv {
-            info.push_str(&format!(" {}", move_to_uci(mv)));
+            info.push(' ');
+            info.push_str(&move_to_uci(mv));
         }
     }
     info
@@ -330,13 +342,14 @@ pub fn format_info(result: &SearchResult, elapsed_ms: u128) -> String {
     if result.lines.is_empty() {
         return format_info_line(result, elapsed_ms, result.depth, result.score, None, &result.pv);
     }
-    result
-        .lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| format_info_line(result, elapsed_ms, l.depth, l.score, Some(i + 1), &l.pv))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::new();
+    for (i, l) in result.lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format_info_line(result, elapsed_ms, l.depth, l.score, Some(i + 1), &l.pv));
+    }
+    out
 }
 
 /// What the last streamed `info` line of a search said: enough to tell whether the final result
@@ -394,39 +407,41 @@ pub fn format_final_info(
 
 /// Format bestmove response, with the expected reply as `ponder` when the PV has one.
 pub fn format_bestmove(mv: &Move, pv: &[Move]) -> String {
-    match pv {
-        [first, reply, ..] if first == mv => {
-            format!("bestmove {} ponder {}", move_to_uci(mv), move_to_uci(reply))
-        }
-        _ => format!("bestmove {}", move_to_uci(mv)),
+    let mut out = String::with_capacity(24);
+    out.push_str("bestmove ");
+    out.push_str(&move_to_uci(mv));
+    if let [first, reply, ..] = pv
+        && first == mv
+    {
+        out.push_str(" ponder ");
+        out.push_str(&move_to_uci(reply));
     }
+    out
 }
 
 /// Convert a Move to UCI notation (e.g., "e2e4", "e7e8q").
+///
+/// One allocation: the squares are pushed as chars instead of formatting
+/// two temporary strings and then a third for the result.
 pub fn move_to_uci(mv: &Move) -> String {
-    let from = square_to_algebraic(mv.from);
-    let to = square_to_algebraic(mv.to);
-
-    match mv.move_type {
-        MoveType::Promotion(piece_type) => {
-            let promo = match piece_type {
-                PieceType::Queen => 'q',
-                PieceType::Rook => 'r',
-                PieceType::Bishop => 'b',
-                PieceType::Knight => 'n',
-                _ => 'q',
-            };
-            format!("{}{}{}", from, to, promo)
-        }
-        _ => format!("{}{}", from, to),
+    fn push_square(out: &mut String, square: Square) {
+        out.push((b'a' + square.file()) as char);
+        out.push((b'1' + square.rank()) as char);
     }
-}
-
-/// Convert a Square to algebraic notation (e.g., "e4").
-fn square_to_algebraic(square: Square) -> String {
-    let file = (b'a' + square.file()) as char;
-    let rank = (b'1' + square.rank()) as char;
-    format!("{}{}", file, rank)
+    let is_promo = matches!(mv.move_type, MoveType::Promotion(_));
+    let mut out = String::with_capacity(if is_promo { 5 } else { 4 });
+    push_square(&mut out, mv.from);
+    push_square(&mut out, mv.to);
+    if let MoveType::Promotion(piece_type) = mv.move_type {
+        out.push(match piece_type {
+            PieceType::Queen => 'q',
+            PieceType::Rook => 'r',
+            PieceType::Bishop => 'b',
+            PieceType::Knight => 'n',
+            _ => 'q',
+        });
+    }
+    out
 }
 
 /// The squares and promotion piece named by a UCI move string.
