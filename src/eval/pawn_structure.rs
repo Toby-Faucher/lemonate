@@ -1,6 +1,6 @@
-use crate::bitboard::{Bitboard, FILE_A, FILE_H, FILES};
+use crate::bitboard::{Bitboard, FILE_A, FILE_H};
 #[cfg(test)]
-use crate::bitboard::{ADJACENT_FILES, RANKS};
+use crate::bitboard::{ADJACENT_FILES, FILES, RANKS};
 use crate::types::Color;
 #[cfg(test)]
 use crate::types::Square;
@@ -193,40 +193,16 @@ impl PawnStructureEval {
     ) -> (i32, i32) {
         let p = our_pawns.0;
         let e = enemy_pawns.0;
+        let pawn_count = p.count_ones() as i32;
 
-        // Per-file counts give doubled/isolated directly: a file with
-        // count > 1 contributes `count` doubled pawns, and a pawn is
-        // isolated iff neither neighbour file holds a friendly pawn.
-        let mut file_counts = [0u32; 8];
-        for (f, c) in file_counts.iter_mut().enumerate() {
-            *c = (p & FILES[f].0).count_ones();
-        }
-        let mut doubled = 0i32;
-        let mut isolated = 0i32;
-        for f in 0..8 {
-            let c = file_counts[f];
-            if c > 1 {
-                doubled += c as i32;
-            }
-            let adj = if f == 0 {
-                file_counts[1]
-            } else if f == 7 {
-                file_counts[6]
-            } else {
-                file_counts[f - 1] + file_counts[f + 1]
-            };
-            if adj == 0 {
-                isolated += c as i32;
-            }
-        }
-        let mut mg_score = weights.doubled_pawn_mg * doubled + weights.isolated_pawn_mg * isolated;
-        let mut eg_score = weights.doubled_pawn_eg * doubled + weights.isolated_pawn_eg * isolated;
-
-        // Bitboard-parallel passed / connected / backward sets.
+        // Bitboard-parallel passed / connected / backward / has-adjacent sets.
         // `adj_p` holds the squares one file to either side of our pawns
         // (same rank); source-file masks stop edge wraps.
         let adj_p = ((p & !FILE_H.0) << 1) | ((p & !FILE_A.0) >> 1);
         let adj_e = e | ((e & !FILE_H.0) << 1) | ((e & !FILE_A.0) >> 1);
+        let fill_adj_n = fill_north(adj_p);
+        let fill_adj_s = fill_south(adj_p);
+        let has_adjacent = p & (fill_adj_n | fill_adj_s);
         let (passed, connected, backward) = if color == Color::White {
             // An enemy pawn blocks a passed pawn from an adjacent-or-same
             // file on a higher rank: fill `adj_e` south from one rank
@@ -236,23 +212,34 @@ impl PawnStructureEval {
             let support = adj_p | ((p & !FILE_H.0) << 9) | ((p & !FILE_A.0) << 7);
             let connected = p & support;
             // Backward: unconnected, has an adjacent pawn, every adjacent
-            // pawn ahead (none at-or-behind), and an enemy pawn attacks
-            // the stop square (two ranks ahead, adjacent file).
-            let has_adjacent = p & (fill_north(adj_p) | fill_south(adj_p));
-            let not_ahead = p & fill_north(adj_p);
+            // pawn ahead (none at-or-behind: `fill_adj_n` marks pawns with
+            // an adjacent pawn at their rank or below), and an enemy pawn
+            // attacks the stop square (two ranks ahead, adjacent file).
             let attackers = ((e & !FILE_A.0) >> 17) | ((e & !FILE_H.0) >> 15);
-            let backward = p & !connected & has_adjacent & !not_ahead & attackers;
+            let backward = p & !connected & has_adjacent & !(p & fill_adj_n) & attackers;
             (passed, connected, backward)
         } else {
             let passed = p & !fill_north(adj_e << 8);
             let support = adj_p | ((p & !FILE_H.0) >> 7) | ((p & !FILE_A.0) >> 9);
             let connected = p & support;
-            let has_adjacent = p & (fill_north(adj_p) | fill_south(adj_p));
-            let not_ahead = p & fill_south(adj_p);
             let attackers = ((e & !FILE_A.0) << 15) | ((e & !FILE_H.0) << 17);
-            let backward = p & !connected & has_adjacent & !not_ahead & attackers;
+            let backward = p & !connected & has_adjacent & !(p & fill_adj_s) & attackers;
             (passed, connected, backward)
         };
+
+        // Doubled: a pawn is a singleton iff no friendly pawn stands below
+        // or above it in its file, i.e. it has neither a rank-1 neighbour
+        // in fill_north(p) nor a rank+1 neighbour in fill_south(p) shifted
+        // into place. Every non-singleton pawn stands in a file with
+        // count >= 2, so doubled = pawns - singletons. Isolated pawns are
+        // exactly those with no adjacent-file pawn (`has_adjacent`).
+        let singleton = p & !((fill_north(p) << 8) | (fill_south(p) >> 8));
+        let doubled = pawn_count - singleton.count_ones() as i32;
+        let isolated = pawn_count - has_adjacent.count_ones() as i32;
+        let mut mg_score =
+            weights.doubled_pawn_mg * doubled + weights.isolated_pawn_mg * isolated;
+        let mut eg_score =
+            weights.doubled_pawn_eg * doubled + weights.isolated_pawn_eg * isolated;
 
         let n_connected = connected.count_ones() as i32;
         mg_score += weights.connected_pawn_mg * n_connected;
