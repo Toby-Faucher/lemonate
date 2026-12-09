@@ -1,0 +1,173 @@
+diff --git a/research/experiments/0046-probcut-fix/hypothesis.md b/research/experiments/0046-probcut-fix/hypothesis.md
+new file mode 100644
+index 0000000..afba097
+--- /dev/null
++++ b/research/experiments/0046-probcut-fix/hypothesis.md
+@@ -0,0 +1,28 @@
++# ProbCut fixes: no allocation, a SEE filter on the captures, and the cutoff stored in the TT
++
++## Change
++
++ProbCut (0040) is kept at the same depth, margin and reduction. Three changes, modelled on the
++ProbCut section of Stockfish's `search()` (`src/search.cpp`):
++
++1. **No allocation.** The captures were copied into a `Vec` on every call. The loop now walks this
++   ply's move buffer by index; the searches inside only touch deeper plies' buffers. Same tree
++   (bench 12: 2 188 384 nodes before and after).
++2. **SEE filter.** Only captures with `see >= (beta + margin) - static_eval` are searched, as
++   Stockfish's ProbCut move picker does with the threshold `probCutBeta - staticEval`. Before,
++   every capture got a reduced-depth search, including ones that lose material.
++3. **TT store.** A ProbCut cutoff is stored as a lower bound at depth `pc_depth + 1` with the
++   capture as the best move and the static eval, as Stockfish does. Before, nothing was stored,
++   so the next visit to the node redid the ProbCut searches and had no hash move.
++
++## Mechanism
++
++ProbCut costs one reduced search per capture it tries. A capture that does not win enough
++material to lift the static eval to the ProbCut beta almost never fails high, so filtering by
++SEE saves those searches without losing many cutoffs. Storing the cutoff lets a transposition or
++the next iteration reuse it: a TT cutoff at shallower depth, or at least the capture as hash move.
++
++## Expected Elo
++
+++3 to +10 at 10+0.1. ProbCut itself measured +14.2 ± 8.8 (0040-probcut-rerun); this makes it
++cheaper and more selective. Time to depth on the bench check fell 5.3% at the same time per node.
+diff --git a/research/experiments/0046-probcut-fix/trace.md b/research/experiments/0046-probcut-fix/trace.md
+new file mode 100644
+index 0000000..929de28
+--- /dev/null
++++ b/research/experiments/0046-probcut-fix/trace.md
+@@ -0,0 +1,55 @@
++## Summary
++ProbCut no longer allocates, searches only captures whose SEE can reach the ProbCut beta, and
++stores its cutoffs in the TT. Stockfish's quiescence pre-check and TT skip were tried and dropped:
++neither helped STS at 1M nodes here.
++
++## Tried
++All numbers on bawn, base d74e0d8 (main). STS is the full suite (1500 positions), points out of
++15 000; bench is `bench 12` node count.
++
++| step | bench 12 nodes | STS 100k | STS 1M |
++|---|---|---|---|
++| main d74e0d8 | 2 188 384 | 7838 | 8871 |
++| 1. index loop, no Vec | 2 188 384 | (same tree) | (same tree) |
++| 2. + SEE filter | 2 125 678 | 7838 | 8926 |
++| 3. + quiescence pre-check | 2 156 813 | 7933 | 8794 |
++| 4a. 3 + TT store + skip (upper/exact only) | 2 178 291 | 7932 | 8688 |
++| 4b. 3 + TT store + Stockfish's skip (any bound) | 2 566 523 | 8006 | 8828 |
++| 5a. 2 + TT store + skip (upper/exact only) | 2 126 051 | 7825 | 8982 |
++| 5b. 2 + TT store + Stockfish's skip | | | 8812 |
++| **6. 2 + TT store (kept)** | 2 131 892 | 7825 | 8980 |
++
++1. Index loop: same node count, so a pure speed change.
++2. SEE filter, threshold `pc_beta - static_eval` as in Stockfish.
++3. Quiescence pre-check: after the capture, a null-window quiescence at `pc_beta`, and the reduced
++   search only if that holds (not repeated when the reduced depth is 0). Better at 100k, 132 points
++   worse at 1M.
++4. TT store as a lower bound at `pc_depth + 1`, plus Stockfish's skip ("TT depth >= depth - 3 and
++   TT value < pc_beta"). Stockfish ignores the bound type; that cost 18% more nodes to depth 12. The
++   version that only trusts upper-bound or exact entries barely fires (5a = 6 at 100k, 2 points
++   apart at 1M), so it was dropped too.
++5. Kept set (6), commit 8f389ec: `cargo test --release` all pass; `cargo clippy --all-targets
++   --release -- -D warnings` clean; `bench/bench.py check` PASS, CPU time per node -0.06% (95% CI
++   -0.28 .. +0.16), time to depth -5.3% (2 391 196 -> 2 266 758 nodes on the check suite).
++   STS 591/1500, 7825 points at 100k (main 596, 7838); 711/1500, 8980 points at 1M (main 703, 8871).
++6. Rebased on cad906d (main with #91, the en passant hash fix), commit dae59e3: tests and clippy
++   pass; `bench.py check` PASS, CPU time per node -1.94% (95% CI -2.19 .. -1.69), time to depth
++   -11.3%. STS 592/1500, 7820 at 100k (main 598, 7830); 707/1500, 8970 at 1M (main 704, 8843).
++7. Rebased on d09c854 (main with #78, SEE pruning in the move loop); the only conflict was the
++   `see` import, which main now exports. Tests and clippy pass; `bench.py check` PASS, CPU time per
++   node +0.74% (95% CI +0.55 .. +0.92), nodes +2.5%, time to depth +3.4%. STS 592/1500, 7911 at
++   100k (main 600, 7895); 693/1500, 8874 at 1M (main 699, 8923); the SEE filter alone 695/1500,
++   8887 at 1M. With SEE pruning in main the 1M gain is gone: STS now reads neutral (within about
++   50 points either way), so the SPRT decides.
++
++## Dropped
++- Quiescence pre-check: worse at 1M nodes, the budget closer to game depth. This engine's
++  quiescence stores into the TT and has delta and SEE pruning, so a capture it rejects may still
++  fail high in the reduced search; Stockfish's is tuned with a different quiescence.
++- TT skip, both versions: Stockfish's costs nodes and points at 1M; the sound one does nothing.
++- Stockfish's `value - (probCutBeta - beta)` return and its margin `187 - 53 * improving`: tuning,
++  not a fix; a later experiment.
++
++## Surprises
++- STS at 100k and 1M disagree in sign on step 3: one budget is not enough to judge a pruning change.
++- The SEE filter keeps STS points at 100k identical to main but changes 3 solved positions.
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 34a9c73..7c951d7 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -849,7 +849,7 @@ impl SearchEngine {
+             && !in_check
+             && depth >= PROBCUT_MIN_DEPTH
+             && beta.abs() < MATE_SCORE - MAX_DEPTH as i32
+-            && let Some(score) = self.probcut(board, depth, beta, ply)
++            && let Some(score) = self.probcut(board, depth, beta, ply, static_eval)
+         {
+             return score;
+         }
+@@ -1325,33 +1325,47 @@ impl SearchEngine {
+     }
+ 
+     /// ProbCut: try the captures with a reduced null-window search at `beta + margin`.
+-    fn probcut(&mut self, board: &mut Board, depth: i32, beta: i32, ply: u8) -> Option<i32> {
++    fn probcut(
++        &mut self,
++        board: &mut Board,
++        depth: i32,
++        beta: i32,
++        ply: u8,
++        static_eval: i32,
++    ) -> Option<i32> {
+         let pc_beta = beta + PROBCUT_MARGIN;
++        // A capture can only reach `pc_beta` if what it wins (by SEE) covers the gap from the
++        // static eval; the others are skipped without a search (Stockfish's ProbCut filter).
++        let see_threshold = pc_beta - static_eval;
++        let pc_depth = depth - 1 - PROBCUT_REDUCTION;
+         let hash = board.position_hash();
+-        // Copy the captures: the per-ply buffer is reused by deeper nodes only at deeper plies,
+-        // but a local copy keeps the borrow of self free for the recursive calls.
+-        let captures: Vec<Move> = self.move_buffers[ply as usize]
+-            .iter()
+-            .filter(|m| m.captured.is_some())
+-            .copied()
+-            .collect();
+-        for mv in captures {
++        // Walk this ply's move buffer by index: the searches below use deeper plies' buffers
++        // only, so it stays intact, and copying each move out keeps `self` free to borrow.
++        let n = self.move_buffers[ply as usize].len();
++        for i in 0..n {
++            let mv = self.move_buffers[ply as usize][i];
++            if mv.captured.is_none() || see(board, &mv) < see_threshold {
++                continue;
++            }
+             let undo = board.do_move(mv);
+             self.path.push(hash);
+-            let score = -self.negamax(
+-                board,
+-                depth - 1 - PROBCUT_REDUCTION,
+-                -pc_beta,
+-                -pc_beta + 1,
+-                ply + 1,
+-                None,
+-            );
++            let score = -self.negamax(board, pc_depth, -pc_beta, -pc_beta + 1, ply + 1, None);
+             self.path.pop();
+             board.undo_move(mv, undo);
+             if self.should_stop() {
+                 return None;
+             }
+             if score >= pc_beta && !is_mate_score(score) {
++                // Keep the result: a lower bound worth the depth the capture was searched to,
++                // plus the ply it took, with the capture as the move to try first next time.
++                self.tt_store(
++                    hash,
++                    TranspositionTable::adjust_score_for_storage(score, ply),
++                    (pc_depth + 1) as u8,
++                    EntryType::LowerBound,
++                    Some(mv),
++                    Some(static_eval),
++                );
+                 return Some(score);
+             }
+         }
