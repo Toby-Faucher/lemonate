@@ -2392,8 +2392,7 @@ mod tests {
             sink_events.lock().unwrap().push(text);
         });
         engine.search(board, SearchLimits::depth(depth).with_info_sink(sink));
-        let out = events.lock().unwrap().clone();
-        out
+        events.lock().unwrap().clone()
     }
 
     #[test]
