@@ -1116,6 +1116,30 @@ impl SearchEngine {
                 continue;
             }
 
+            // Futility pruning - skip quiet moves that can't raise alpha.
+            // Never prune moves that give check: they are tactical even
+            // though is_tactical() can't see that before the move is made.
+            // `gives_check` decides that before the make, so a futility-pruned
+            // move is never made at all; the same result is reused for late
+            // move pruning and reductions below. It is computed only when one
+            // of those rules could apply to this move.
+            let futility_prunable = can_futility_prune && move_count > 1 && !is_tactical;
+            let lmp_prunable = !is_pv
+                && !in_check
+                && depth <= tp!(LMP_MAX_DEPTH)
+                && !is_tactical
+                && move_count > (tp!(LMP_BASE) + depth * depth) as usize
+                && best_score > -(MATE_SCORE - MAX_DEPTH as i32);
+            let lmr_applies = move_count > LMR_FULL_DEPTH_MOVES
+                && depth >= tp!(LMR_MIN_DEPTH)
+                && !is_tactical
+                && !in_check;
+            let gives_check = (futility_prunable || lmp_prunable || lmr_applies)
+                .then(|| board.gives_check(&mv));
+            if futility_prunable && gives_check == Some(false) {
+                continue;
+            }
+
             // Make the move (unchecked: it comes from this position's
             // legal set, already validated during generation).
             let undo = self.make(board, mv);
@@ -1123,36 +1147,16 @@ impl SearchEngine {
             // Bring the child's TT line in while pruning/reduction bookkeeping runs.
             self.tt_prefetch(board.position_hash());
 
-            // Futility pruning - skip quiet moves that can't raise alpha.
-            // Never prune moves that give check: they are tactical even
-            // though is_tactical() can't see that before the move is made.
-            if can_futility_prune && move_count > 1 && !is_tactical && !board.is_in_check() {
-                self.unmake(board, mv, undo);
-                continue;
-            }
-
             // Late move pruning: at shallow depth the quiet moves late in the ordering
             // almost never matter, so skip them (not when in check, giving check, or
             // when every move so far has been losing to a mate).
-            if !is_pv
-                && !in_check
-                && depth <= tp!(LMP_MAX_DEPTH)
-                && !is_tactical
-                && move_count > (tp!(LMP_BASE) + depth * depth) as usize
-                && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
-                && !board.is_in_check()
-            {
+            if lmp_prunable && gives_check == Some(false) {
                 self.unmake(board, mv, undo);
                 continue;
             }
 
-            // Late move reductions
-            let reduction = if move_count > LMR_FULL_DEPTH_MOVES
-                && depth >= tp!(LMR_MIN_DEPTH)
-                && !is_tactical
-                && !in_check
-                && !board.is_in_check() // Don't reduce moves that give check
-            {
+            // Late move reductions (never for moves that give check).
+            let reduction = if lmr_applies && gives_check == Some(false) {
                 self.late_move_reduction(depth, move_count, &mv) + i32::from(!improving)
             } else {
                 0
