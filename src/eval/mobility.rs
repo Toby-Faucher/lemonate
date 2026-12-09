@@ -38,6 +38,53 @@ pub const QUEEN_MOBILITY_EG: [i32; 28] = [
 pub const BISHOP_PAIR_MG: i32 = 30;
 pub const BISHOP_PAIR_EG: i32 = 50;
 
+/// Bias for packed mobility tables: every default mg/eg mobility
+/// value lies in [-81, 219], so biased values lie in [431, 731] and
+/// even 62 same-colour pieces stay inside their 16-bit field
+/// (62 * 731 < 65536), so packed adds never carry between fields.
+const MOB_BIAS: u32 = 512;
+
+const fn pack_mobility(mg: i32, eg: i32) -> u32 {
+    (((eg as u32).wrapping_add(MOB_BIAS)) << 16) | ((mg as u32).wrapping_add(MOB_BIAS) & 0xFFFF)
+}
+
+const KNIGHT_PACKED: [u32; 9] = {
+    let mut t = [0u32; 9];
+    let mut i = 0;
+    while i < 9 {
+        t[i] = pack_mobility(KNIGHT_MOBILITY_MG[i], KNIGHT_MOBILITY_EG[i]);
+        i += 1;
+    }
+    t
+};
+const BISHOP_PACKED: [u32; 14] = {
+    let mut t = [0u32; 14];
+    let mut i = 0;
+    while i < 14 {
+        t[i] = pack_mobility(BISHOP_MOBILITY_MG[i], BISHOP_MOBILITY_EG[i]);
+        i += 1;
+    }
+    t
+};
+const ROOK_PACKED: [u32; 15] = {
+    let mut t = [0u32; 15];
+    let mut i = 0;
+    while i < 15 {
+        t[i] = pack_mobility(ROOK_MOBILITY_MG[i], ROOK_MOBILITY_EG[i]);
+        i += 1;
+    }
+    t
+};
+const QUEEN_PACKED: [u32; 28] = {
+    let mut t = [0u32; 28];
+    let mut i = 0;
+    while i < 28 {
+        t[i] = pack_mobility(QUEEN_MOBILITY_MG[i], QUEEN_MOBILITY_EG[i]);
+        i += 1;
+    }
+    t
+};
+
 pub struct MobilityEval {
     phase: GamePhase,
 }
@@ -61,7 +108,7 @@ impl MobilityEval {
     /// Scores are bit-identical to `evaluate` when passed
     /// `self.phase.calculate(board)`.
     pub fn evaluate_with_phase(&self, board: &Board, phase: i32) -> i32 {
-        self.evaluate_with_phase_and_weights(board, phase, &super::EvalWeights::DEFAULT)
+        self.evaluate_with_attacks_default(board, phase).0
     }
 
     pub fn evaluate_with_phase_and_weights(
@@ -88,6 +135,87 @@ impl MobilityEval {
         let eg_score = w_eg - b_eg;
 
         (self.phase.taper(mg_score, eg_score, phase), [white, black])
+    }
+
+    /// Default-weights mobility plus attack maps, accumulating one packed
+    /// `(eg|mg)` add per piece (see [`KNIGHT_PACKED`]). `Evaluator` and
+    /// `evaluate_with_phase` use this; the generic weights path above is
+    /// unchanged for the tuner.
+    pub(crate) fn evaluate_with_attacks_default(
+        &self,
+        board: &Board,
+        phase: i32,
+    ) -> (i32, [AttackInfo; 2]) {
+        let [mut white, mut black] = AttackInfo::pair(board);
+        let w = self.evaluate_color_packed(board, Color::White, &mut white);
+        let b = self.evaluate_color_packed(board, Color::Black, &mut black);
+        let unpack = |c: (u32, i32, bool)| -> (i32, i32) {
+            let (acc, n, pair) = c;
+            let bias = MOB_BIAS as i32 * n;
+            (
+                (acc & 0xFFFF) as i32 - bias + if pair { BISHOP_PAIR_MG } else { 0 },
+                (acc >> 16) as i32 - bias + if pair { BISHOP_PAIR_EG } else { 0 },
+            )
+        };
+        let (w_mg, w_eg) = unpack(w);
+        let (b_mg, b_eg) = unpack(b);
+        (
+            self.phase.taper(w_mg - b_mg, w_eg - b_eg, phase),
+            [white, black],
+        )
+    }
+
+    /// Packed (accumulator, piece count, bishop pair) for one colour.
+    fn evaluate_color_packed(
+        &self,
+        board: &Board,
+        color: Color,
+        info: &mut AttackInfo,
+    ) -> (u32, i32, bool) {
+        let weights = &super::EvalWeights::DEFAULT;
+        let friendly = board.color_bitboard(color);
+        let blockers = board.all_pieces();
+        let (mut acc, mut n) = (0u32, 0i32);
+
+        let mut knights = board.piece_bitboard(color, PieceType::Knight);
+        while knights.0 != 0 {
+            n += 1;
+            let sq = knights.pop_lsb().unwrap();
+            let attacks = ATTACK_TABLE.knight_attacks(sq);
+            info.add_piece(PieceType::Knight, attacks, weights);
+            acc += KNIGHT_PACKED[(attacks & !friendly).count_pieces() as usize];
+        }
+
+        let mut bishops = board.piece_bitboard(color, PieceType::Bishop);
+        let mut bishop_n = 0i32;
+        while bishops.0 != 0 {
+            bishop_n += 1;
+            n += 1;
+            let sq = bishops.pop_lsb().unwrap();
+            let attacks = ATTACK_TABLE.bishop_attacks(sq, blockers);
+            info.add_piece(PieceType::Bishop, attacks, weights);
+            acc += BISHOP_PACKED[(attacks & !friendly).count_pieces() as usize];
+        }
+
+        let mut rooks = board.piece_bitboard(color, PieceType::Rook);
+        while rooks.0 != 0 {
+            n += 1;
+            let sq = rooks.pop_lsb().unwrap();
+            let attacks = ATTACK_TABLE.rook_attacks(sq, blockers);
+            info.add_piece(PieceType::Rook, attacks, weights);
+            acc += ROOK_PACKED[(attacks & !friendly).count_pieces() as usize];
+        }
+
+        let mut queens = board.piece_bitboard(color, PieceType::Queen);
+        while queens.0 != 0 {
+            n += 1;
+            let sq = queens.pop_lsb().unwrap();
+            let attacks = ATTACK_TABLE.queen_attacks(sq, blockers);
+            info.add_piece(PieceType::Queen, attacks, weights);
+            acc += QUEEN_PACKED[(attacks & !friendly).count_pieces() as usize];
+        }
+
+        (acc, n, bishop_n >= 2)
     }
 
     /// Both sides' attack maps, without the score.

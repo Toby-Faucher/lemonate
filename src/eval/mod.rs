@@ -91,7 +91,11 @@ impl Evaluator {
             None => compute(),
         };
         // Mobility walks every piece's attacks once and hands them to king safety.
-        let (mobility, attacks) = self.mobility.evaluate_with_attacks(board, phase, weights);
+        let (mobility, attacks) = if packed_default {
+            self.mobility.evaluate_with_attacks_default(board, phase)
+        } else {
+            self.mobility.evaluate_with_attacks(board, phase, weights)
+        };
         let pst = if packed_default {
             self.pst.evaluate_packed_default(board, phase)
         } else {
