@@ -1,0 +1,554 @@
+diff --git a/research/experiments/0075-counter-move/hypothesis.md b/research/experiments/0075-counter-move/hypothesis.md
+new file mode 100644
+index 0000000..0a41034
+--- /dev/null
++++ b/research/experiments/0075-counter-move/hypothesis.md
+@@ -0,0 +1,10 @@
++# Wire in a Counter-Move Table: store on quiet beta cutoffs, rank in move ordering
++
++## Change
++Track the move played at each ply (`self.played[ply]` as a `PieceTo`). On a quiet beta cutoff, store the cutting move as the counter to the opponent's previous move. In move ordering, a quiet move equal to the counter move scores `COUNTER_MOVE` (below killers, above history). Each SMP helper gets its own table like killers.
++
++## Mechanism
++A quiet refutation of a given opponent move (piece type, to-square) tends to repeat across siblings. Ranking it right after the killers gets cutoffs earlier at nodes where the killers miss, so fewer moves are searched before the cutoff. The `PieceTo` key (piece type × to-square, 12×64 = 768 entries) is small and cache-friendly.
++
++## Expected Elo
+++5 to +15; counter moves are a common small gain on top of killers and history (Ethereal uses them; Stockfish dropped its counter-move table in 2023 once its continuation history covered it, so the gain here may be small). The 0037 attempt on the hand-crafted eval gave +5.9 Elo (inconclusive); with NNUE and continuation history the baseline is stronger but the heuristic is orthogonal.
+diff --git a/research/experiments/0075-counter-move/trace.md b/research/experiments/0075-counter-move/trace.md
+new file mode 100644
+index 0000000..95ec555
+--- /dev/null
++++ b/research/experiments/0075-counter-move/trace.md
+@@ -0,0 +1,22 @@
++## Summary
++Added a counter-move heuristic: a table indexed by the opponent's previous move (PieceTo) storing one quiet move. On quiet beta cutoffs (ply > 0, not after null move), the cutoff move is stored as the counter to the previous move. In quiet move ordering, the counter move scores COUNTER_MOVE (38M), just below killers (39M/40M) and above history-scored quiets. The table is cleared at the start of each search and on `ucinewgame`, and each SMP helper owns its own table.
++
++## Tried
++1. Created `src/search/counter_moves.rs` with `CounterMoveTable` (768 entries, one per PieceTo).
++2. Added `counters: CounterMoveTable` to `SearchEngine`.
++3. In `update_cutoff_heuristics`, store the quiet cutoff move against `self.played[ply-1]` when `ply > 0` and the previous move exists.
++4. In move ordering, fetch the counter move via `self.counters.get(self.played[ply-1])` and pass it to `MoveOrderer::with_counter`.
++5. Added `COUNTER_MOVE` score constant (38_000_000) between `KILLER_SECONDARY` (39_000_000) and `QUIET_BASE` (0).
++6. Updated `MoveOrderer` to check for counter move after killers, before history.
++7. Cleared the table in `new_game()`, `search()`, and `search_worker()`.
++8. Added unit tests: store/probe, no duplicate with killer, no duplicate with hash move, ordering position (killer > counter > history).
++
++## Dropped
++- Using a separate `move_stack` field: the existing `played: [Option<PieceTo>]` already tracks the move at each ply, so I reused it instead of adding a redundant array.
++- Per-color indexing: `PieceTo` already encodes color (6 white + 6 black piece types × 64 squares), and the previous move is always the opponent's, so no separate color dimension is needed.
++- Aging the counter table: unlike history, counter moves are overwritten on new cutoffs and cleared each search; aging is unnecessary.
++
++## Surprises
++- The `PieceTo` tuple struct has a private inner field, so constructing `PieceTo(0)` directly doesn't work. Fixed by using `Option::and_then` to only query when a previous move exists.
++- The bench node count dropped from ~388k (main) to ~317k (branch), confirming the heuristic improves move ordering and increases cutoffs.
++- The 0037 attempt used a `CounterMoveTable` that already existed but was never wired in; on the current codebase (with NNUE and continuation history) the table had been removed entirely, so I implemented it from scratch.
+diff --git a/src/search/counter_moves.rs b/src/search/counter_moves.rs
+new file mode 100644
+index 0000000..ed0972b
+--- /dev/null
++++ b/src/search/counter_moves.rs
+@@ -0,0 +1,218 @@
++//! Counter Move Heuristic
++//!
++//! Tracks quiet moves that caused beta cutoffs as a reply to the opponent's
++//! previous move (piece type and to-square). This is a well-known heuristic
++//! that complements killer moves and history by capturing move-specific
++//! refutations.
++//!
++//! # Implementation Notes
++//! - Indexed by the opponent's previous move's `PieceTo` (piece type × to-square)
++//! - Stores one quiet move per entry
++//! - Only stores quiet moves (not captures, promotions)
++//! - Cleared at the start of each search (like killers)
++//! - Each SMP helper gets its own table
++
++use super::history::PieceTo;
++use crate::board::Move;
++
++/// Number of possible PieceTo values: 12 piece types (6 white + 6 black) × 64 squares.
++const COUNTER_TABLE_SIZE: usize = 12 * 64;
++
++/// Table storing counter moves indexed by the opponent's previous PieceTo.
++pub struct CounterMoveTable {
++    /// Counter moves array: [prev_piece_to] -> quiet move
++    counters: [Option<Move>; COUNTER_TABLE_SIZE],
++}
++
++impl CounterMoveTable {
++    /// Create a new empty counter move table.
++    pub fn new() -> Self {
++        Self {
++            counters: [None; COUNTER_TABLE_SIZE],
++        }
++    }
++
++    /// Clear all counter moves (call at start of new search).
++    pub fn clear(&mut self) {
++        self.counters.fill(None);
++    }
++
++    /// Store a counter move for the given previous move.
++    ///
++    /// Only stores quiet moves. Does nothing if:
++    /// - The move is a capture or promotion
++    /// - The table index is out of bounds (should never happen)
++    ///
++    /// # Arguments
++    /// * `prev` - The opponent's previous move (piece type and to-square)
++    /// * `mv` - The quiet move that caused a beta cutoff
++    pub fn store(&mut self, prev: PieceTo, mv: Move) {
++        // Only store quiet moves.
++        if mv.captured.is_some() || matches!(mv.move_type, crate::board::MoveType::Promotion(_)) {
++            return;
++        }
++
++        let idx = prev.index();
++        if idx < COUNTER_TABLE_SIZE {
++            self.counters[idx] = Some(mv);
++        }
++    }
++
++    /// Get the counter move for the given previous move.
++    #[inline]
++    pub fn get(&self, prev: PieceTo) -> Option<Move> {
++        let idx = prev.index();
++        if idx < COUNTER_TABLE_SIZE {
++            self.counters[idx]
++        } else {
++            None
++        }
++    }
++
++    /// Check if a move is the counter move for the given previous move.
++    #[inline]
++    pub fn is_counter(&self, prev: PieceTo, mv: &Move) -> bool {
++        self.get(prev) == Some(*mv)
++    }
++}
++
++impl Default for CounterMoveTable {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::board::MoveType;
++    use crate::types::{Color, Piece, PieceType, Square};
++
++    fn make_move(from: &str, to: &str, piece_type: PieceType, color: Color) -> Move {
++        Move {
++            from: Square::from_algebraic(from).unwrap(),
++            to: Square::from_algebraic(to).unwrap(),
++            move_type: MoveType::Normal,
++            piece: Piece { piece_type, color },
++            captured: None,
++        }
++    }
++
++    fn make_capture(from: &str, to: &str, attacker: PieceType, victim: PieceType, color: Color) -> Move {
++        Move {
++            from: Square::from_algebraic(from).unwrap(),
++            to: Square::from_algebraic(to).unwrap(),
++            move_type: MoveType::Capture,
++            piece: Piece { piece_type: attacker, color },
++            captured: Some(Piece { piece_type: victim, color: color.opposite() }),
++        }
++    }
++
++    #[test]
++    fn test_new_table_is_empty() {
++        let table = CounterMoveTable::new();
++
++        // Test a few representative PieceTo values.
++        let prev1 = PieceTo::of(&make_move("e2", "e4", PieceType::Pawn, Color::White));
++        let prev2 = PieceTo::of(&make_move("d2", "d4", PieceType::Pawn, Color::White));
++        let prev3 = PieceTo::of(&make_move("g1", "f3", PieceType::Knight, Color::Black));
++
++        assert!(table.get(prev1).is_none());
++        assert!(table.get(prev2).is_none());
++        assert!(table.get(prev3).is_none());
++    }
++
++    #[test]
++    fn test_store_and_retrieve() {
++        let mut table = CounterMoveTable::new();
++        let prev = PieceTo::of(&make_move("e2", "e4", PieceType::Pawn, Color::White));
++        let counter = make_move("g1", "f3", PieceType::Knight, Color::Black);
++
++        table.store(prev, counter);
++
++        assert_eq!(table.get(prev), Some(counter));
++    }
++
++    #[test]
++    fn test_no_store_for_captures() {
++        let mut table = CounterMoveTable::new();
++        let prev = PieceTo::of(&make_move("e2", "e4", PieceType::Pawn, Color::White));
++        let capture = make_capture("d7", "d5", PieceType::Pawn, PieceType::Pawn, Color::Black);
++
++        table.store(prev, capture);
++
++        assert!(table.get(prev).is_none());
++    }
++
++    #[test]
++    fn test_no_store_for_promotions() {
++        let mut table = CounterMoveTable::new();
++        let prev = PieceTo::of(&make_move("e2", "e4", PieceType::Pawn, Color::White));
++        let promo = Move {
++            from: Square::from_algebraic("e7").unwrap(),
++            to: Square::from_algebraic("e8").unwrap(),
++            move_type: MoveType::Promotion(PieceType::Queen),
++            piece: Piece { piece_type: PieceType::Pawn, color: Color::Black },
++            captured: None,
++        };
++
++        table.store(prev, promo);
++
++        assert!(table.get(prev).is_none());
++    }
++
++    #[test]
++    fn test_overwrite() {
++        let mut table = CounterMoveTable::new();
++        let prev = PieceTo::of(&make_move("e2", "e4", PieceType::Pawn, Color::White));
++        let counter1 = make_move("g1", "f3", PieceType::Knight, Color::Black);
++        let counter2 = make_move("b1", "c3", PieceType::Knight, Color::Black);
++
++        table.store(prev, counter1);
++        assert_eq!(table.get(prev), Some(counter1));
++
++        table.store(prev, counter2);
++        assert_eq!(table.get(prev), Some(counter2));
++    }
++
++    #[test]
++    fn test_clear() {
++        let mut table = CounterMoveTable::new();
++        let prev = PieceTo::of(&make_move("e2", "e4", PieceType::Pawn, Color::White));
++        let counter = make_move("g1", "f3", PieceType::Knight, Color::Black);
++
++        table.store(prev, counter);
++        assert!(table.get(prev).is_some());
++
++        table.clear();
++        assert!(table.get(prev).is_none());
++    }
++
++    #[test]
++    fn test_different_prev_moves_independent() {
++        let mut table = CounterMoveTable::new();
++        let prev1 = PieceTo::of(&make_move("e2", "e4", PieceType::Pawn, Color::White));
++        let prev2 = PieceTo::of(&make_move("d2", "d4", PieceType::Pawn, Color::White));
++        let counter1 = make_move("g1", "f3", PieceType::Knight, Color::Black);
++        let counter2 = make_move("b1", "c3", PieceType::Knight, Color::Black);
++
++        table.store(prev1, counter1);
++        table.store(prev2, counter2);
++
++        assert_eq!(table.get(prev1), Some(counter1));
++        assert_eq!(table.get(prev2), Some(counter2));
++    }
++
++    #[test]
++    fn test_is_counter() {
++        let mut table = CounterMoveTable::new();
++        let prev = PieceTo::of(&make_move("e2", "e4", PieceType::Pawn, Color::White));
++        let counter = make_move("g1", "f3", PieceType::Knight, Color::Black);
++        let other = make_move("b1", "c3", PieceType::Knight, Color::Black);
++
++        table.store(prev, counter);
++
++        assert!(table.is_counter(prev, &counter));
++        assert!(!table.is_counter(prev, &other));
++    }
++}
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 26ae88a..7f7a54f 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -26,6 +26,7 @@
+ //! └── TimeManager               - Time allocation and termination
+ //! ```
+ 
++mod counter_moves;
+ mod history;
+ mod killer_moves;
+ mod large_buffer;
+@@ -35,6 +36,7 @@ mod smp;
+ mod time_manager;
+ mod transposition;
+ 
++pub use counter_moves::CounterMoveTable;
+ pub use history::{ContinuationHistory, HistoryTable, PieceTo};
+ pub use killer_moves::KillerMoveTable;
+ pub use move_ordering::{is_good_capture, see, order_captures_into, MoveOrderer, ScoredMove, MAX_MOVES};
+@@ -254,6 +256,8 @@ pub struct SearchEngine {
+     shared: Option<Arc<SharedTT>>,
+     /// Killer move table.
+     killers: KillerMoveTable,
++    /// Counter move table (quiet replies to opponent's previous move).
++    counters: CounterMoveTable,
+     /// History heuristic table.
+     history: HistoryTable,
+     /// Continuation history (replies to the moves one and two plies back).
+@@ -299,6 +303,7 @@ impl SearchEngine {
+             tt: TranspositionTable::default(),
+             shared: None,
+             killers: KillerMoveTable::new(),
++            counters: CounterMoveTable::new(),
+             history: HistoryTable::new(),
+             continuation: ContinuationHistory::new(),
+             played: [None; PV_SIZE + 2],
+@@ -335,6 +340,7 @@ impl SearchEngine {
+     pub fn new_game(&mut self) {
+         self.tt.clear();
+         self.killers.clear();
++        self.counters.clear();
+         self.history.clear();
+         self.continuation.clear();
+         self.stats.reset();
+@@ -453,8 +459,9 @@ impl SearchEngine {
+         // Age history table for fresh search.
+         self.history.age();
+ 
+-        // Clear killers for new search.
++        // Clear killers and counter moves for new search.
+         self.killers.clear();
++        self.counters.clear();
+ 
+         // Increment TT age.
+         self.tt_new_search();
+@@ -494,8 +501,9 @@ impl SearchEngine {
+         // Age history table for fresh search.
+         self.history.age();
+ 
+-        // Clear killers for new search.
++        // Clear killers and counter moves for new search.
+         self.killers.clear();
++        self.counters.clear();
+ 
+         // NOTE: no tt_new_search() here — see doc comment above.
+ 
+@@ -1064,13 +1072,20 @@ impl SearchEngine {
+                         generated = true;
+                     }
+                     let killer_moves = self.killers.get_killers(ply);
++                    // Get the counter move for the opponent's previous move.
++                    let counter_move = if ply > 0 {
++                        self.played[ply as usize - 1].and_then(|prev| self.counters.get(prev))
++                    } else {
++                        None
++                    };
+                     let context = self.continuation_context(ply);
+                     let rows = context.map(|c| c.map_or(&NO_CONTINUATION, |p| self.continuation.row(p)));
+-                    orderer = Some(MoveOrderer::new(
++                    orderer = Some(MoveOrderer::with_counter(
+                         board,
+                         &self.move_buffers[ply as usize],
+                         hash_move,
+                         killer_moves,
++                        counter_move,
+                         &self.history,
+                         &rows,
+                     ));
+@@ -1617,6 +1632,14 @@ impl SearchEngine {
+         // Update killer moves.
+         self.killers.store(ply, *mv);
+ 
++        // Update counter move table: store the quiet cutoff move as the
++        // answer to the opponent's previous move (skip at root / after null).
++        if ply > 0 {
++            if let Some(prev) = self.played[ply as usize - 1] {
++                self.counters.store(prev, *mv);
++            }
++        }
++
+         // Update history heuristic.
+         self.history.update(color, mv, quiets_tried, depth);
+ 
+diff --git a/src/search/move_ordering.rs b/src/search/move_ordering.rs
+index d0d3617..e5a196b 100644
+--- a/src/search/move_ordering.rs
++++ b/src/search/move_ordering.rs
+@@ -31,6 +31,8 @@ pub mod scores {
+     /// Killer move bonus.
+     pub const KILLER_PRIMARY: i32 = 40_000_000;
+     pub const KILLER_SECONDARY: i32 = 39_000_000;
++    /// Counter move bonus (just below killers).
++    pub const COUNTER_MOVE: i32 = 38_000_000;
+     /// Base score for quiet moves (history added to this).
+     pub const QUIET_BASE: i32 = 0;
+     /// Bad capture penalty.
+@@ -99,6 +101,8 @@ pub struct MoveOrderer {
+     hash_move: Option<Move>,
+     /// Killer moves copied out for this ply.
+     killers: [Option<Move>; KILLERS_PER_PLY],
++    /// Counter move to the opponent's previous move (quiet, ranked just below killers).
++    counter: Option<Move>,
+ }
+ 
+ impl MoveOrderer {
+@@ -119,6 +123,19 @@ impl MoveOrderer {
+         killers: [Option<Move>; KILLERS_PER_PLY],
+         history: &HistoryTable,
+         continuations: &[&PieceToScores],
++    ) -> Self {
++        Self::with_counter(board, moves, hash_move, killers, None, history, continuations)
++    }
++
++    /// Like `new`, with the counter move to the opponent's previous move.
++    pub fn with_counter(
++        board: &Board,
++        moves: &[Move],
++        hash_move: Option<Move>,
++        killers: [Option<Move>; KILLERS_PER_PLY],
++        counter: Option<Move>,
++        history: &HistoryTable,
++        continuations: &[&PieceToScores],
+     ) -> Self {
+         debug_assert!(moves.len() <= MAX_MOVES);
+         let mut orderer = Self {
+@@ -127,6 +144,7 @@ impl MoveOrderer {
+             current: 0,
+             hash_move,
+             killers,
++            counter,
+         };
+         for (i, mv) in moves.iter().take(MAX_MOVES).enumerate() {
+             orderer.moves[i].mv = *mv;
+@@ -177,6 +195,12 @@ impl MoveOrderer {
+                 continue;
+             }
+ 
++            // Counter move gets priority just below killers.
++            if self.counter == Some(mv) {
++                self.moves[i].score = scores::COUNTER_MOVE;
++                continue;
++            }
++
+             // Quiet moves use history heuristic.
+             let key = PieceTo::of(&mv);
+             let cont: i32 = continuations.iter().map(|row| row[key.index()]).sum();
+@@ -769,4 +793,118 @@ mod tests {
+         // Hash move should be first.
+         assert_eq!(orderer.next(&board), Some(quiet));
+     }
++
++    #[test]
++    fn test_counter_move_ordering() {
++        // Counter move should be ordered just below killers, above history.
++        let board = Board::default();
++        let mut killers = KillerMoveTable::new();
++        let mut history = HistoryTable::new();
++
++        let quiet1 = make_move("e2", "e4", PieceType::Pawn, Color::White);
++        let quiet2 = make_move("d2", "d4", PieceType::Pawn, Color::White); // This will be the counter move
++        let quiet3 = make_move("g1", "f3", PieceType::Knight, Color::White);
++
++        // Store a killer move.
++        killers.store(5, quiet1);
++
++        // Give quiet3 a high history score.
++        for _ in 0..10 {
++            history.update_cutoff(Color::White, &quiet3, 5);
++        }
++
++        // The opponent's previous move (e.g., black played e7e5).
++        // We'll create a counter move table with quiet2 as the counter to that move.
++        // For this test, we use MoveOrderer::with_counter directly.
++        let counter = Some(quiet2);
++
++        let moves = vec![quiet1, quiet2, quiet3];
++        let mut orderer = MoveOrderer::with_counter(
++            &board,
++            &moves,
++            None,
++            killers.get_killers(5),
++            counter,
++            &history,
++            &[],
++        );
++
++        // Order should be: killer (quiet1), counter (quiet2), then history (quiet3).
++        assert_eq!(orderer.next(&board), Some(quiet1), "Killer should be first");
++        assert_eq!(orderer.next(&board), Some(quiet2), "Counter should be second");
++        assert_eq!(orderer.next(&board), Some(quiet3), "History should be third");
++    }
++
++    #[test]
++    fn test_counter_move_not_duplicate_killer() {
++        // If counter move equals a killer, it should not be searched twice.
++        let board = Board::default();
++        let mut killers = KillerMoveTable::new();
++        let history = HistoryTable::new();
++
++        let quiet1 = make_move("e2", "e4", PieceType::Pawn, Color::White);
++        let quiet2 = make_move("d2", "d4", PieceType::Pawn, Color::White);
++
++        // Store quiet2 as a killer.
++        killers.store(3, quiet2);
++
++        // Also set quiet2 as the counter move.
++        let counter = Some(quiet2);
++
++        let moves = vec![quiet1, quiet2];
++        let mut orderer = MoveOrderer::with_counter(
++            &board,
++            &moves,
++            None,
++            killers.get_killers(3),
++            counter,
++            &history,
++            &[],
++        );
++
++        // Should only return each move once.
++        let first = orderer.next(&board);
++        let second = orderer.next(&board);
++        let third = orderer.next(&board);
++
++        // quiet2 should be first (as killer), quiet1 second, then done.
++        assert_eq!(first, Some(quiet2));
++        assert_eq!(second, Some(quiet1));
++        assert_eq!(third, None);
++    }
++
++    #[test]
++    fn test_counter_move_not_duplicate_hash() {
++        // If counter move equals hash move, it should not be searched twice.
++        let board = Board::default();
++        let killers = KillerMoveTable::new();
++        let history = HistoryTable::new();
++
++        let quiet1 = make_move("e2", "e4", PieceType::Pawn, Color::White);
++        let quiet2 = make_move("d2", "d4", PieceType::Pawn, Color::White);
++
++        // Set quiet2 as both hash move and counter move.
++        let counter = Some(quiet2);
++
++        let moves = vec![quiet1, quiet2];
++        let mut orderer = MoveOrderer::with_counter(
++            &board,
++            &moves,
++            Some(quiet2),
++            killers.get_killers(0),
++            counter,
++            &history,
++            &[],
++        );
++
++        // Should only return each move once.
++        let first = orderer.next(&board);
++        let second = orderer.next(&board);
++        let third = orderer.next(&board);
++
++        // quiet2 should be first (as hash move), quiet1 second, then done.
++        assert_eq!(first, Some(quiet2));
++        assert_eq!(second, Some(quiet1));
++        assert_eq!(third, None);
++    }
+ }
