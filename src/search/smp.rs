@@ -273,8 +273,14 @@ mod tests {
                 });
 
                 assert_eq!(actual.depth, expected.depth, "depth {depth} {fen}");
-                assert_eq!(actual.stats.nodes, expected.stats.nodes, "nodes {depth} {fen}");
-                assert_eq!(actual.stats.qnodes, expected.stats.qnodes, "qnodes {depth} {fen}");
+                assert_eq!(
+                    actual.stats.nodes, expected.stats.nodes,
+                    "nodes {depth} {fen}"
+                );
+                assert_eq!(
+                    actual.stats.qnodes, expected.stats.qnodes,
+                    "qnodes {depth} {fen}"
+                );
                 assert_eq!(actual.score, expected.score, "score {depth} {fen}");
                 assert_eq!(actual.best_move, expected.best_move, "move {depth} {fen}");
             }
@@ -301,8 +307,14 @@ mod tests {
                     worker.search(&board, SearchLimits::depth(depth))
                 });
 
-                assert_eq!(actual.stats.nodes, expected.stats.nodes, "nodes {depth} {fen}");
-                assert_eq!(actual.stats.qnodes, expected.stats.qnodes, "qnodes {depth} {fen}");
+                assert_eq!(
+                    actual.stats.nodes, expected.stats.nodes,
+                    "nodes {depth} {fen}"
+                );
+                assert_eq!(
+                    actual.stats.qnodes, expected.stats.qnodes,
+                    "qnodes {depth} {fen}"
+                );
                 assert_eq!(actual.score, expected.score, "score {depth} {fen}");
                 assert_eq!(actual.best_move, expected.best_move, "move {depth} {fen}");
             }
@@ -345,7 +357,10 @@ mod tests {
 
         let total = result.stats.total_nodes();
         assert!(result.best_move.is_some(), "should find a move");
-        assert!(total >= limit, "total {total} below the flushed limit {limit}");
+        assert!(
+            total >= limit,
+            "total {total} below the flushed limit {limit}"
+        );
         assert!(
             total <= limit + 4 * SHARED_NODE_BATCH,
             "total {total} exceeds limit {limit} + threads*batch"

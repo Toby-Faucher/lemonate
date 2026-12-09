@@ -1,7 +1,7 @@
-use crate::bitboard::{Bitboard, ADJACENT_FILES, FILES, FILE_A, FILE_H};
+use crate::Board;
+use crate::bitboard::{ADJACENT_FILES, Bitboard, FILE_A, FILE_H, FILES};
 use crate::magic::ATTACK_TABLE;
 use crate::types::{Color, PieceType, Square};
-use crate::Board;
 
 use super::phase::GamePhase;
 
@@ -46,7 +46,10 @@ const fn king_attacks_u64(sq: usize) -> u64 {
     let b = 1u64 << sq;
     let not_a = !FILE_A.0;
     let not_h = !FILE_H.0;
-    (b << 8) | (b >> 8) | (((b << 1) | (b << 9) | (b >> 7)) & not_a) | (((b >> 1) | (b >> 9) | (b << 7)) & not_h)
+    (b << 8)
+        | (b >> 8)
+        | (((b << 1) | (b << 9) | (b >> 7)) & not_a)
+        | (((b >> 1) | (b >> 9) | (b << 7)) & not_h)
 }
 
 /// The king zone, as Ethereal's `KingAreaMasks`: the king's square and its neighbours, one
@@ -84,7 +87,12 @@ fn pawn_attacks(pawns: Bitboard, color: Color) -> (Bitboard, Bitboard) {
 }
 
 fn king_square(board: &Board, color: Color) -> Square {
-    Square::from_index(board.piece_bitboard(color, PieceType::King).0.trailing_zeros() as usize)
+    Square::from_index(
+        board
+            .piece_bitboard(color, PieceType::King)
+            .0
+            .trailing_zeros() as usize,
+    )
 }
 
 /// What one side attacks, filled while mobility walks its pieces, and how hard it hits the
@@ -111,10 +119,19 @@ impl AttackInfo {
     /// Both sides' maps (`[white, black]`), seeded with the kings' and pawns' attacks; pieces
     /// are added by `add_piece`.
     pub fn pair(board: &Board) -> [Self; 2] {
-        let kings = [king_square(board, Color::White), king_square(board, Color::Black)];
+        let kings = [
+            king_square(board, Color::White),
+            king_square(board, Color::Black),
+        ];
         let pawns = [
-            pawn_attacks(board.piece_bitboard(Color::White, PieceType::Pawn), Color::White),
-            pawn_attacks(board.piece_bitboard(Color::Black, PieceType::Pawn), Color::Black),
+            pawn_attacks(
+                board.piece_bitboard(Color::White, PieceType::Pawn),
+                Color::White,
+            ),
+            pawn_attacks(
+                board.piece_bitboard(Color::Black, PieceType::Pawn),
+                Color::Black,
+            ),
         ];
         let seed = |us: usize| {
             let them = 1 - us;
@@ -367,8 +384,8 @@ fn king_danger(
         (knight_threats & safe & theirs.by[PieceType::Knight as usize]).count_pieces() as i32,
         (bishop_threats & safe & theirs.by[PieceType::Bishop as usize]).count_pieces() as i32,
         (rook_threats & safe & theirs.by[PieceType::Rook as usize]).count_pieces() as i32,
-        ((bishop_threats | rook_threats) & safe & theirs.by[PieceType::Queen as usize]).count_pieces()
-            as i32,
+        ((bishop_threats | rook_threats) & safe & theirs.by[PieceType::Queen as usize])
+            .count_pieces() as i32,
     ];
     let weak_in_zone = (weak & zone).count_pieces() as i32;
     let no_queen = (enemy_queens == 0) as i32;
@@ -425,7 +442,8 @@ mod tests {
 
     #[test]
     fn test_symmetric_position() {
-        let board = Board::from_fen_unchecked("r3k2r/ppp2ppp/8/8/8/8/PPP2PPP/R3K2R w KQkq - 0 1").unwrap();
+        let board =
+            Board::from_fen_unchecked("r3k2r/ppp2ppp/8/8/8/8/PPP2PPP/R3K2R w KQkq - 0 1").unwrap();
         let eval = KingSafetyEval::new();
         let score = eval.evaluate(&board);
 
@@ -441,8 +459,7 @@ mod tests {
         let eval = KingSafetyEval::new();
 
         let default = eval.evaluate_king(&board, Color::White);
-        let weighted =
-            eval.evaluate_king_with_weights(&board, Color::White, &EvalWeights::DEFAULT);
+        let weighted = eval.evaluate_king_with_weights(&board, Color::White, &EvalWeights::DEFAULT);
 
         assert_eq!(default, weighted);
     }
@@ -476,7 +493,10 @@ mod tests {
             set(&["f8", "g8", "h8", "f7", "g7", "h7", "f6", "g6", "h6"])
         );
         // e4 for White: 3x4.
-        assert_eq!(KING_ZONE[Color::White as usize][sq("e4").index()].count_pieces(), 12);
+        assert_eq!(
+            KING_ZONE[Color::White as usize][sq("e4").index()].count_pieces(),
+            12
+        );
     }
 
     #[test]
@@ -499,13 +519,19 @@ mod tests {
     #[test]
     fn danger_needs_two_attackers_or_a_queen() {
         // A lone knight near the king, no white queen: no penalty.
-        assert_eq!(danger("6k1/5ppp/8/6N1/8/8/5PPP/6K1 w - - 0 1", Color::Black), (0, 0));
+        assert_eq!(
+            danger("6k1/5ppp/8/6N1/8/8/5PPP/6K1 w - - 0 1", Color::Black),
+            (0, 0)
+        );
         // Queen and knight on h7: a large middlegame penalty.
         let (mg, eg) = danger("6k1/5ppp/8/6NQ/8/8/5PPP/6K1 w - - 0 1", Color::Black);
         assert!(mg < -50, "mg {mg}");
         assert!(eg <= 0, "eg {eg}");
         // White's own king is not attacked.
-        assert_eq!(danger("6k1/5ppp/8/6NQ/8/8/5PPP/6K1 w - - 0 1", Color::White), (0, 0));
+        assert_eq!(
+            danger("6k1/5ppp/8/6NQ/8/8/5PPP/6K1 w - - 0 1", Color::White),
+            (0, 0)
+        );
     }
 
     #[test]

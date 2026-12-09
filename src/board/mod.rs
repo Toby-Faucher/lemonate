@@ -1,9 +1,9 @@
-use crate::bitboard::Bitboard;
-use crate::types::castling::CastlingRights;
-use crate::types::Color;
-use crate::types::Square;
 use crate::Piece;
 use crate::PieceType;
+use crate::bitboard::Bitboard;
+use crate::types::Color;
+use crate::types::Square;
+use crate::types::castling::CastlingRights;
 
 mod make_move;
 pub use make_move::BoardState;
@@ -67,7 +67,11 @@ impl Board {
 
     #[inline(always)]
     pub fn piece_at(&self, square: Square) -> Option<Piece> {
-        debug_assert!(square.index() < 64, "square index out of range: {}", square.index());
+        debug_assert!(
+            square.index() < 64,
+            "square index out of range: {}",
+            square.index()
+        );
         // SAFETY: every Square is built from a board index 0..64 (checked above in debug builds).
         unsafe { *self.mailbox.get_unchecked(square.index()) }
     }

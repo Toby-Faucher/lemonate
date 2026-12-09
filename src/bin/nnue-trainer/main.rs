@@ -83,7 +83,12 @@ struct Sample {
 }
 
 fn decode(cb: &ChessBoard, wdl: f32) -> Sample {
-    let mut s = Sample { stm: [0; 32], ntm: [0; 32], len: 0, target: 0.0 };
+    let mut s = Sample {
+        stm: [0; 32],
+        ntm: [0; 32],
+        len: 0,
+        target: 0.0,
+    };
     for (pc, sq) in cb.pieces() {
         let colour = usize::from(pc >> 3);
         let piece = usize::from(pc & 7);
@@ -117,7 +122,11 @@ fn load(cfg: &Config) -> Vec<ChessBoard> {
     for f in files {
         let bytes = std::fs::read(&f).expect("read data file");
         let (records, rest) = bytes.as_chunks::<RECORD_SIZE>();
-        assert!(rest.is_empty(), "{} is not a whole number of records", f.display());
+        assert!(
+            rest.is_empty(),
+            "{} is not a whole number of records",
+            f.display()
+        );
         out.extend(records.iter().map(ChessBoard::from_bytes));
         if out.len() >= cfg.limit {
             out.truncate(cfg.limit);
@@ -208,7 +217,11 @@ fn backward(p: &[f32], s: &Sample, g: &mut [f32], acc: &mut [f32; 2 * H]) -> f32
     for i in 0..2 * H {
         let x = acc[i];
         g[OW + i] += d_out * screlu(x);
-        d_acc[i] = if x > 0.0 && x < 1.0 { d_out * ow[i] * 2.0 * x } else { 0.0 };
+        d_acc[i] = if x > 0.0 && x < 1.0 {
+            d_out * ow[i] * 2.0 * x
+        } else {
+            0.0
+        };
     }
     let (d_us, d_them) = d_acc.split_at(H);
     for (gb, (a, b)) in g[FB..OW].iter_mut().zip(d_us.iter().zip(d_them)) {
@@ -280,7 +293,11 @@ fn quantise(p: &[f32]) -> Vec<u8> {
 }
 
 fn save(cfg: &Config, p: &[f32], suffix: &str) {
-    let path = if suffix.is_empty() { cfg.out.clone() } else { cfg.out.with_extension(suffix) };
+    let path = if suffix.is_empty() {
+        cfg.out.clone()
+    } else {
+        cfg.out.with_extension(suffix)
+    };
     let tmp = path.with_extension("tmp");
     let mut f = std::fs::File::create(&tmp).expect("create net file");
     f.write_all(&quantise(p)).expect("write net");
@@ -320,7 +337,11 @@ fn main() {
     }
 
     let mut p = init(&mut rng);
-    let mut adam = Adam { m: vec![0.0; PARAMS], v: vec![0.0; PARAMS], t: 0 };
+    let mut adam = Adam {
+        m: vec![0.0; PARAMS],
+        v: vec![0.0; PARAMS],
+        t: 0,
+    };
     let mut order: Vec<u32> = (0..train.len() as u32).collect();
     let mut grads: Vec<Vec<f32>> = (0..cfg.threads).map(|_| vec![0f32; PARAMS]).collect();
     let mut total = vec![0f32; PARAMS];
@@ -365,7 +386,10 @@ fn main() {
         let val_loss = if val.is_empty() {
             f64::NAN
         } else {
-            val.iter().map(|b| f64::from(loss_only(&p, &decode(b, wdl)))).sum::<f64>() / val.len() as f64
+            val.iter()
+                .map(|b| f64::from(loss_only(&p, &decode(b, wdl))))
+                .sum::<f64>()
+                / val.len() as f64
         };
         let secs = te.elapsed().as_secs_f64();
         eprintln!(
@@ -377,7 +401,11 @@ fn main() {
         );
         save(&cfg, &p, "");
     }
-    eprintln!("done in {:.0} s, wrote {}", t0.elapsed().as_secs_f64(), cfg.out.display());
+    eprintln!(
+        "done in {:.0} s, wrote {}",
+        t0.elapsed().as_secs_f64(),
+        cfg.out.display()
+    );
 }
 
 #[cfg(test)]
@@ -391,15 +419,29 @@ mod tests {
         let mut rng = Rng(42);
         let mut p = init(&mut rng);
         // Larger feature weights so many hidden units sit inside SCReLU's (0, 1) range.
-        p[FB..OW].iter_mut().for_each(|b| *b = 0.3 + 0.4 * rng.uniform());
-        let board = Board::from_fen("r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R b KQkq - 0 1").unwrap();
+        p[FB..OW]
+            .iter_mut()
+            .for_each(|b| *b = 0.3 + 0.4 * rng.uniform());
+        let board =
+            Board::from_fen("r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R b KQkq - 0 1")
+                .unwrap();
         let s = decode(&ChessBoard::from_board(&board, 85, 2), 0.25);
         let mut g = vec![0f32; PARAMS];
         let mut acc = [0f32; 2 * H];
         backward(&p, &s, &mut g, &mut acc);
 
-        let checks = [FW + s.stm[3] as usize * H + 7, FW + s.ntm[5] as usize * H + 100, FB + 11, OW + 3, OW + H + 40, OB];
-        assert!(checks.iter().all(|&i| g[i] != 0.0), "a checked gradient is zero, so the test proves nothing");
+        let checks = [
+            FW + s.stm[3] as usize * H + 7,
+            FW + s.ntm[5] as usize * H + 100,
+            FB + 11,
+            OW + 3,
+            OW + H + 40,
+            OB,
+        ];
+        assert!(
+            checks.iter().all(|&i| g[i] != 0.0),
+            "a checked gradient is zero, so the test proves nothing"
+        );
         for i in checks {
             let eps = 1e-3f32;
             let mut q = p.clone();
@@ -409,7 +451,11 @@ mod tests {
             let down = loss_only(&q, &s);
             let numeric = (up - down) / (2.0 * eps);
             let tol = 1e-4 + 0.05 * numeric.abs().max(g[i].abs());
-            assert!((numeric - g[i]).abs() <= tol, "param {i}: analytic {} numeric {numeric}", g[i]);
+            assert!(
+                (numeric - g[i]).abs() <= tol,
+                "param {i}: analytic {} numeric {numeric}",
+                g[i]
+            );
         }
     }
 

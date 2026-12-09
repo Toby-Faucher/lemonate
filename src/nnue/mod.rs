@@ -30,7 +30,10 @@ pub const SCALE: i32 = 400;
 pub const NET_NAME: &str = "lemonate-1.nnue";
 static NET_BYTES: &[u8] = include_bytes!("../../nets/lemonate-1.nnue");
 const NET_SIZE: usize = 2 * (INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN + 1);
-const _: () = assert!(NET_BYTES.len() == NET_SIZE, "net file does not match the architecture");
+const _: () = assert!(
+    NET_BYTES.len() == NET_SIZE,
+    "net file does not match the architecture"
+);
 
 /// The quantised network. File layout (little-endian i16, in this order): feature weights
 /// `[INPUTS][HIDDEN]` x QA, feature bias `[HIDDEN]` x QA, output weights `[2 * HIDDEN]` x QB
@@ -49,22 +52,31 @@ impl Network {
         if bytes.len() != NET_SIZE {
             return None;
         }
-        let mut words = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b));
+        let mut words = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b));
         // SAFETY: Network is plain i16 arrays, for which all-zero bits are a valid value.
         let mut net: Box<Network> = unsafe { Box::new_zeroed().assume_init() };
         for row in net.feature_weights.iter_mut() {
             row.iter_mut().for_each(|w| *w = words.next().unwrap());
         }
-        net.feature_bias.iter_mut().for_each(|w| *w = words.next().unwrap());
-        net.output_weights.iter_mut().for_each(|w| *w = words.next().unwrap());
+        net.feature_bias
+            .iter_mut()
+            .for_each(|w| *w = words.next().unwrap());
+        net.output_weights
+            .iter_mut()
+            .for_each(|w| *w = words.next().unwrap());
         net.output_bias = words.next().unwrap();
         Some(net)
     }
 
     /// The embedded net.
     pub fn embedded() -> &'static Network {
-        static NET: LazyLock<Box<Network>> =
-            LazyLock::new(|| Network::from_bytes(NET_BYTES).expect("embedded net size checked at compile time"));
+        static NET: LazyLock<Box<Network>> = LazyLock::new(|| {
+            Network::from_bytes(NET_BYTES).expect("embedded net size checked at compile time")
+        });
         &NET
     }
 
@@ -77,11 +89,16 @@ impl Network {
 
     /// Accumulators computed from scratch, indexed by perspective colour.
     pub fn refresh(&self, board: &Board) -> Accumulator {
-        let mut acc = Accumulator { v: [self.feature_bias; 2] };
+        let mut acc = Accumulator {
+            v: [self.feature_bias; 2],
+        };
         for color in [Color::White, Color::Black] {
             for pt in PIECE_TYPES {
                 for sq in board.piece_bitboard(color, pt) {
-                    let piece = Piece { piece_type: pt, color };
+                    let piece = Piece {
+                        piece_type: pt,
+                        color,
+                    };
                     for persp in [Color::White, Color::Black] {
                         let row = &self.feature_weights[feature(persp, piece, sq)];
                         add_row(&mut acc.v[persp as usize], row);
@@ -111,7 +128,11 @@ const PIECE_TYPES: [PieceType; 6] = [
 #[inline(always)]
 fn feature(persp: Color, piece: Piece, sq: Square) -> usize {
     let theirs = usize::from(piece.color != persp);
-    let sq = if persp == Color::White { sq.index() } else { sq.index() ^ 56 };
+    let sq = if persp == Color::White {
+        sq.index()
+    } else {
+        sq.index() ^ 56
+    };
     theirs * 384 + piece.piece_type as usize * 64 + sq
 }
 
@@ -130,12 +151,19 @@ impl Accumulator {
 
 #[inline(always)]
 fn add_row(acc: &mut [i16; HIDDEN], row: &[i16; HIDDEN]) {
-    acc.iter_mut().zip(row).for_each(|(a, w)| *a = a.wrapping_add(*w));
+    acc.iter_mut()
+        .zip(row)
+        .for_each(|(a, w)| *a = a.wrapping_add(*w));
 }
 
 /// `dst = src + sum(adds) - sum(subs)`, row by row; written as one pass so it vectorises.
 #[inline(always)]
-fn apply(dst: &mut [i16; HIDDEN], src: &[i16; HIDDEN], adds: &[&[i16; HIDDEN]], subs: &[&[i16; HIDDEN]]) {
+fn apply(
+    dst: &mut [i16; HIDDEN],
+    src: &[i16; HIDDEN],
+    adds: &[&[i16; HIDDEN]],
+    subs: &[&[i16; HIDDEN]],
+) {
     match (adds, subs) {
         ([a], [s]) => {
             for i in 0..HIDDEN {
@@ -144,7 +172,10 @@ fn apply(dst: &mut [i16; HIDDEN], src: &[i16; HIDDEN], adds: &[&[i16; HIDDEN]], 
         }
         ([a], [s1, s2]) => {
             for i in 0..HIDDEN {
-                dst[i] = src[i].wrapping_add(a[i]).wrapping_sub(s1[i]).wrapping_sub(s2[i]);
+                dst[i] = src[i]
+                    .wrapping_add(a[i])
+                    .wrapping_sub(s1[i])
+                    .wrapping_sub(s2[i]);
             }
         }
         ([a1, a2], [s1, s2]) => {
@@ -160,7 +191,9 @@ fn apply(dst: &mut [i16; HIDDEN], src: &[i16; HIDDEN], adds: &[&[i16; HIDDEN]], 
             *dst = *src;
             adds.iter().for_each(|a| add_row(dst, a));
             for s in subs {
-                dst.iter_mut().zip(s.iter()).for_each(|(d, w)| *d = d.wrapping_sub(*w));
+                dst.iter_mut()
+                    .zip(s.iter())
+                    .for_each(|(d, w)| *d = d.wrapping_sub(*w));
             }
         }
     }
@@ -240,8 +273,18 @@ impl NnueStack {
     /// Room for `plies` moves above the root.
     pub fn new(plies: usize) -> Self {
         let net = Network::embedded();
-        let blank = Entry { acc: Accumulator { v: [[0; HIDDEN]; 2] }, mv: Move::NONE, fresh: false };
-        NnueStack { net, entries: vec![blank; plies + 1], top: 0 }
+        let blank = Entry {
+            acc: Accumulator {
+                v: [[0; HIDDEN]; 2],
+            },
+            mv: Move::NONE,
+            fresh: false,
+        };
+        NnueStack {
+            net,
+            entries: vec![blank; plies + 1],
+            top: 0,
+        }
     }
 
     /// Start a new line at `board`.
@@ -293,7 +336,10 @@ fn update(net: &Network, prev: &Accumulator, e: &mut Entry) {
     let mv = e.mv;
     let us = mv.piece.color;
     let moved_to = match mv.move_type {
-        MoveType::Promotion(pt) => Piece { piece_type: pt, color: us },
+        MoveType::Promotion(pt) => Piece {
+            piece_type: pt,
+            color: us,
+        },
         _ => mv.piece,
     };
     // (piece, square) pairs added and removed; at most two of each (castling, captures).
@@ -304,14 +350,20 @@ fn update(net: &Network, prev: &Accumulator, e: &mut Entry) {
         MoveType::Castle => {
             let rank = mv.to.rank();
             let (rook_from, rook_to) = if mv.to.file() == 6 { (7, 5) } else { (0, 3) };
-            let rook = Piece { piece_type: PieceType::Rook, color: us };
+            let rook = Piece {
+                piece_type: PieceType::Rook,
+                color: us,
+            };
             adds[1] = (rook, Square::from_coords(rook_to, rank));
             subs[1] = (rook, Square::from_coords(rook_from, rank));
             n_add = 2;
             n_sub = 2;
         }
         MoveType::EnPassant => {
-            let victim = Piece { piece_type: PieceType::Pawn, color: us.opposite() };
+            let victim = Piece {
+                piece_type: PieceType::Pawn,
+                color: us.opposite(),
+            };
             subs[1] = (victim, Square::from_coords(mv.to.file(), mv.from.rank()));
             n_sub = 2;
         }
@@ -341,13 +393,24 @@ mod tests {
     /// 10 knights, bishops or rooks and 9 queens (promotions). Greedy is exact for these
     /// per-type caps under one total cap.
     fn extreme_side_sum(net: &Network, persp: Color, side: Color, n: usize, sign: i32) -> i32 {
-        let piece = |pt| Piece { piece_type: pt, color: side };
+        let piece = |pt| Piece {
+            piece_type: pt,
+            color: side,
+        };
         let row = |pt, sq: usize| {
-            sign * i32::from(net.feature_weights[feature(persp, piece(pt), Square::from_index(sq))][n])
+            sign * i32::from(
+                net.feature_weights[feature(persp, piece(pt), Square::from_index(sq))][n],
+            )
         };
         let king = (0..64).map(|sq| row(PieceType::King, sq)).max().unwrap();
         let mut others: Vec<(i32, PieceType)> = Vec::new();
-        for pt in [PieceType::Pawn, PieceType::Knight, PieceType::Bishop, PieceType::Rook, PieceType::Queen] {
+        for pt in [
+            PieceType::Pawn,
+            PieceType::Knight,
+            PieceType::Bishop,
+            PieceType::Rook,
+            PieceType::Queen,
+        ] {
             let squares = if pt == PieceType::Pawn { 8..56 } else { 0..64 };
             others.extend(squares.map(|sq| (row(pt, sq), pt)).filter(|(v, _)| *v > 0));
         }
@@ -398,10 +461,26 @@ mod tests {
     #[test]
     fn output_layer_cannot_overflow() {
         let net = Network::embedded();
-        let max_w = net.output_weights.iter().map(|w| i32::from(*w).abs()).max().unwrap();
-        assert!(QA * max_w <= i32::from(i16::MAX), "QA * |w| = {} overflows i16", QA * max_w);
-        let worst: i64 = net.output_weights.iter().map(|w| i64::from(QA * QA) * i64::from(*w).abs()).sum();
-        assert!(worst <= i64::from(i32::MAX), "the output sum can reach {worst}");
+        let max_w = net
+            .output_weights
+            .iter()
+            .map(|w| i32::from(*w).abs())
+            .max()
+            .unwrap();
+        assert!(
+            QA * max_w <= i32::from(i16::MAX),
+            "QA * |w| = {} overflows i16",
+            QA * max_w
+        );
+        let worst: i64 = net
+            .output_weights
+            .iter()
+            .map(|w| i64::from(QA * QA) * i64::from(*w).abs())
+            .sum();
+        assert!(
+            worst <= i64::from(i32::MAX),
+            "the output sum can reach {worst}"
+        );
     }
 
     #[test]
@@ -425,7 +504,10 @@ mod tests {
                 "r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R w KQkq - 0 1",
                 "r1bqk2r/ppp1bppp/2n1pn2/3p4/3P4/2P2N2/PP1NBPPP/R1BQK2R b KQkq - 0 1",
             ),
-            ("8/5k2/8/3Pp3/8/8/2K5/8 w - - 0 1", "8/2k5/8/8/3pP3/8/5K2/8 b - - 0 1"),
+            (
+                "8/5k2/8/3Pp3/8/8/2K5/8 w - - 0 1",
+                "8/2k5/8/8/3pP3/8/5K2/8 b - - 0 1",
+            ),
         ];
         for (a, b) in pairs {
             let ea = net.evaluate(&Board::from_fen(a).unwrap());

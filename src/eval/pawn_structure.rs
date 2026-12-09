@@ -1,10 +1,10 @@
-use crate::bitboard::{Bitboard, FILE_A, FILE_H};
+use crate::Board;
 #[cfg(test)]
 use crate::bitboard::{ADJACENT_FILES, FILES, RANKS};
+use crate::bitboard::{Bitboard, FILE_A, FILE_H};
 use crate::types::Color;
 #[cfg(test)]
 use crate::types::Square;
-use crate::Board;
 
 use super::phase::GamePhase;
 
@@ -181,7 +181,12 @@ impl PawnStructureEval {
         enemy_pawns: Bitboard,
         color: Color,
     ) -> (i32, i32) {
-        self.evaluate_pawns_with_weights(our_pawns, enemy_pawns, color, &super::EvalWeights::DEFAULT)
+        self.evaluate_pawns_with_weights(
+            our_pawns,
+            enemy_pawns,
+            color,
+            &super::EvalWeights::DEFAULT,
+        )
     }
 
     fn evaluate_pawns_with_weights(
@@ -236,10 +241,8 @@ impl PawnStructureEval {
         let singleton = p & !((fill_north(p) << 8) | (fill_south(p) >> 8));
         let doubled = pawn_count - singleton.count_ones() as i32;
         let isolated = pawn_count - has_adjacent.count_ones() as i32;
-        let mut mg_score =
-            weights.doubled_pawn_mg * doubled + weights.isolated_pawn_mg * isolated;
-        let mut eg_score =
-            weights.doubled_pawn_eg * doubled + weights.isolated_pawn_eg * isolated;
+        let mut mg_score = weights.doubled_pawn_mg * doubled + weights.isolated_pawn_mg * isolated;
+        let mut eg_score = weights.doubled_pawn_eg * doubled + weights.isolated_pawn_eg * isolated;
 
         let n_connected = connected.count_ones() as i32;
         mg_score += weights.connected_pawn_mg * n_connected;
@@ -253,7 +256,11 @@ impl PawnStructureEval {
         while rest != 0 {
             let idx = rest.trailing_zeros() as usize;
             rest &= rest - 1;
-            let eval_rank = if color == Color::White { idx >> 3 } else { 7 - (idx >> 3) };
+            let eval_rank = if color == Color::White {
+                idx >> 3
+            } else {
+                7 - (idx >> 3)
+            };
             mg_score += weights.passed_pawn_mg[eval_rank];
             eg_score += weights.passed_pawn_eg[eval_rank];
         }
@@ -381,7 +388,12 @@ impl PawnTable {
         let slot = &mut self.entries[(key >> (64 - PAWN_TABLE_SIZE.trailing_zeros())) as usize];
         if slot.white != white.0 || slot.black != black.0 {
             let (mg, eg) = compute();
-            *slot = PawnEntry { white: white.0, black: black.0, mg, eg };
+            *slot = PawnEntry {
+                white: white.0,
+                black: black.0,
+                mg,
+                eg,
+            };
         }
         (slot.mg, slot.eg)
     }
@@ -396,8 +408,8 @@ impl Default for PawnTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Color, Square};
     use crate::Board;
+    use crate::types::{Color, Square};
 
     // ==================== Doubled Pawns Tests ====================
 
@@ -753,7 +765,11 @@ mod tests {
         let eval = PawnStructureEval::new();
         let score = eval.evaluate(&board);
 
-        assert_eq!(score, 0, "Symmetric position should evaluate to 0, got {}", score);
+        assert_eq!(
+            score, 0,
+            "Symmetric position should evaluate to 0, got {}",
+            score
+        );
     }
 
     #[test]
@@ -766,7 +782,11 @@ mod tests {
 
         // Single white passed pawn should give white advantage
         // e6 (rank 5, eval_rank 5): passed (+60 MG) + isolated (-15 MG) = +45 MG
-        assert!(score > 0, "White with passed pawn should have positive eval, got {}", score);
+        assert!(
+            score > 0,
+            "White with passed pawn should have positive eval, got {}",
+            score
+        );
     }
 
     #[test]
@@ -777,7 +797,11 @@ mod tests {
         let score = eval.evaluate(&board);
 
         // White should have negative score due to doubled pawns
-        assert!(score < 0, "White with doubled pawns should have negative eval, got {}", score);
+        assert!(
+            score < 0,
+            "White with doubled pawns should have negative eval, got {}",
+            score
+        );
     }
 
     #[test]
@@ -788,7 +812,11 @@ mod tests {
         let score = eval.evaluate(&board);
 
         // White should have positive score (black has weakness)
-        assert!(score > 0, "Black with isolated pawn should give white positive eval, got {}", score);
+        assert!(
+            score > 0,
+            "Black with isolated pawn should give white positive eval, got {}",
+            score
+        );
     }
 
     #[test]
@@ -799,7 +827,11 @@ mod tests {
         let score = eval.evaluate(&board);
 
         // Just verify it produces a reasonable score
-        assert!(score.abs() < 500, "Score should be reasonable, got {}", score);
+        assert!(
+            score.abs() < 500,
+            "Score should be reasonable, got {}",
+            score
+        );
     }
 
     // ==================== Edge Case Tests ====================
@@ -919,10 +951,8 @@ mod tests {
 
         // Explicit white-setup vs rank-flipped black-setup pair, evaluated
         // from their respective sides to move (edge a-file + 7th-rank pawn).
-        let white_board =
-            Board::from_fen_unchecked("8/4P3/8/2P5/8/1P6/P7/8 w - - 0 1").unwrap();
-        let black_board =
-            Board::from_fen_unchecked("8/p7/1p6/8/2p5/8/4p3/8 b - - 0 1").unwrap();
+        let white_board = Board::from_fen_unchecked("8/4P3/8/2P5/8/1P6/P7/8 w - - 0 1").unwrap();
+        let black_board = Board::from_fen_unchecked("8/p7/1p6/8/2p5/8/4p3/8 b - - 0 1").unwrap();
         let (w_mg, w_eg) = eval.evaluate_pawns(
             white_board.piece_bitboard(Color::White, crate::PieceType::Pawn),
             white_board.piece_bitboard(Color::Black, crate::PieceType::Pawn),
@@ -937,10 +967,7 @@ mod tests {
 
         // Full-evaluation mirror check: color-swapped, rank-flipped boards
         // must score exact opposites (same magnitude, flipped sign).
-        assert_eq!(
-            eval.evaluate(&white_board),
-            -eval.evaluate(&black_board)
-        );
+        assert_eq!(eval.evaluate(&white_board), -eval.evaluate(&black_board));
     }
 
     #[test]
@@ -998,8 +1025,16 @@ mod tests {
             let bp = board.piece_bitboard(Color::Black, crate::PieceType::Pawn);
             let expected = eval.terms(wp, bp, w);
             // Miss, then hit.
-            assert_eq!(table.terms(wp, bp, || eval.terms(wp, bp, w)), expected, "{fen}");
-            assert_eq!(table.terms(wp, bp, || unreachable!("must hit")), expected, "{fen}");
+            assert_eq!(
+                table.terms(wp, bp, || eval.terms(wp, bp, w)),
+                expected,
+                "{fen}"
+            );
+            assert_eq!(
+                table.terms(wp, bp, || unreachable!("must hit")),
+                expected,
+                "{fen}"
+            );
         }
     }
 
@@ -1025,7 +1060,11 @@ mod tests {
         let eval = PawnStructureEval::new();
         for (w, b, mg, eg) in CASES {
             assert_eq!(
-                eval.terms(Bitboard(w), Bitboard(b), &super::super::EvalWeights::DEFAULT),
+                eval.terms(
+                    Bitboard(w),
+                    Bitboard(b),
+                    &super::super::EvalWeights::DEFAULT
+                ),
                 (mg, eg),
                 "white={w:016x} black={b:016x}"
             );
@@ -1047,7 +1086,11 @@ mod tests {
             let sq = pawns.pop_lsb().unwrap();
             let file = sq.file() as usize;
             let rank = sq.rank() as usize;
-            let eval_rank = if color == Color::White { rank } else { 7 - rank };
+            let eval_rank = if color == Color::White {
+                rank
+            } else {
+                7 - rank
+            };
             if (our & FILES[file]).count_pieces() > 1 {
                 mg += w.doubled_pawn_mg;
                 eg += w.doubled_pawn_eg;

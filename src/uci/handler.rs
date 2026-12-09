@@ -9,19 +9,22 @@
 use crate::board::{Board, Move, MoveType};
 use crate::book::BookManager;
 use crate::search::{
-    parallel_search, InfoEvent, InfoSink, Ponder, SearchEngine, SearchLimits, SearchResult, SharedTT, MAX_DEPTH,
+    InfoEvent, InfoSink, MAX_DEPTH, Ponder, SearchEngine, SearchLimits, SearchResult, SharedTT,
+    parallel_search,
 };
 use crate::types::Color;
 
 use super::protocol::{
-    clamp_hash_mb, clamp_overhead_ms, format_bestmove, format_bound_info, format_currmove, format_final_info, format_info, format_uci_id, parse_command,
-    parse_uci_move, resolve_uci_move, StreamedInfo,
-    GoParams, UciCommand, HASH_DEFAULT_MB, MULTIPV_MAX, OVERHEAD_DEFAULT_MS,
+    GoParams, HASH_DEFAULT_MB, MULTIPV_MAX, OVERHEAD_DEFAULT_MS, StreamedInfo, UciCommand,
+    clamp_hash_mb, clamp_overhead_ms, format_bestmove, format_bound_info, format_currmove,
+    format_final_info, format_info, format_uci_id, parse_command, parse_uci_move, resolve_uci_move,
 };
 
 use std::io::{self, BufRead, Write};
 use std::sync::{
-    Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc,
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -57,7 +60,10 @@ fn run_bench(depth: u8, hash_mb: usize) -> (u64, u128) {
         let mut board = Board::from_fen(fen).expect("bench FEN is valid");
         board.enable_history();
         engine.new_game();
-        nodes += engine.search(&board, SearchLimits::depth(depth)).stats.total_nodes();
+        nodes += engine
+            .search(&board, SearchLimits::depth(depth))
+            .stats
+            .total_nodes();
     }
     (nodes, start.elapsed().as_millis())
 }
@@ -218,7 +224,9 @@ impl UciEngine {
                 match stdin.read_until(b'\n', &mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
+                        let line = String::from_utf8_lossy(&buf)
+                            .trim_end_matches(['\r', '\n'])
+                            .to_string();
                         if line_tx.send(line).is_err() {
                             break;
                         }
@@ -319,7 +327,12 @@ impl UciEngine {
             Poll::Done(worker) => {
                 self.join_worker();
                 self.engine = Some(worker.engine);
-                write_final_info(stdout, &worker.result, worker.elapsed_ms, worker.streamed.as_ref());
+                write_final_info(
+                    stdout,
+                    &worker.result,
+                    worker.elapsed_ms,
+                    worker.streamed.as_ref(),
+                );
                 self.write_bestmove(stdout, &worker.result);
             }
             Poll::Dead => {
@@ -362,7 +375,9 @@ impl UciEngine {
         // Tune build: the search constants are spin options too.
         #[cfg(feature = "tune")]
         if let Some(v) = value.as_deref().and_then(|v| v.trim().parse::<i32>().ok())
-            && crate::search::params::SPECS.iter().any(|s| s.name.eq_ignore_ascii_case(name))
+            && crate::search::params::SPECS
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(name))
         {
             // Never while a search runs: the LMR table would change under it.
             self.abort_search();
@@ -414,8 +429,11 @@ impl UciEngine {
                     let mut book = BookManager::new();
                     match book.load(path) {
                         Ok(()) if book.is_loaded() => self.book = book,
-                        Ok(()) => self.report_error(stdout, &format!("book '{}' has no entries", path)),
-                        Err(e) => self.report_error(stdout, &format!("cannot load book '{}': {}", path, e)),
+                        Ok(()) => {
+                            self.report_error(stdout, &format!("book '{}' has no entries", path))
+                        }
+                        Err(e) => self
+                            .report_error(stdout, &format!("cannot load book '{}': {}", path, e)),
                     }
                 }
             }
@@ -493,7 +511,10 @@ impl UciEngine {
                 None => {
                     self.report_error(
                         stdout,
-                        &format!("illegal or unparseable move '{}', position unchanged", move_str),
+                        &format!(
+                            "illegal or unparseable move '{}', position unchanged",
+                            move_str
+                        ),
                     );
                     return;
                 }
@@ -517,10 +538,9 @@ impl UciEngine {
             MoveType::Promotion(p) => Some(p),
             _ => None,
         };
-        self.board
-            .generate_legal_moves()
-            .into_iter()
-            .find(|m| m.from == wanted.from && m.to == wanted.to && promotion(m) == promotion(&wanted))
+        self.board.generate_legal_moves().into_iter().find(|m| {
+            m.from == wanted.from && m.to == wanted.to && promotion(m) == promotion(&wanted)
+        })
     }
 
     /// Report a recoverable protocol problem to the GUI.
@@ -544,7 +564,10 @@ impl UciEngine {
             Color::Black => (params.btime, params.binc),
         };
         if clock.is_none() && (inc.is_some() || params.movestogo.is_some()) {
-            self.report_error(stdout, "go: winc/binc/movestogo need the side to move's wtime/btime; ignored");
+            self.report_error(
+                stdout,
+                "go: winc/binc/movestogo need the side to move's wtime/btime; ignored",
+            );
         }
 
         // A book move needs no search. Analysis requests (infinite, ponder, fixed depth or
@@ -555,7 +578,8 @@ impl UciEngine {
             || params.nodes.is_some()
             || params.mate.is_some()
             || !params.searchmoves.is_empty();
-        if self.own_book && !analysis
+        if self.own_book
+            && !analysis
             && let Some(mv) = self.book_move()
         {
             let _ = writeln!(stdout, "info string book move");
@@ -593,7 +617,8 @@ impl UciEngine {
             let elapsed_ms = started.elapsed().as_millis();
             let line = match event {
                 InfoEvent::Iteration(result) => {
-                    *sink_streamed.lock().unwrap_or_else(|e| e.into_inner()) = Some(StreamedInfo::of(result));
+                    *sink_streamed.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(StreamedInfo::of(result));
                     format_info(result, elapsed_ms)
                 }
                 InfoEvent::Bound(result, bound) => format_bound_info(result, elapsed_ms, bound),
@@ -665,7 +690,11 @@ impl UciEngine {
             Err(e) => {
                 // Out of threads or memory: answer instead of aborting the process mid-game.
                 let _ = writeln!(stdout, "info string cannot start the search thread: {e}");
-                self.write_move(stdout, self.board.generate_legal_moves().first().copied(), &[]);
+                self.write_move(
+                    stdout,
+                    self.board.generate_legal_moves().first().copied(),
+                    &[],
+                );
                 return;
             }
         };
@@ -715,14 +744,21 @@ impl UciEngine {
     /// Handle "ponderhit": the opponent played the move we pondered on. The search goes on as
     /// a normal timed search from now; one that already finished answers at once.
     fn handle_ponderhit(&mut self, stdout: &mut io::Stdout) {
-        let Some(active) = &mut self.active else { return };
+        let Some(active) = &mut self.active else {
+            return;
+        };
         let Some(ponder) = &active.ponder else { return };
         ponder.hit();
         active.endless = false;
         if let Some(worker) = active.held.take() {
             self.join_worker();
             self.engine = Some(worker.engine);
-            write_final_info(stdout, &worker.result, worker.elapsed_ms, worker.streamed.as_ref());
+            write_final_info(
+                stdout,
+                &worker.result,
+                worker.elapsed_ms,
+                worker.streamed.as_ref(),
+            );
             self.write_bestmove(stdout, &worker.result);
         }
     }
@@ -811,7 +847,10 @@ mod tests {
             let mut board = Board::from_fen(fen).unwrap();
             board.enable_history();
             let mut engine = SearchEngine::with_hash_size(1);
-            fresh += engine.search(&board, SearchLimits::depth(depth)).stats.total_nodes();
+            fresh += engine
+                .search(&board, SearchLimits::depth(depth))
+                .stats
+                .total_nodes();
         }
         assert_eq!(run_bench(depth, 1).0, fresh);
     }

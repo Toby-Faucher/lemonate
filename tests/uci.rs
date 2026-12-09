@@ -26,7 +26,10 @@ fn run_until(script: &str, marker: &str, count: usize) -> Vec<String> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         use std::io::BufRead;
-        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
             if tx.send(line).is_err() {
                 break;
             }
@@ -80,13 +83,22 @@ fn depth_cap_does_not_remove_the_clock() {
     let started = Instant::now();
     let out = run("position startpos\ngo depth 60 wtime 200 btime 200\n", 1);
     assert!(bestmove(&out).is_some(), "no bestmove: {out:?}");
-    assert!(started.elapsed() < Duration::from_secs(10), "search ignored the clock");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "search ignored the clock"
+    );
 }
 
 #[test]
 fn a_command_that_replaces_a_search_still_gets_its_bestmove() {
-    let out = run("position startpos\ngo infinite\nposition startpos moves e2e4\n", 1);
-    assert!(bestmove(&out).is_some(), "the aborted go printed no bestmove: {out:?}");
+    let out = run(
+        "position startpos\ngo infinite\nposition startpos moves e2e4\n",
+        1,
+    );
+    assert!(
+        bestmove(&out).is_some(),
+        "the aborted go printed no bestmove: {out:?}"
+    );
 }
 
 #[test]
@@ -114,7 +126,10 @@ fn movetime_zero_returns_a_legal_move() {
 #[test]
 fn negative_clock_does_not_become_an_infinite_search() {
     let out = run("position startpos\ngo wtime -5 btime -5 winc -1\n", 1);
-    assert_ne!(bestmove(&out).expect("a flagged clock must still get an answer"), "0000");
+    assert_ne!(
+        bestmove(&out).expect("a flagged clock must still get an answer"),
+        "0000"
+    );
 }
 
 #[test]
@@ -131,13 +146,22 @@ fn illegal_move_keeps_previous_position_and_reports() {
     );
     let mv = bestmove(&out).expect("bestmove");
     let from_rank = mv.as_bytes()[1];
-    assert!(from_rank == b'7' || from_rank == b'8', "expected a Black move, got {mv}");
+    assert!(
+        from_rank == b'7' || from_rank == b'8',
+        "expected a Black move, got {mv}"
+    );
 }
 
 #[test]
 fn invalid_fen_keeps_previous_position_and_reports() {
-    let out = run("position startpos moves e2e4\nposition fen garbage\ngo depth 2\n", 1);
-    assert!(out.iter().any(|l| l.starts_with("info string error")), "{out:?}");
+    let out = run(
+        "position startpos moves e2e4\nposition fen garbage\ngo depth 2\n",
+        1,
+    );
+    assert!(
+        out.iter().any(|l| l.starts_with("info string error")),
+        "{out:?}"
+    );
     let from_rank = bestmove(&out).expect("bestmove").as_bytes()[1];
     assert!(from_rank == b'7' || from_rank == b'8');
 }
@@ -145,9 +169,18 @@ fn invalid_fen_keeps_previous_position_and_reports() {
 #[test]
 fn kingless_fen_is_rejected_and_previous_position_kept() {
     // Used to be accepted and answered with `bestmove 0000`.
-    for fen in ["8/8/8/8/8/8/8/8 w - - 0 1", "4k3/8/8/8/8/8/8/K3K3 w - - 0 1"] {
-        let out = run(&format!("position startpos moves e2e4\nposition fen {fen}\ngo depth 2\n"), 1);
-        assert!(out.iter().any(|l| l.starts_with("info string error")), "{fen}: {out:?}");
+    for fen in [
+        "8/8/8/8/8/8/8/8 w - - 0 1",
+        "4k3/8/8/8/8/8/8/K3K3 w - - 0 1",
+    ] {
+        let out = run(
+            &format!("position startpos moves e2e4\nposition fen {fen}\ngo depth 2\n"),
+            1,
+        );
+        assert!(
+            out.iter().any(|l| l.starts_with("info string error")),
+            "{fen}: {out:?}"
+        );
         let from_rank = bestmove(&out).expect("bestmove").as_bytes()[1];
         assert!(from_rank == b'7' || from_rank == b'8', "{fen}: {out:?}");
     }
@@ -155,21 +188,33 @@ fn kingless_fen_is_rejected_and_previous_position_kept() {
 
 #[test]
 fn five_field_fen_is_accepted() {
-    let out = run("position fen 4k3/8/8/8/8/8/4P3/4K3 w - - 0\ngo depth 2\n", 1);
-    assert!(!out.iter().any(|l| l.starts_with("info string error")), "{out:?}");
+    let out = run(
+        "position fen 4k3/8/8/8/8/8/4P3/4K3 w - - 0\ngo depth 2\n",
+        1,
+    );
+    assert!(
+        !out.iter().any(|l| l.starts_with("info string error")),
+        "{out:?}"
+    );
     assert_ne!(bestmove(&out).expect("bestmove"), "0000");
 }
 
 #[test]
 fn stalemated_root_reports_no_move() {
-    let out = run("position fen 7k/5Q2/6K1/8/8/8/8/8 b - - 0 1\ngo depth 3\n", 1);
+    let out = run(
+        "position fen 7k/5Q2/6K1/8/8/8/8/8 b - - 0 1\ngo depth 3\n",
+        1,
+    );
     assert_eq!(bestmove(&out), Some("0000"));
     assert!(out.iter().any(|l| l.contains("score cp 0")), "{out:?}");
 }
 
 #[test]
 fn checkmated_root_reports_mate_zero() {
-    let out = run("position fen 7k/6Q1/6K1/8/8/8/8/8 b - - 0 1\ngo depth 3\n", 1);
+    let out = run(
+        "position fen 7k/6Q1/6K1/8/8/8/8/8 b - - 0 1\ngo depth 3\n",
+        1,
+    );
     assert_eq!(bestmove(&out), Some("0000"));
     assert!(out.iter().any(|l| l.contains("score mate 0")), "{out:?}");
 }
@@ -177,7 +222,10 @@ fn checkmated_root_reports_mate_zero() {
 #[test]
 fn single_thread_default_does_not_need_a_shared_table() {
     // Threads 2 builds the shared table lazily and must still work end to end.
-    let out = run("setoption name Threads value 2\nposition startpos\ngo depth 4\n", 1);
+    let out = run(
+        "setoption name Threads value 2\nposition startpos\ngo depth 4\n",
+        1,
+    );
     assert_ne!(bestmove(&out).expect("bestmove"), "0000");
 }
 
@@ -189,7 +237,9 @@ fn threads_four_node_limit_then_a_second_go() {
     e.send("setoption name Threads value 4");
     e.send("position startpos");
     e.send("go nodes 20000");
-    let out = e.until("bestmove", Duration::from_secs(20)).expect("no bestmove");
+    let out = e
+        .until("bestmove", Duration::from_secs(20))
+        .expect("no bestmove");
     assert_ne!(bestmove(&out).expect("bestmove"), "0000", "{out:?}");
     let nodes: u64 = out
         .iter()
@@ -204,7 +254,9 @@ fn threads_four_node_limit_then_a_second_go() {
 
     e.send("position startpos moves e2e4 e7e5");
     e.send("go nodes 20000");
-    let out = e.until("bestmove", Duration::from_secs(20)).expect("second go unanswered");
+    let out = e
+        .until("bestmove", Duration::from_secs(20))
+        .expect("second go unanswered");
     assert_ne!(bestmove(&out).expect("bestmove"), "0000", "{out:?}");
 }
 
@@ -221,7 +273,8 @@ fn temp_book(name: &str, entries: &[(u64, u16, u16)]) -> String {
         bytes.extend_from_slice(&weight.to_be_bytes());
         bytes.extend_from_slice(&0u32.to_be_bytes());
     }
-    let path = std::env::temp_dir().join(format!("lemonate-test-{}-{}.bin", name, std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("lemonate-test-{}-{}.bin", name, std::process::id()));
     std::fs::write(&path, bytes).unwrap();
     path.to_string_lossy().into_owned()
 }
@@ -254,13 +307,18 @@ fn searched(lines: &[String]) -> bool {
 fn own_book_plays_a_book_move_without_searching() {
     let book = start_book("plays");
     let out = run(
-        &format!("setoption name BookFile value {book}\nsetoption name OwnBook value true\nposition startpos\ngo wtime 60000 btime 60000\n"),
+        &format!(
+            "setoption name BookFile value {book}\nsetoption name OwnBook value true\nposition startpos\ngo wtime 60000 btime 60000\n"
+        ),
         1,
     );
     let mv = bestmove(&out).expect("bestmove");
     assert!(mv == "e2e4" || mv == "d2d4", "not a book move: {mv}");
     assert!(out.iter().any(|l| l == "info string book move"), "{out:?}");
-    assert!(!searched(&out), "a book move must not start a search: {out:?}");
+    assert!(
+        !searched(&out),
+        "a book move must not start a search: {out:?}"
+    );
 }
 
 #[test]
@@ -272,7 +330,9 @@ fn own_book_is_off_by_default() {
     );
     assert!(searched(&out));
     let out = run(
-        &format!("setoption name BookFile value {book}\nposition startpos\ngo wtime 2000 btime 2000\n"),
+        &format!(
+            "setoption name BookFile value {book}\nposition startpos\ngo wtime 2000 btime 2000\n"
+        ),
         1,
     );
     assert!(searched(&out), "OwnBook was never enabled: {out:?}");
@@ -283,7 +343,9 @@ fn analysis_requests_bypass_the_book() {
     let book = start_book("analysis");
     for go in ["go depth 3", "go nodes 2000", "go infinite\nstop"] {
         let out = run(
-            &format!("setoption name BookFile value {book}\nsetoption name OwnBook value true\nposition startpos\n{go}\n"),
+            &format!(
+                "setoption name BookFile value {book}\nsetoption name OwnBook value true\nposition startpos\n{go}\n"
+            ),
             1,
         );
         assert!(searched(&out), "'{go}' must search, got {out:?}");
@@ -294,7 +356,9 @@ fn analysis_requests_bypass_the_book() {
 fn out_of_book_positions_fall_back_to_search() {
     let book = start_book("out");
     let out = run(
-        &format!("setoption name BookFile value {book}\nsetoption name OwnBook value true\nposition startpos moves e2e4 e7e5\ngo wtime 2000 btime 2000\n"),
+        &format!(
+            "setoption name BookFile value {book}\nsetoption name OwnBook value true\nposition startpos moves e2e4 e7e5\ngo wtime 2000 btime 2000\n"
+        ),
         1,
     );
     assert!(searched(&out), "{out:?}");
@@ -306,7 +370,9 @@ fn an_illegal_book_entry_is_ignored() {
     // a1a8 is not a legal first move; the engine must search instead of playing it.
     let book = temp_book("illegal", &[(start_key(), raw_move((0, 0), (0, 7)), 100)]);
     let out = run(
-        &format!("setoption name BookFile value {book}\nsetoption name OwnBook value true\nposition startpos\ngo wtime 2000 btime 2000\n"),
+        &format!(
+            "setoption name BookFile value {book}\nsetoption name OwnBook value true\nposition startpos\ngo wtime 2000 btime 2000\n"
+        ),
         1,
     );
     assert!(searched(&out), "{out:?}");
@@ -319,15 +385,26 @@ fn a_missing_book_file_is_reported_and_play_continues() {
         "setoption name BookFile value /nonexistent/book.bin\nsetoption name OwnBook value true\nposition startpos\ngo depth 2\n",
         1,
     );
-    assert!(out.iter().any(|l| l.starts_with("info string error")), "{out:?}");
+    assert!(
+        out.iter().any(|l| l.starts_with("info string error")),
+        "{out:?}"
+    );
     assert!(searched(&out));
 }
 
 #[test]
 fn the_book_options_are_advertised() {
     let out = run_until("uci\n", "uciok", 1);
-    assert!(out.iter().any(|l| l == "option name OwnBook type check default false"), "{out:?}");
-    assert!(out.iter().any(|l| l == "option name BookFile type string default <empty>"), "{out:?}");
+    assert!(
+        out.iter()
+            .any(|l| l == "option name OwnBook type check default false"),
+        "{out:?}"
+    );
+    assert!(
+        out.iter()
+            .any(|l| l == "option name BookFile type string default <empty>"),
+        "{out:?}"
+    );
 }
 
 // ---- Move Overhead, Clear Hash, streamed info ----
@@ -357,7 +434,10 @@ fn info_lines_stream_while_the_search_is_still_running() {
     let out = run_until("position startpos\ngo infinite\n", "info depth", 3);
     let depths = info_depths(&out);
     assert!(depths.len() >= 3, "{out:?}");
-    assert!(depths.windows(2).all(|w| w[0] <= w[1]), "depths should not go backwards: {depths:?}");
+    assert!(
+        depths.windows(2).all(|w| w[0] <= w[1]),
+        "depths should not go backwards: {depths:?}"
+    );
     assert!(!out.iter().any(|l| l.starts_with("bestmove")), "{out:?}");
 }
 
@@ -369,7 +449,9 @@ fn a_fixed_depth_search_reports_every_depth_and_the_hash_fill() {
         assert!(depths.contains(&d), "missing depth {d} in {depths:?}");
     }
     assert!(
-        out.iter().filter(|l| l.starts_with("info depth")).all(|l| info_field(l, "hashfull").is_some()),
+        out.iter()
+            .filter(|l| l.starts_with("info depth"))
+            .all(|l| info_field(l, "hashfull").is_some()),
         "{out:?}"
     );
 }
@@ -393,7 +475,11 @@ fn the_last_info_line_is_not_printed_twice() {
                 }
                 kept.join(" ")
             };
-            assert_ne!(strip(pair[0]), strip(pair[1]), "{go}: repeated info line in {out:?}");
+            assert_ne!(
+                strip(pair[0]),
+                strip(pair[1]),
+                "{go}: repeated info line in {out:?}"
+            );
         }
     }
 }
@@ -403,7 +489,10 @@ fn reported_nodes_include_quiescence_and_respect_go_nodes() {
     // At depth 1 from the start position the main search visits the root and its 20 children;
     // quiescence adds more. Before, `nodes` reported only the main search (1 at depth 1).
     let out = run("position startpos\ngo depth 1\n", 1);
-    let line = out.iter().find(|l| l.starts_with("info depth 1 ")).expect("depth 1 info");
+    let line = out
+        .iter()
+        .find(|l| l.starts_with("info depth 1 "))
+        .expect("depth 1 info");
     assert!(info_field(line, "nodes").unwrap() > 20, "{line}");
 
     let out = run("position startpos\ngo nodes 5000\n", 1);
@@ -414,7 +503,10 @@ fn reported_nodes_include_quiescence_and_respect_go_nodes() {
 
 #[test]
 fn a_huge_move_overhead_still_answers_with_a_move() {
-    let out = run("setoption name Move Overhead value 5000\nposition startpos\ngo movetime 200\n", 1);
+    let out = run(
+        "setoption name Move Overhead value 5000\nposition startpos\ngo movetime 200\n",
+        1,
+    );
     assert_ne!(bestmove(&out).expect("bestmove"), "0000");
 }
 
@@ -422,8 +514,14 @@ fn a_huge_move_overhead_still_answers_with_a_move() {
 fn move_overhead_is_taken_off_the_search_time() {
     // 300 ms of movetime with 250 ms reserved leaves about 50 ms; without the reserve the
     // search runs for most of the 300 ms.
-    let reserved = run("setoption name Move Overhead value 250\nposition startpos\ngo movetime 300\n", 1);
-    let free = run("setoption name Move Overhead value 0\nposition startpos\ngo movetime 300\n", 1);
+    let reserved = run(
+        "setoption name Move Overhead value 250\nposition startpos\ngo movetime 300\n",
+        1,
+    );
+    let free = run(
+        "setoption name Move Overhead value 0\nposition startpos\ngo movetime 300\n",
+        1,
+    );
     // The latest `time` of any info line. When the search stops inside an iteration, only the
     // final short `info nodes .. time ..` line carries the stop time; the `info depth` lines
     // end at the last finished iteration.
@@ -446,15 +544,26 @@ fn clear_hash_is_accepted_and_play_continues() {
         "position startpos\nsetoption name Clear Hash\nsetoption name Threads value 2\nsetoption name Clear Hash\ngo depth 4\n",
         1,
     );
-    assert!(!out.iter().any(|l| l.starts_with("info string error")), "{out:?}");
+    assert!(
+        !out.iter().any(|l| l.starts_with("info string error")),
+        "{out:?}"
+    );
     assert_ne!(bestmove(&out).expect("bestmove"), "0000");
 }
 
 #[test]
 fn the_new_options_are_advertised() {
     let out = run_until("uci\n", "uciok", 1);
-    assert!(out.iter().any(|l| l == "option name Move Overhead type spin default 10 min 0 max 5000"), "{out:?}");
-    assert!(out.iter().any(|l| l == "option name Clear Hash type button"), "{out:?}");
+    assert!(
+        out.iter()
+            .any(|l| l == "option name Move Overhead type spin default 10 min 0 max 5000"),
+        "{out:?}"
+    );
+    assert!(
+        out.iter()
+            .any(|l| l == "option name Clear Hash type button"),
+        "{out:?}"
+    );
 }
 
 /// Run the engine on `script` (raw bytes) and close stdin straight away, like a piped script.
@@ -475,15 +584,23 @@ fn run_piped(script: &[u8]) -> String {
 #[test]
 fn a_piped_search_still_reports_its_bestmove_at_eof() {
     let out = run_piped(b"position startpos\ngo depth 6\n");
-    assert!(out.lines().any(|l| l.starts_with("bestmove ")), "no bestmove in:\n{out}");
+    assert!(
+        out.lines().any(|l| l.starts_with("bestmove ")),
+        "no bestmove in:\n{out}"
+    );
 }
 
 #[test]
 fn a_line_that_is_not_utf8_does_not_end_the_engine() {
     // 0xE9 is Latin-1 'e-acute' and not valid UTF-8 on its own.
-    let out = run_piped(b"setoption name BookFile value /tmp/caf\xe9.bin\nisready\nposition startpos\ngo depth 4\n");
+    let out = run_piped(
+        b"setoption name BookFile value /tmp/caf\xe9.bin\nisready\nposition startpos\ngo depth 4\n",
+    );
     assert!(out.contains("readyok"), "engine quit early:\n{out}");
-    assert!(out.lines().any(|l| l.starts_with("bestmove ")), "no bestmove in:\n{out}");
+    assert!(
+        out.lines().any(|l| l.starts_with("bestmove ")),
+        "no bestmove in:\n{out}"
+    );
 }
 
 /// An engine driven line by line, for tests where timing between commands matters.
@@ -506,7 +623,10 @@ impl Engine {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             use std::io::BufRead;
-            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
                 if tx.send(line).is_err() {
                     break;
                 }
@@ -543,7 +663,8 @@ impl Engine {
     /// Everything printed before the engine answers `isready`: what it said up to now.
     fn drain(&mut self) -> Vec<String> {
         self.send("isready");
-        self.until("readyok", Duration::from_secs(5)).expect("no readyok")
+        self.until("readyok", Duration::from_secs(5))
+            .expect("no readyok")
     }
 }
 
@@ -564,19 +685,31 @@ fn info_word<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 #[test]
 fn multipv_reports_distinct_root_moves_per_depth() {
-    let out = run("setoption name MultiPV value 3\nposition startpos\ngo depth 6\n", 1);
+    let out = run(
+        "setoption name MultiPV value 3\nposition startpos\ngo depth 6\n",
+        1,
+    );
     for depth in 1..=6 {
         let lines: Vec<&String> = out
             .iter()
-            .filter(|l| l.starts_with("info depth ") && info_word(l, "depth") == Some(&depth.to_string()))
+            .filter(|l| {
+                l.starts_with("info depth ") && info_word(l, "depth") == Some(&depth.to_string())
+            })
             .collect();
-        let ranks: Vec<&str> = lines.iter().filter_map(|l| info_word(l, "multipv")).collect();
+        let ranks: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| info_word(l, "multipv"))
+            .collect();
         assert_eq!(ranks, ["1", "2", "3"], "depth {depth}: {lines:?}");
         let mut firsts: Vec<&str> = lines.iter().filter_map(|l| info_word(l, "pv")).collect();
         firsts.dedup();
         firsts.sort();
         firsts.dedup();
-        assert_eq!(firsts.len(), 3, "depth {depth}: root moves repeat: {lines:?}");
+        assert_eq!(
+            firsts.len(),
+            3,
+            "depth {depth}: root moves repeat: {lines:?}"
+        );
     }
     // `bestmove` is the first line's move.
     let last_first = out
@@ -594,9 +727,15 @@ fn multipv_above_the_legal_move_count_reports_every_move() {
         "setoption name MultiPV value 5\nposition fen k7/8/8/8/8/8/1r6/K6r w - - 0 1\ngo depth 3\n",
         1,
     );
-    let depth3: Vec<&String> = out.iter().filter(|l| info_word(l, "depth") == Some("3")).collect();
+    let depth3: Vec<&String> = out
+        .iter()
+        .filter(|l| info_word(l, "depth") == Some("3"))
+        .collect();
     assert!(!depth3.is_empty(), "{out:?}");
-    assert!(depth3.iter().all(|l| info_word(l, "multipv") == Some("1")), "{depth3:?}");
+    assert!(
+        depth3.iter().all(|l| info_word(l, "multipv") == Some("1")),
+        "{depth3:?}"
+    );
 }
 
 #[test]
@@ -624,16 +763,33 @@ fn ponder_waits_for_ponderhit_then_plays_on_the_clock() {
     // the search reports a full second spent, then check that no bestmove came.
     e.send("go ponder wtime 1000 btime 1000");
     let spent = e
-        .until_line(|l| info_field(l, "time").is_some_and(|t| t >= 1000), Duration::from_secs(20))
+        .until_line(
+            |l| info_field(l, "time").is_some_and(|t| t >= 1000),
+            Duration::from_secs(20),
+        )
         .expect("the ponder search ended or went quiet");
-    assert!(!spent.iter().any(|l| l.starts_with("bestmove")), "answered while pondering: {spent:?}");
-    assert!(!e.drain().iter().any(|l| l.starts_with("bestmove")), "answered while pondering");
+    assert!(
+        !spent.iter().any(|l| l.starts_with("bestmove")),
+        "answered while pondering: {spent:?}"
+    );
+    assert!(
+        !e.drain().iter().any(|l| l.starts_with("bestmove")),
+        "answered while pondering"
+    );
     let hit = Instant::now();
     e.send("ponderhit");
-    let out = e.until("bestmove", Duration::from_secs(5)).expect("no bestmove after ponderhit");
-    assert!(hit.elapsed() < Duration::from_secs(1), "the clock did not start at ponderhit");
+    let out = e
+        .until("bestmove", Duration::from_secs(5))
+        .expect("no bestmove after ponderhit");
+    assert!(
+        hit.elapsed() < Duration::from_secs(1),
+        "the clock did not start at ponderhit"
+    );
     let mv = bestmove(&out).unwrap();
-    assert!(matches!(mv.as_bytes()[1], b'7' | b'8'), "expected a Black move, got {mv}");
+    assert!(
+        matches!(mv.as_bytes()[1], b'7' | b'8'),
+        "expected a Black move, got {mv}"
+    );
 }
 
 #[test]
@@ -641,9 +797,12 @@ fn stop_ends_a_ponder_search_with_a_bestmove() {
     let mut e = Engine::start();
     e.send("position startpos");
     e.send("go ponder wtime 1000 btime 1000");
-    e.until("info depth", Duration::from_secs(5)).expect("the search did not start");
+    e.until("info depth", Duration::from_secs(5))
+        .expect("the search did not start");
     e.send("stop");
-    let out = e.until("bestmove", Duration::from_secs(2)).expect("no bestmove after stop");
+    let out = e
+        .until("bestmove", Duration::from_secs(2))
+        .expect("no bestmove after stop");
     assert_ne!(bestmove(&out), Some("0000"));
 }
 
@@ -653,27 +812,46 @@ fn a_ponder_search_that_finishes_early_waits_for_ponderhit() {
     e.send("position startpos");
     // Depth 2 finishes at once, but a ponder search must not answer before ponderhit.
     e.send("go ponder depth 2 wtime 1000 btime 1000");
-    let out = e.until("info depth 2", Duration::from_secs(5)).expect("depth 2 never finished");
+    let out = e
+        .until("info depth 2", Duration::from_secs(5))
+        .expect("depth 2 never finished");
     let mut out = [out, e.drain()].concat();
     // `readyok` can overtake the worker's result by a hair; a second round trip settles it.
     out.extend(e.drain());
-    assert!(!out.iter().any(|l| l.starts_with("bestmove")), "answered while pondering: {out:?}");
+    assert!(
+        !out.iter().any(|l| l.starts_with("bestmove")),
+        "answered while pondering: {out:?}"
+    );
     e.send("ponderhit");
-    let out = e.until("bestmove", Duration::from_secs(2)).expect("held result never came");
+    let out = e
+        .until("bestmove", Duration::from_secs(2))
+        .expect("held result never came");
     assert_ne!(bestmove(&out), Some("0000"));
 }
 
 #[test]
 fn multipv_and_ponder_are_advertised() {
     let out = run_until("uci\n", "uciok", 1);
-    assert!(out.iter().any(|l| l == "option name MultiPV type spin default 1 min 1 max 256"), "{out:?}");
-    assert!(out.iter().any(|l| l == "option name Ponder type check default false"), "{out:?}");
+    assert!(
+        out.iter()
+            .any(|l| l == "option name MultiPV type spin default 1 min 1 max 256"),
+        "{out:?}"
+    );
+    assert!(
+        out.iter()
+            .any(|l| l == "option name Ponder type check default false"),
+        "{out:?}"
+    );
 }
 
 #[test]
 fn a_keyword_after_a_valueless_keyword_still_applies() {
     let out = run("position startpos\ngo wtime depth 5\n", 1);
-    assert!(out.iter().any(|l| l == "info string error: go: wtime needs a value"), "{out:?}");
+    assert!(
+        out.iter()
+            .any(|l| l == "info string error: go: wtime needs a value"),
+        "{out:?}"
+    );
     assert_eq!(info_depths(&out).last(), Some(&5), "{out:?}");
     assert!(bestmove(&out).is_some());
 }
@@ -682,13 +860,24 @@ fn a_keyword_after_a_valueless_keyword_still_applies() {
 fn an_increment_without_a_clock_is_reported() {
     // Behaves like a bare `go` (searches until `stop`), but says why the increment did nothing.
     let out = run("position startpos\ngo winc 5000\nstop\n", 1);
-    assert!(out.iter().any(|l| l.starts_with("info string error: go: winc/binc/movestogo")), "{out:?}");
+    assert!(
+        out.iter()
+            .any(|l| l.starts_with("info string error: go: winc/binc/movestogo")),
+        "{out:?}"
+    );
     assert!(bestmove(&out).is_some());
 }
 
 #[test]
 fn movestogo_zero_still_plays_on_the_clock() {
-    let out = run("position startpos\ngo movestogo 0 wtime 1000 btime 1000\n", 1);
-    assert!(out.iter().any(|l| l == "info string error: go: movestogo 0 ignored"), "{out:?}");
+    let out = run(
+        "position startpos\ngo movestogo 0 wtime 1000 btime 1000\n",
+        1,
+    );
+    assert!(
+        out.iter()
+            .any(|l| l == "info string error: go: movestogo 0 ignored"),
+        "{out:?}"
+    );
     assert_ne!(bestmove(&out), Some("0000"));
 }

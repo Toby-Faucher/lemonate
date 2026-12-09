@@ -1,7 +1,7 @@
+use crate::Board;
 use crate::bitboard::Bitboard;
 use crate::magic::ATTACK_TABLE;
 use crate::types::{Color, PieceType};
-use crate::Board;
 
 use super::king_safety::AttackInfo;
 use super::phase::GamePhase;
@@ -15,14 +15,16 @@ pub const KNIGHT_MOBILITY_MG: [i32; 9] = [-62, -53, -12, -4, 3, 13, 22, 28, 33];
 pub const KNIGHT_MOBILITY_EG: [i32; 9] = [-81, -56, -30, -14, 8, 15, 23, 27, 33];
 
 // Bishops: max 13 squares on open board, long diagonal bonus.
-pub const BISHOP_MOBILITY_MG: [i32; 14] = [-48, -20, 16, 26, 38, 51, 55, 63, 63, 68, 81, 81, 91, 98];
-pub const BISHOP_MOBILITY_EG: [i32; 14] = [-59, -23, -3, 13, 24, 42, 54, 57, 65, 73, 78, 86, 88, 97];
+pub const BISHOP_MOBILITY_MG: [i32; 14] =
+    [-48, -20, 16, 26, 38, 51, 55, 63, 63, 68, 81, 81, 91, 98];
+pub const BISHOP_MOBILITY_EG: [i32; 14] =
+    [-59, -23, -3, 13, 24, 42, 54, 57, 65, 73, 78, 86, 88, 97];
 
 // Rooks: max 14 squares, more important in endgame.
-pub const ROOK_MOBILITY_MG: [i32; 15] =
-    [-60, -20, 2, 3, 3, 11, 22, 31, 40, 40, 41, 48, 57, 57, 62];
-pub const ROOK_MOBILITY_EG: [i32; 15] =
-    [-78, -17, 23, 39, 70, 99, 103, 121, 134, 139, 158, 164, 168, 169, 172];
+pub const ROOK_MOBILITY_MG: [i32; 15] = [-60, -20, 2, 3, 3, 11, 22, 31, 40, 40, 41, 48, 57, 57, 62];
+pub const ROOK_MOBILITY_EG: [i32; 15] = [
+    -78, -17, 23, 39, 70, 99, 103, 121, 134, 139, 158, 164, 168, 169, 172,
+];
 
 // Queens: max 27 squares, but lower bonus per square since queens are inherently mobile.
 pub const QUEEN_MOBILITY_MG: [i32; 28] = [
@@ -132,8 +134,10 @@ impl MobilityEval {
         weights: &super::EvalWeights,
     ) -> (i32, [AttackInfo; 2]) {
         let [mut white, mut black] = AttackInfo::pair(board);
-        let (w_mg, w_eg) = self.evaluate_color_with_weights(board, Color::White, weights, &mut white);
-        let (b_mg, b_eg) = self.evaluate_color_with_weights(board, Color::Black, weights, &mut black);
+        let (w_mg, w_eg) =
+            self.evaluate_color_with_weights(board, Color::White, weights, &mut white);
+        let (b_mg, b_eg) =
+            self.evaluate_color_with_weights(board, Color::Black, weights, &mut black);
 
         let mg_score = w_mg - b_mg;
         let eg_score = w_eg - b_eg;
@@ -259,22 +263,30 @@ impl MobilityEval {
         mg += knight_mg;
         eg += knight_eg;
 
-        let (bishop_mg, bishop_eg) =
-            self.evaluate_bishop_mobility_with_weights(board, color, friendly, blockers, weights, attacks);
+        let (bishop_mg, bishop_eg) = self.evaluate_bishop_mobility_with_weights(
+            board, color, friendly, blockers, weights, attacks,
+        );
         mg += bishop_mg;
         eg += bishop_eg;
-        if board.piece_bitboard(color, PieceType::Bishop).0.count_ones() >= 2 {
+        if board
+            .piece_bitboard(color, PieceType::Bishop)
+            .0
+            .count_ones()
+            >= 2
+        {
             mg += weights.bishop_pair_mg;
             eg += weights.bishop_pair_eg;
         }
 
-        let (rook_mg, rook_eg) =
-            self.evaluate_rook_mobility_with_weights(board, color, friendly, blockers, weights, attacks);
+        let (rook_mg, rook_eg) = self.evaluate_rook_mobility_with_weights(
+            board, color, friendly, blockers, weights, attacks,
+        );
         mg += rook_mg;
         eg += rook_eg;
 
-        let (queen_mg, queen_eg) =
-            self.evaluate_queen_mobility_with_weights(board, color, friendly, blockers, weights, attacks);
+        let (queen_mg, queen_eg) = self.evaluate_queen_mobility_with_weights(
+            board, color, friendly, blockers, weights, attacks,
+        );
         mg += queen_mg;
         eg += queen_eg;
 
@@ -428,10 +440,8 @@ mod tests {
     #[test]
     fn test_knight_in_center_more_mobile() {
         // Knight on e4 vs knight on a1.
-        let board_center =
-            Board::from_fen("8/8/8/8/4N3/8/8/4K2k w - - 0 1").unwrap();
-        let board_corner =
-            Board::from_fen("N7/8/8/8/8/8/8/4K2k w - - 0 1").unwrap();
+        let board_center = Board::from_fen("8/8/8/8/4N3/8/8/4K2k w - - 0 1").unwrap();
+        let board_corner = Board::from_fen("N7/8/8/8/8/8/8/4K2k w - - 0 1").unwrap();
 
         let eval = MobilityEval::new();
         let center_score = eval.evaluate(&board_center);
@@ -449,10 +459,8 @@ mod tests {
     #[test]
     fn test_bishop_on_open_diagonal() {
         // Bishop on open diagonal vs blocked bishop.
-        let board_open =
-            Board::from_fen("8/8/8/8/8/8/8/B3K2k w - - 0 1").unwrap();
-        let board_blocked =
-            Board::from_fen("8/8/8/8/8/8/1P6/B3K2k w - - 0 1").unwrap();
+        let board_open = Board::from_fen("8/8/8/8/8/8/8/B3K2k w - - 0 1").unwrap();
+        let board_blocked = Board::from_fen("8/8/8/8/8/8/1P6/B3K2k w - - 0 1").unwrap();
 
         let eval = MobilityEval::new();
         let open_score = eval.evaluate(&board_open);
@@ -470,10 +478,8 @@ mod tests {
     #[test]
     fn test_rook_on_open_file() {
         // Rook on open file vs blocked rook.
-        let board_open =
-            Board::from_fen("8/8/8/8/8/8/8/R3K2k w - - 0 1").unwrap();
-        let board_blocked =
-            Board::from_fen("8/8/8/8/8/8/P7/R3K2k w - - 0 1").unwrap();
+        let board_open = Board::from_fen("8/8/8/8/8/8/8/R3K2k w - - 0 1").unwrap();
+        let board_blocked = Board::from_fen("8/8/8/8/8/8/P7/R3K2k w - - 0 1").unwrap();
 
         let eval = MobilityEval::new();
         let open_score = eval.evaluate(&board_open);
@@ -506,10 +512,8 @@ mod tests {
     #[test]
     fn test_multiple_pieces_mobility() {
         // White has more mobile pieces.
-        let board = Board::from_fen(
-            "r1bqkbnr/pppppppp/8/8/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 1",
-        )
-        .unwrap();
+        let board = Board::from_fen("r1bqkbnr/pppppppp/8/8/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 1")
+            .unwrap();
         let eval = MobilityEval::new();
         let score = eval.evaluate(&board);
 
@@ -535,8 +539,7 @@ mod tests {
     #[test]
     fn test_trapped_pieces_penalty() {
         // White bishop trapped behind pawns.
-        let board =
-            Board::from_fen("8/8/8/8/8/8/PPP5/1B2K2k w - - 0 1").unwrap();
+        let board = Board::from_fen("8/8/8/8/8/8/PPP5/1B2K2k w - - 0 1").unwrap();
         let eval = MobilityEval::new();
         let score = eval.evaluate(&board);
 

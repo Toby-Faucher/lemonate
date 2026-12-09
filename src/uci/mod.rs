@@ -8,6 +8,6 @@ mod protocol;
 
 pub use handler::UciEngine;
 pub use protocol::{
-    format_bestmove, format_final_info, format_info, format_uci_id, move_to_uci, parse_command,
-    parse_uci_move, resolve_uci_move, GoParams, StreamedInfo, UciCommand,
+    GoParams, StreamedInfo, UciCommand, format_bestmove, format_final_info, format_info,
+    format_uci_id, move_to_uci, parse_command, parse_uci_move, resolve_uci_move,
 };

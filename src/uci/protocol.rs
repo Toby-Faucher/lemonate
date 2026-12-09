@@ -3,7 +3,7 @@
 //! Handles parsing UCI commands from stdin and formatting responses.
 
 use crate::board::{Board, Move, MoveType};
-use crate::search::{is_mate_score, mate_in, PvLine, ScoreBound, SearchResult};
+use crate::search::{PvLine, ScoreBound, SearchResult, is_mate_score, mate_in};
 
 /// Advertised `MultiPV` option range.
 pub const MULTIPV_MAX: usize = 256;
@@ -145,16 +145,21 @@ pub fn parse_command(line: &str) -> UciCommand {
 /// The value is cut from the original text, not rebuilt from tokens, so a path with repeated
 /// spaces, or one containing the word `value`, arrives as typed.
 fn parse_setoption(line: &str) -> UciCommand {
-    let rest = line.trim_start().strip_prefix("setoption").unwrap_or("").trim_start();
+    let rest = line
+        .trim_start()
+        .strip_prefix("setoption")
+        .unwrap_or("")
+        .trim_start();
     let body = match rest.strip_prefix("name") {
         Some(b) if b.is_empty() || b.starts_with(char::is_whitespace) => b,
         _ => return UciCommand::Unknown("setoption: missing 'name'".to_string()),
     };
 
     // The first whole-word `value` ends the name.
-    let split = body.split_whitespace().find(|t| *t == "value").map(|t| {
-        t.as_ptr() as usize - body.as_ptr() as usize
-    });
+    let split = body
+        .split_whitespace()
+        .find(|t| *t == "value")
+        .map(|t| t.as_ptr() as usize - body.as_ptr() as usize);
     let (name_text, value_text) = match split {
         Some(at) => (&body[..at], Some(body[at + "value".len()..].trim())),
         None => (body, None),
@@ -292,7 +297,10 @@ pub fn format_uci_id() -> String {
     output.push_str("option name Clear Hash type button\n");
     output.push_str("option name OwnBook type check default false\n");
     output.push_str("option name BookFile type string default <empty>\n");
-    output.push_str(&format!("option name MultiPV type spin default 1 min 1 max {}\n", MULTIPV_MAX));
+    output.push_str(&format!(
+        "option name MultiPV type spin default 1 min 1 max {}\n",
+        MULTIPV_MAX
+    ));
     output.push_str("option name Ponder type check default false\n");
     #[cfg(feature = "tune")]
     output.push_str(&crate::search::params::uci_options());
@@ -363,26 +371,55 @@ fn format_info_line(
 /// The `info` line for a root search that failed outside its aspiration window: the score
 /// carries `lowerbound` (fail high) or `upperbound` (fail low).
 pub fn format_bound_info(result: &SearchResult, elapsed_ms: u128, bound: ScoreBound) -> String {
-    format_info_line(result, elapsed_ms, result.depth, result.score, None, &result.pv, Some(bound))
+    format_info_line(
+        result,
+        elapsed_ms,
+        result.depth,
+        result.score,
+        None,
+        &result.pv,
+        Some(bound),
+    )
 }
 
 /// The `info` line naming the root move being searched.
 pub fn format_currmove(depth: u8, mv: &Move, number: usize) -> String {
-    format!("info depth {} currmove {} currmovenumber {}", depth, move_to_uci(mv), number)
+    format!(
+        "info depth {} currmove {} currmovenumber {}",
+        depth,
+        move_to_uci(mv),
+        number
+    )
 }
 
 /// Format the UCI `info` output for a search result: one line, or with `MultiPV` one line per
 /// root move (`multipv 1`, `multipv 2`, ...), joined by newlines.
 pub fn format_info(result: &SearchResult, elapsed_ms: u128) -> String {
     if result.lines.is_empty() {
-        return format_info_line(result, elapsed_ms, result.depth, result.score, None, &result.pv, None);
+        return format_info_line(
+            result,
+            elapsed_ms,
+            result.depth,
+            result.score,
+            None,
+            &result.pv,
+            None,
+        );
     }
     let mut out = String::new();
     for (i, l) in result.lines.iter().enumerate() {
         if i > 0 {
             out.push('\n');
         }
-        out.push_str(&format_info_line(result, elapsed_ms, l.depth, l.score, Some(i + 1), &l.pv, None));
+        out.push_str(&format_info_line(
+            result,
+            elapsed_ms,
+            l.depth,
+            l.score,
+            Some(i + 1),
+            &l.pv,
+            None,
+        ));
     }
     out
 }
@@ -579,14 +616,23 @@ pub fn resolve_uci_move(board: &mut Board, s: &str, scratch: &mut Vec<Move>) -> 
         (MoveType::Castle, None)
     } else if en_passant {
         // The captured pawn stands beside the origin, on the destination file.
-        (MoveType::EnPassant, board.piece_at(Square::from_coords(to.file(), from.rank())))
+        (
+            MoveType::EnPassant,
+            board.piece_at(Square::from_coords(to.file(), from.rank())),
+        )
     } else if let Some(captured) = board.piece_at(to) {
         (MoveType::Capture, Some(captured))
     } else {
         (MoveType::Normal, None)
     };
 
-    let mv = Move { from, to, move_type, piece, captured };
+    let mv = Move {
+        from,
+        to,
+        move_type,
+        piece,
+        captured,
+    };
     board.is_legal_generated(mv, scratch).then_some(mv)
 }
 
@@ -595,7 +641,11 @@ mod tests {
     use super::*;
 
     fn result_at(depth: u8, score: i32, nodes: u64, qnodes: u64) -> SearchResult {
-        let mut r = SearchResult { depth, score, ..SearchResult::default() };
+        let mut r = SearchResult {
+            depth,
+            score,
+            ..SearchResult::default()
+        };
         r.stats.nodes = nodes;
         r.stats.qnodes = qnodes;
         r
@@ -604,8 +654,15 @@ mod tests {
     #[test]
     fn bound_lines_put_the_bound_word_after_the_score() {
         let line = format_bound_info(&result_at(7, 35, 10, 0), 4000, ScoreBound::Lower);
-        assert!(line.starts_with("info depth 7 seldepth 0 score cp 35 lowerbound nodes 10 "), "{line}");
-        let mate = SearchResult { depth: 9, score: crate::search::MATE_SCORE - 5, ..SearchResult::default() };
+        assert!(
+            line.starts_with("info depth 7 seldepth 0 score cp 35 lowerbound nodes 10 "),
+            "{line}"
+        );
+        let mate = SearchResult {
+            depth: 9,
+            score: crate::search::MATE_SCORE - 5,
+            ..SearchResult::default()
+        };
         let line = format_bound_info(&mate, 4000, ScoreBound::Upper);
         assert!(line.contains(" score mate 3 upperbound nodes "), "{line}");
         // Normal lines carry no bound word.
@@ -617,7 +674,10 @@ mod tests {
     fn currmove_line_names_the_move_and_its_number() {
         let board = Board::starting_position();
         let mv = parse_uci_move("g1f3", &board.generate_legal_moves()).unwrap();
-        assert_eq!(format_currmove(12, &mv, 3), "info depth 12 currmove g1f3 currmovenumber 3");
+        assert_eq!(
+            format_currmove(12, &mv, 3),
+            "info depth 12 currmove g1f3 currmovenumber 3"
+        );
     }
 
     #[test]
@@ -645,7 +705,10 @@ mod tests {
     fn final_info_is_full_when_it_differs_or_nothing_was_streamed() {
         let r = result_at(8, 30, 100, 50);
         let older = StreamedInfo::of(&result_at(7, 25, 90, 40));
-        assert_eq!(format_final_info(&r, 40, Some(&older)), Some(format_info(&r, 40)));
+        assert_eq!(
+            format_final_info(&r, 40, Some(&older)),
+            Some(format_info(&r, 40))
+        );
         assert_eq!(format_final_info(&r, 40, None), Some(format_info(&r, 40)));
     }
 
@@ -669,14 +732,32 @@ mod tests {
     fn multipv_info_has_one_line_per_root_move() {
         let mut r = result_at(9, 40, 100, 0);
         r.lines = vec![
-            crate::search::PvLine { depth: 9, score: 40, pv: vec![] },
-            crate::search::PvLine { depth: 8, score: -15, pv: vec![] },
+            crate::search::PvLine {
+                depth: 9,
+                score: 40,
+                pv: vec![],
+            },
+            crate::search::PvLine {
+                depth: 8,
+                score: -15,
+                pv: vec![],
+            },
         ];
         let text = format_info(&r, 10);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2, "{text}");
-        assert!(lines[0].starts_with("info depth 9 ") && lines[0].contains(" score cp 40 ") && lines[0].ends_with(" multipv 1"), "{text}");
-        assert!(lines[1].starts_with("info depth 8 ") && lines[1].contains(" score cp -15 ") && lines[1].ends_with(" multipv 2"), "{text}");
+        assert!(
+            lines[0].starts_with("info depth 9 ")
+                && lines[0].contains(" score cp 40 ")
+                && lines[0].ends_with(" multipv 1"),
+            "{text}"
+        );
+        assert!(
+            lines[1].starts_with("info depth 8 ")
+                && lines[1].contains(" score cp -15 ")
+                && lines[1].ends_with(" multipv 2"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -719,13 +800,19 @@ mod tests {
     #[test]
     fn the_uci_reply_advertises_overhead_and_clear_hash() {
         let id = format_uci_id();
-        assert!(id.contains("option name Move Overhead type spin default 10 min 0 max 5000"), "{id}");
+        assert!(
+            id.contains("option name Move Overhead type spin default 10 min 0 max 5000"),
+            "{id}"
+        );
         assert!(id.contains("option name Clear Hash type button"), "{id}");
     }
 
     #[test]
     fn info_lines_carry_hashfull() {
-        let mut result = crate::search::SearchResult { depth: 5, ..Default::default() };
+        let mut result = crate::search::SearchResult {
+            depth: 5,
+            ..Default::default()
+        };
         result.stats.hashfull = 123;
         let line = format_info(&result, 50);
         assert!(line.contains(" hashfull 123 time 50"), "{line}");
@@ -778,7 +865,9 @@ mod tests {
 
     #[test]
     fn test_parse_position_fen() {
-        match parse_command("position fen rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1") {
+        match parse_command(
+            "position fen rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+        ) {
             UciCommand::Position { fen, moves } => {
                 assert_eq!(
                     fen,
@@ -806,7 +895,10 @@ mod tests {
         assert_eq!(p.movetime, None);
         assert_eq!(p.errors.len(), 1);
         let p = go("go wtime 1000 btime 900 winc 10 binc 10 movestogo 20 infinite");
-        assert_eq!((p.wtime, p.btime, p.winc, p.binc, p.movestogo), (Some(1000), Some(900), Some(10), Some(10), Some(20)));
+        assert_eq!(
+            (p.wtime, p.btime, p.winc, p.binc, p.movestogo),
+            (Some(1000), Some(900), Some(10), Some(10), Some(20))
+        );
         assert!(p.infinite && p.errors.is_empty());
     }
 
@@ -891,7 +983,10 @@ mod tests {
             }
             _ => panic!("Expected SetOption command"),
         }
-        assert!(matches!(parse_command("setoption nameless"), UciCommand::Unknown(_)));
+        assert!(matches!(
+            parse_command("setoption nameless"),
+            UciCommand::Unknown(_)
+        ));
     }
 
     #[test]
@@ -940,10 +1035,10 @@ mod tests {
         // move parse_uci_move finds in the legal list (or both None).
         let fens = [
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",          // castling both sides
+            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", // castling both sides
             "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1",
-            "4k3/8/8/3Pp3/8/8/8/4K3 w - e6 0 1",            // en passant d5e6
-            "1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1",             // promotions a7a8, a7b8
+            "4k3/8/8/3Pp3/8/8/8/4K3 w - e6 0 1", // en passant d5e6
+            "1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1",  // promotions a7a8, a7b8
             "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
         ];
         let squares: Vec<String> = (0..64u8)
@@ -975,7 +1070,10 @@ mod tests {
         let e4 = resolve_uci_move(&mut board, "E2E4", &mut scratch).unwrap();
         assert_eq!(move_to_uci(&e4), "e2e4");
         // Trusted whitespace around the move is accepted, as before.
-        assert_eq!(resolve_uci_move(&mut board, "  e2e4\t", &mut scratch), Some(e4));
+        assert_eq!(
+            resolve_uci_move(&mut board, "  e2e4\t", &mut scratch),
+            Some(e4)
+        );
         assert_eq!(resolve_uci_move(&mut board, "e2e", &mut scratch), None);
     }
 }

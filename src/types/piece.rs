@@ -1,4 +1,4 @@
-use crate::{types::color::Color, FenError};
+use crate::{FenError, types::color::Color};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PieceType {

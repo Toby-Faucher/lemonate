@@ -14,10 +14,10 @@
 use crate::board::{Board, Move, MoveType};
 use crate::types::{Piece, PieceType, Square};
 
-use super::large_buffer::LargeBuffer;
 use super::MATE_SCORE;
+use super::large_buffer::LargeBuffer;
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// Default table size in megabytes.
 pub const DEFAULT_TABLE_SIZE_MB: usize = 64;
@@ -64,7 +64,10 @@ fn prefetch_ptr<T>(p: &T) {
         // prefetch is only a hint: it never faults and never changes memory. `p` is a live
         // reference anyway.
         unsafe {
-            std::arch::x86_64::_mm_prefetch(p as *const T as *const i8, std::arch::x86_64::_MM_HINT_T0);
+            std::arch::x86_64::_mm_prefetch(
+                p as *const T as *const i8,
+                std::arch::x86_64::_MM_HINT_T0,
+            );
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -191,7 +194,10 @@ struct CompactEntry {
 impl CompactEntry {
     #[inline]
     fn load(&self) -> Packed {
-        Packed { hash: self.key ^ self.data, data: self.data }
+        Packed {
+            hash: self.key ^ self.data,
+            data: self.data,
+        }
     }
 
     #[inline]
@@ -299,7 +305,7 @@ impl TranspositionTable {
         let should_replace = existing.is_empty()
             || existing.hash != hash  // Different position (hash collision), must replace
             || existing.age() != current_age  // Old entry from previous search
-            || depth >= existing.depth();  // Same position, new search is at least as deep
+            || depth >= existing.depth(); // Same position, new search is at least as deep
 
         if should_replace {
             // Preserve best move from existing entry if we don't have one
@@ -310,7 +316,10 @@ impl TranspositionTable {
                 packed => packed,
             };
             let eval = existing.keep_eval(hash, eval);
-            slot.save(hash, pack_data(score, depth, entry_type, packed_move, current_age, eval));
+            slot.save(
+                hash,
+                pack_data(score, depth, entry_type, packed_move, current_age, eval),
+            );
         }
     }
 
@@ -327,9 +336,16 @@ impl TranspositionTable {
         let should_replace =
             existing.is_empty() || existing.age() != current_age || existing.depth() == 0;
         if should_replace {
-            let packed_move = if existing.hash == hash { existing.move_bits() } else { 0 };
+            let packed_move = if existing.hash == hash {
+                existing.move_bits()
+            } else {
+                0
+            };
             let eval = existing.keep_eval(hash, eval);
-            slot.save(hash, pack_data(score, 0, entry_type, packed_move, current_age, eval));
+            slot.save(
+                hash,
+                pack_data(score, 0, entry_type, packed_move, current_age, eval),
+            );
         }
     }
 
@@ -504,21 +520,32 @@ fn unpack_move(bits: u64, board: &Board) -> Option<Move> {
     let piece = board.piece_at(from)?;
     let mut captured = board.piece_at(to);
     let move_type = match piece.piece_type {
-        PieceType::Pawn if to.rank() == 0 || to.rank() == 7 => MoveType::Promotion(match bits >> 12 & 3 {
-            0 => PieceType::Knight,
-            1 => PieceType::Bishop,
-            2 => PieceType::Rook,
-            _ => PieceType::Queen,
-        }),
+        PieceType::Pawn if to.rank() == 0 || to.rank() == 7 => {
+            MoveType::Promotion(match bits >> 12 & 3 {
+                0 => PieceType::Knight,
+                1 => PieceType::Bishop,
+                2 => PieceType::Rook,
+                _ => PieceType::Queen,
+            })
+        }
         PieceType::Pawn if captured.is_none() && from.file() != to.file() => {
-            captured = Some(Piece { piece_type: PieceType::Pawn, color: piece.color.opposite() });
+            captured = Some(Piece {
+                piece_type: PieceType::Pawn,
+                color: piece.color.opposite(),
+            });
             MoveType::EnPassant
         }
         PieceType::King if from.file().abs_diff(to.file()) == 2 => MoveType::Castle,
         _ if captured.is_some() => MoveType::Capture,
         _ => MoveType::Normal,
     };
-    Some(Move { from, to, move_type, piece, captured })
+    Some(Move {
+        from,
+        to,
+        move_type,
+        piece,
+        captured,
+    })
 }
 
 #[inline]
@@ -549,9 +576,12 @@ fn pack_data(
     age: u8,
     eval: i16,
 ) -> u64 {
-    debug_assert!(score.abs() <= PACKED_SCORE_MAX, "TT score {score} out of range");
-    let score = score.clamp(-PACKED_SCORE_MAX, PACKED_SCORE_MAX) as u32 as u64
-        & ((1 << SCORE_BITS) - 1);
+    debug_assert!(
+        score.abs() <= PACKED_SCORE_MAX,
+        "TT score {score} out of range"
+    );
+    let score =
+        score.clamp(-PACKED_SCORE_MAX, PACKED_SCORE_MAX) as u32 as u64 & ((1 << SCORE_BITS) - 1);
     best_move << MOVE_SHIFT
         | pack_bound(entry_type) << BOUND_SHIFT
         | (depth as u64) << DEPTH_SHIFT
@@ -624,7 +654,10 @@ struct SharedEntry {
 
 impl SharedEntry {
     fn new() -> Self {
-        Self { key: AtomicU64::new(0), data: AtomicU64::new(0) }
+        Self {
+            key: AtomicU64::new(0),
+            data: AtomicU64::new(0),
+        }
     }
 
     /// Read the slot. The returned hash is `key ^ data`; after a torn read it matches no
@@ -633,7 +666,10 @@ impl SharedEntry {
     fn load(&self) -> Packed {
         let data = self.data.load(Ordering::Relaxed);
         let key = self.key.load(Ordering::Relaxed);
-        Packed { hash: key ^ data, data }
+        Packed {
+            hash: key ^ data,
+            data,
+        }
     }
 
     #[inline]
@@ -693,7 +729,9 @@ impl SharedTT {
     /// their loads.
     pub fn new_search(&self) {
         self.age
-            .update(Ordering::Relaxed, Ordering::Relaxed, |age| age.wrapping_add(1) & AGE_MASK);
+            .update(Ordering::Relaxed, Ordering::Relaxed, |age| {
+                age.wrapping_add(1) & AGE_MASK
+            });
     }
 
     /// Get the index for a given hash.
@@ -744,7 +782,10 @@ impl SharedTT {
                 packed => packed,
             };
             let eval = existing.keep_eval(hash, eval);
-            slot.save(hash, pack_data(score, depth, entry_type, best_move, current_age, eval));
+            slot.save(
+                hash,
+                pack_data(score, depth, entry_type, best_move, current_age, eval),
+            );
         }
     }
 
@@ -757,9 +798,16 @@ impl SharedTT {
         let should_replace =
             existing.is_empty() || existing.age() != current_age || existing.depth() == 0;
         if should_replace {
-            let best_move = if existing.hash == hash { existing.move_bits() } else { 0 };
+            let best_move = if existing.hash == hash {
+                existing.move_bits()
+            } else {
+                0
+            };
             let eval = existing.keep_eval(hash, eval);
-            slot.save(hash, pack_data(score, 0, entry_type, best_move, current_age, eval));
+            slot.save(
+                hash,
+                pack_data(score, 0, entry_type, best_move, current_age, eval),
+            );
         }
     }
 
@@ -898,7 +946,7 @@ mod tests {
         // This prevents shallow aspiration re-searches from overwriting deeper results.
         tt.store(hash, 200, 2, EntryType::Exact, None, None);
         assert_eq!(tt.probe(hash, &START).unwrap().score, 100); // Original score preserved
-        assert_eq!(tt.probe(hash, &START).unwrap().depth, 3);   // Original depth preserved
+        assert_eq!(tt.probe(hash, &START).unwrap().depth, 3); // Original depth preserved
 
         // Store at depth 5 - should replace (higher depth).
         tt.store(hash, 300, 5, EntryType::Exact, None, None);
@@ -946,7 +994,9 @@ mod tests {
 
         tt.store(deep, 100, 6, EntryType::Exact, None, None);
         tt.store_qs(other, 7, EntryType::Exact, None);
-        let kept = tt.probe(deep, &START).expect("deep entry must survive a quiescence store");
+        let kept = tt
+            .probe(deep, &START)
+            .expect("deep entry must survive a quiescence store");
         assert_eq!((kept.score, kept.depth), (100, 6));
         assert!(tt.probe(other, &START).is_none());
     }
@@ -1118,7 +1168,13 @@ mod tests {
             (0x123456789ABCDEF0u64, 100, 5, EntryType::Exact, Some(mv)),
             (0x123456789ABCDEF0u64, 200, 2, EntryType::Exact, None), // shallower: kept
             (0xFEDCBA9876543210u64, -50, 3, EntryType::LowerBound, None),
-            (0x0BADF00DDEADBEEFu64, 300, 8, EntryType::UpperBound, Some(mv)),
+            (
+                0x0BADF00DDEADBEEFu64,
+                300,
+                8,
+                EntryType::UpperBound,
+                Some(mv),
+            ),
         ];
         for (hash, score, depth, ty, bm) in stores {
             local.store(hash, score, depth, ty, bm, None);
@@ -1165,24 +1221,44 @@ mod tests {
         let shared = Arc::new(SharedTT::new(1));
         // Same two slots (low bits), distinct positions (high bits).
         let hash = |k: u64| (k + 1) << 40 | 0x5A00 | (k & 1);
-        let moves: Vec<Move> = START.generate_legal_moves().into_iter().take(VARIANTS as usize).collect();
-        let score = |k: u64, v: u64| (k as i32 * 1000 + v as i32) * if v.is_multiple_of(2) { 1 } else { -1 };
+        let moves: Vec<Move> = START
+            .generate_legal_moves()
+            .into_iter()
+            .take(VARIANTS as usize)
+            .collect();
+        let score = |k: u64, v: u64| {
+            (k as i32 * 1000 + v as i32) * if v.is_multiple_of(2) { 1 } else { -1 }
+        };
         let eval = |k: u64, v: u64| -(k as i32 * 100 + v as i32 * 7);
-        let bound = |v: u64| [EntryType::Exact, EntryType::LowerBound, EntryType::UpperBound][v as usize % 3];
+        let bound = |v: u64| {
+            [
+                EntryType::Exact,
+                EntryType::LowerBound,
+                EntryType::UpperBound,
+            ][v as usize % 3]
+        };
         let hits = Arc::new(AtomicUsize::new(0));
 
         let handles: Vec<_> = (0..threads)
             .map(|t| {
                 let (tt, hits, moves) = (Arc::clone(&shared), Arc::clone(&hits), moves.clone());
                 std::thread::spawn(move || {
-                    let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ ((t as u64 + 1) * 0x1234_5678_9ABC_DEF1);
+                    let mut rng =
+                        0x9E37_79B9_7F4A_7C15u64 ^ ((t as u64 + 1) * 0x1234_5678_9ABC_DEF1);
                     for _ in 0..iters {
                         let r = xorshift(&mut rng);
                         let k = r % POSITIONS;
                         if r >> 8 & 1 == 0 {
                             let v = (r >> 16) % VARIANTS;
                             let mv = Some(moves[v as usize]);
-                            tt.store(hash(k), score(k, v), v as u8, bound(v), mv, Some(eval(k, v)));
+                            tt.store(
+                                hash(k),
+                                score(k, v),
+                                v as u8,
+                                bound(v),
+                                mv,
+                                Some(eval(k, v)),
+                            );
                         } else if let Some(e) = tt.probe(hash(k), &START) {
                             let v = e.depth as u64;
                             assert!(v < VARIANTS, "depth {v} was never stored");
@@ -1202,7 +1278,10 @@ mod tests {
             h.join().expect("worker panicked");
         }
         // The test only means something if probes did hit.
-        assert!(hits.load(Ordering::Relaxed) > iters / 10, "too few hits: {hits:?}");
+        assert!(
+            hits.load(Ordering::Relaxed) > iters / 10,
+            "too few hits: {hits:?}"
+        );
     }
 
     #[test]
@@ -1254,16 +1333,44 @@ mod tests {
         let mv = make_test_move();
         let limit = super::super::INFINITY + super::super::MAX_DEPTH as i32;
         let mut h = 0x0123_4567_89AB_CDEFu64;
-        for score in [0, 1, -1, 100, -32_768, 32_767, MATE_SCORE - 3, -(MATE_SCORE - 3), limit, -limit] {
+        for score in [
+            0,
+            1,
+            -1,
+            100,
+            -32_768,
+            32_767,
+            MATE_SCORE - 3,
+            -(MATE_SCORE - 3),
+            limit,
+            -limit,
+        ] {
             for depth in [0u8, 1, 63, 128, 255] {
-                for ty in [EntryType::Exact, EntryType::LowerBound, EntryType::UpperBound] {
-                    for eval in [None, Some(0), Some(-1), Some(i16::MAX as i32), Some(i16::MIN as i32 + 1)] {
+                for ty in [
+                    EntryType::Exact,
+                    EntryType::LowerBound,
+                    EntryType::UpperBound,
+                ] {
+                    for eval in [
+                        None,
+                        Some(0),
+                        Some(-1),
+                        Some(i16::MAX as i32),
+                        Some(i16::MIN as i32 + 1),
+                    ] {
                         for best in [None, Some(mv)] {
                             h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
                             shared.store(h, score, depth, ty, best, eval);
                             let e = shared.probe(h, &START).expect("stored entry");
                             assert_eq!(
-                                (e.hash, e.score, e.depth, e.entry_type, e.best_move, e.static_eval()),
+                                (
+                                    e.hash,
+                                    e.score,
+                                    e.depth,
+                                    e.entry_type,
+                                    e.best_move,
+                                    e.static_eval()
+                                ),
                                 (h, score, depth, ty, best, eval)
                             );
                         }
@@ -1360,7 +1467,10 @@ mod tests {
     fn static_eval_is_stored_and_kept_for_the_same_position() {
         let mut tt = TranspositionTable::new(1);
         let shared = SharedTT::new(1);
-        let (h, other) = (0x1234_5678_9ABC_DEF0u64, 0x1234_5678_9ABC_DEF0u64 + (1 << 40));
+        let (h, other) = (
+            0x1234_5678_9ABC_DEF0u64,
+            0x1234_5678_9ABC_DEF0u64 + (1 << 40),
+        );
 
         tt.store(h, 10, 3, EntryType::Exact, None, Some(-57));
         shared.store(h, 10, 3, EntryType::Exact, None, Some(-57));
@@ -1387,6 +1497,9 @@ mod tests {
         tt.store(h, 0, 9, EntryType::Exact, None, Some(i16::MIN as i32));
         assert_eq!(tt.probe(h, &START).unwrap().static_eval(), None);
         tt.store(h, 0, 9, EntryType::Exact, None, Some(i16::MAX as i32));
-        assert_eq!(tt.probe(h, &START).unwrap().static_eval(), Some(i16::MAX as i32));
+        assert_eq!(
+            tt.probe(h, &START).unwrap().static_eval(),
+            Some(i16::MAX as i32)
+        );
     }
 }

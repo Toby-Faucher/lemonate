@@ -11,7 +11,16 @@ fn run(out: &Path, threads: &str) {
 
 fn run_with(out: &Path, threads: &str, extra: &[&str]) {
     let status = Command::new(env!("CARGO_BIN_EXE_datagen"))
-        .args(["--out", out.to_str().unwrap(), "--games", "6", "--chunk", "2", "--nodes", "400"])
+        .args([
+            "--out",
+            out.to_str().unwrap(),
+            "--games",
+            "6",
+            "--chunk",
+            "2",
+            "--nodes",
+            "400",
+        ])
         .args(["--threads", threads, "--seed", "7"])
         .args(extra)
         .status()
@@ -23,14 +32,20 @@ fn chunks(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
-        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&p).unwrap()))
+        .map(|p| {
+            (
+                p.file_name().unwrap().to_string_lossy().into_owned(),
+                std::fs::read(&p).unwrap(),
+            )
+        })
         .collect();
     files.sort();
     files
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lemonate-datagen-{}-{}", name, std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("lemonate-datagen-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -51,7 +66,11 @@ fn deterministic_and_resumable() {
     // A run limited to a chunk range (one machine of several) writes exactly those chunks.
     let c = scratch("c");
     run_with(&c, "2", &["--chunks", "1..3"]);
-    assert_eq!(chunks(&c), first[1..].to_vec(), "chunk range differs from the full run");
+    assert_eq!(
+        chunks(&c),
+        first[1..].to_vec(),
+        "chunk range differs from the full run"
+    );
     let _ = std::fs::remove_dir_all(&c);
 
     let bytes: Vec<u8> = first.iter().flat_map(|(_, d)| d.clone()).collect();

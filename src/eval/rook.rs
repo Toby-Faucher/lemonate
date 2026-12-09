@@ -20,7 +20,11 @@ pub const TEMPO: i32 = 10;
 fn side(board: &Board, color: Color) -> (i32, i32) {
     let ours = board.piece_bitboard(color, PieceType::Pawn);
     let theirs = board.piece_bitboard(color.opposite(), PieceType::Pawn);
-    let (seventh, back) = if color == Color::White { (RANK_7, RANK_8) } else { (RANK_2, RANK_1) };
+    let (seventh, back) = if color == Color::White {
+        (RANK_7, RANK_8)
+    } else {
+        (RANK_2, RANK_1)
+    };
     let enemy_king = board.piece_bitboard(color.opposite(), PieceType::King);
     let seventh_matters = !(theirs & seventh).is_empty() || !(enemy_king & back).is_empty();
     let (mut mg, mut eg) = (0, 0);

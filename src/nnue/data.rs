@@ -51,7 +51,13 @@ impl ChessBoard {
                 }
             }
         }
-        let mut out = ChessBoard { score, result, ksq, opp_ksq, ..Default::default() };
+        let mut out = ChessBoard {
+            score,
+            result,
+            ksq,
+            opp_ksq,
+            ..Default::default()
+        };
         let mut idx = 0;
         for (s, pc) in by_square.iter().enumerate() {
             if let Some(pc) = pc {
@@ -179,8 +185,16 @@ mod tests {
         for fen in FENS {
             let board = Board::from_fen(fen).unwrap();
             let white_score = 37;
-            let stm_score = if board.side_to_move() == Color::White { 37 } else { -37 };
-            let stm_result = if board.side_to_move() == Color::White { 2 } else { 0 };
+            let stm_score = if board.side_to_move() == Color::White {
+                37
+            } else {
+                -37
+            };
+            let stm_result = if board.side_to_move() == Color::White {
+                2
+            } else {
+                0
+            };
             let ours = ChessBoard::from_board(&board, stm_score, stm_result);
             assert_eq!(ours, reference(fen, white_score, 1.0), "{fen}");
         }
@@ -191,6 +205,9 @@ mod tests {
         let board = Board::from_fen(FENS[1]).unwrap();
         let cb = ChessBoard::from_board(&board, -123, 1);
         assert_eq!(ChessBoard::from_bytes(&cb.to_bytes()), cb);
-        assert_eq!(cb.pieces().count() as u32, board.all_pieces().count_pieces());
+        assert_eq!(
+            cb.pieces().count() as u32,
+            board.all_pieces().count_pieces()
+        );
     }
 }

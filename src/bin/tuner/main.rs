@@ -30,7 +30,10 @@ fn main() {
     let dataset_path = &positional[0];
     let max_sweeps: usize = positional
         .get(1)
-        .map(|s| s.parse().expect("max_sweeps must be a non-negative integer"))
+        .map(|s| {
+            s.parse()
+                .expect("max_sweeps must be a non-negative integer")
+        })
         .unwrap_or(50);
     let range = match only.as_deref() {
         None => 0..lemonate::WEIGHT_COUNT,
@@ -56,25 +59,36 @@ fn main() {
     eprintln!(
         "running coordinate descent on weights {range:?}, step {step} (max {max_sweeps} sweeps)..."
     );
-    let (tuned, final_error) =
-        coordinate_descent_range(&positions, &EvalWeights::DEFAULT, k, max_sweeps, range, step);
+    let (tuned, final_error) = coordinate_descent_range(
+        &positions,
+        &EvalWeights::DEFAULT,
+        k,
+        max_sweeps,
+        range,
+        step,
+    );
     eprintln!("final error: {final_error:.6}");
 
-    eprintln!("\n--- paste the following into pst.rs / pawn_structure.rs / king_safety.rs / mobility.rs ---\n");
+    eprintln!(
+        "\n--- paste the following into pst.rs / pawn_structure.rs / king_safety.rs / mobility.rs ---\n"
+    );
     print!("{}", format_weights(&tuned));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use optimizer::coordinate_descent;
     use dataset::LabeledPosition;
     use lemonate::Board;
+    use optimizer::coordinate_descent;
 
     #[test]
     fn pipeline_reduces_or_maintains_error_on_synthetic_dataset() {
         let fens_and_results = [
-            ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 0.5),
+            (
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                0.5,
+            ),
             (
                 "r1bqkbnr/pppppppp/8/8/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 1",
                 1.0,

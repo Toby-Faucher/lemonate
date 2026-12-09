@@ -22,8 +22,8 @@ mod polyglot_hash;
 
 pub use polyglot_hash::polyglot_hash;
 
-use crate::types::{Color, PieceType, Square};
 use crate::board::{Board, Move, MoveType};
+use crate::types::{Color, PieceType, Square};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -97,7 +97,9 @@ impl BookManager {
         if len % 16 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("size {len} is not a multiple of 16 bytes (truncated or not a Polyglot book)"),
+                format!(
+                    "size {len} is not a multiple of 16 bytes (truncated or not a Polyglot book)"
+                ),
             ));
         }
         // Read the file straight into the entries vec (one allocation, no
@@ -107,14 +109,23 @@ impl BookManager {
         let n = (len / 16) as usize;
         // Zero-filled first: a `&mut [u8]` over uninitialised memory is undefined behaviour,
         // whatever the reader does with it. The memset is cheap next to the read.
-        let mut entries = vec![BookEntry { key: 0, raw_move: 0, weight: 0, learn: 0 }; n];
+        let mut entries = vec![
+            BookEntry {
+                key: 0,
+                raw_move: 0,
+                weight: 0,
+                learn: 0
+            };
+            n
+        ];
         // SAFETY: the vec holds `n` initialised BookEntry values, `n * 16 == len` bytes, with
         // no padding (`#[repr(C)]`, 8+2+2+4 = 16 bytes, asserted below), and every bit pattern
         // is a valid BookEntry (all fields are integers), so viewing them as bytes and writing
         // any bytes into them is sound.
         const _: () = assert!(std::mem::size_of::<BookEntry>() == 16);
-        let bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(entries.as_mut_ptr() as *mut u8, len as usize) };
+        let bytes: &mut [u8] = unsafe {
+            std::slice::from_raw_parts_mut(entries.as_mut_ptr() as *mut u8, len as usize)
+        };
         file.read_exact(bytes)?;
         #[cfg(target_endian = "little")]
         for e in &mut entries {
@@ -236,11 +247,11 @@ fn decode_polyglot_move(raw: u16, board: &Board) -> Option<Move> {
         // Check if this looks like castling (king moving to rook square)
         let is_castling = match (board.side_to_move(), from_file, to_file) {
             // White castling: e1 to a1 (queenside) or e1 to h1 (kingside)
-            (Color::White, 4, 0) if from_rank == 0 => true,  // Queenside
-            (Color::White, 4, 7) if from_rank == 0 => true,  // Kingside
+            (Color::White, 4, 0) if from_rank == 0 => true, // Queenside
+            (Color::White, 4, 7) if from_rank == 0 => true, // Kingside
             // Black castling: e8 to a8 (queenside) or e8 to h8 (kingside)
-            (Color::Black, 4, 0) if from_rank == 7 => true,  // Queenside
-            (Color::Black, 4, 7) if from_rank == 7 => true,  // Kingside
+            (Color::Black, 4, 0) if from_rank == 7 => true, // Queenside
+            (Color::Black, 4, 7) if from_rank == 7 => true, // Kingside
             _ => false,
         };
 
@@ -350,7 +361,10 @@ mod tests {
     fn book_present() -> bool {
         let present = std::path::Path::new(TEST_BOOK_PATH).exists();
         if !present {
-            eprintln!("skipping: {} not found (git-ignored test data)", TEST_BOOK_PATH);
+            eprintln!(
+                "skipping: {} not found (git-ignored test data)",
+                TEST_BOOK_PATH
+            );
         }
         present
     }
@@ -381,10 +395,7 @@ mod tests {
 
         // The starting position should have multiple book moves
         assert!(!entries.is_empty(), "No book entries for starting position");
-        println!(
-            "Found {} book entries for starting position",
-            entries.len()
-        );
+        println!("Found {} book entries for starting position", entries.len());
 
         // Get all moves with weights
         let moves = manager.probe_all(&board);
@@ -436,7 +447,10 @@ mod tests {
 
         let board = Board::starting_position();
         let mv = manager.probe(&board);
-        assert!(mv.is_some(), "Should find a book move for starting position");
+        assert!(
+            mv.is_some(),
+            "Should find a book move for starting position"
+        );
 
         // When using Best selection, we should get the highest weight move
         let all_moves = manager.probe_all(&board);
@@ -458,8 +472,8 @@ mod tests {
 
         assert_eq!(mv.from.file(), 4); // e-file
         assert_eq!(mv.from.rank(), 1); // rank 2
-        assert_eq!(mv.to.file(), 4);   // e-file
-        assert_eq!(mv.to.rank(), 3);   // rank 4
+        assert_eq!(mv.to.file(), 4); // e-file
+        assert_eq!(mv.to.rank(), 3); // rank 4
         assert_eq!(mv.piece.piece_type, PieceType::Pawn);
     }
 
@@ -474,8 +488,8 @@ mod tests {
 
         assert_eq!(mv.from.file(), 3); // d-file
         assert_eq!(mv.from.rank(), 1); // rank 2
-        assert_eq!(mv.to.file(), 3);   // d-file
-        assert_eq!(mv.to.rank(), 3);   // rank 4
+        assert_eq!(mv.to.file(), 3); // d-file
+        assert_eq!(mv.to.rank(), 3); // rank 4
     }
 
     #[test]
@@ -536,14 +550,16 @@ mod tests {
         // plus filler keys either side so the hits are not at the edges.
         let mut entries = vec![
             (0x0000_0000_0000_0001u64, poly_move(0, 8), 7u16),
-            (start, poly_move(12, 28), 100), // e2e4
-            (start, poly_move(11, 27), 50),  // d2d4
-            (start, poly_move(6, 21), 30),   // g1f3
+            (start, poly_move(12, 28), 100),   // e2e4
+            (start, poly_move(11, 27), 50),    // d2d4
+            (start, poly_move(6, 21), 30),     // g1f3
             (after_e4, poly_move(52, 36), 80), // e7e5
             (0xFFFF_FFFF_FFFF_FFFFu64, poly_move(0, 8), 9),
         ];
-        let sorted_path = std::env::temp_dir().join(format!("lemonate-book-sorted-{}.bin", std::process::id()));
-        let shuffled_path = std::env::temp_dir().join(format!("lemonate-book-shuffled-{}.bin", std::process::id()));
+        let sorted_path =
+            std::env::temp_dir().join(format!("lemonate-book-sorted-{}.bin", std::process::id()));
+        let shuffled_path =
+            std::env::temp_dir().join(format!("lemonate-book-shuffled-{}.bin", std::process::id()));
         let mut shuffled = entries.clone();
         shuffled.reverse();
         entries.sort_by_key(|e| e.0);
@@ -558,13 +574,25 @@ mod tests {
             let at_start: Vec<(String, u16)> = m
                 .probe_all(&Board::starting_position())
                 .iter()
-                .map(|(mv, w)| (format!("{}{}", mv.from.to_algebraic(), mv.to.to_algebraic()), *w))
+                .map(|(mv, w)| {
+                    (
+                        format!("{}{}", mv.from.to_algebraic(), mv.to.to_algebraic()),
+                        *w,
+                    )
+                })
                 .collect();
-            let after = Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1").unwrap();
+            let after =
+                Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1")
+                    .unwrap();
             let after_e4_moves: Vec<(String, u16)> = m
                 .probe_all(&after)
                 .iter()
-                .map(|(mv, w)| (format!("{}{}", mv.from.to_algebraic(), mv.to.to_algebraic()), *w))
+                .map(|(mv, w)| {
+                    (
+                        format!("{}{}", mv.from.to_algebraic(), mv.to.to_algebraic()),
+                        *w,
+                    )
+                })
                 .collect();
             let best = m.probe(&Board::starting_position()).unwrap();
             let missing = Board::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
@@ -588,10 +616,13 @@ mod tests {
 
     #[test]
     fn test_load_rejects_truncated_book() {
-        let path = std::env::temp_dir().join(format!("lemonate-truncated-{}.bin", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("lemonate-truncated-{}.bin", std::process::id()));
         std::fs::write(&path, [0u8; 40]).unwrap();
         let mut manager = BookManager::new();
-        let err = manager.load(&path).expect_err("40 bytes is not a whole number of entries");
+        let err = manager
+            .load(&path)
+            .expect_err("40 bytes is not a whole number of entries");
         std::fs::remove_file(&path).ok();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!manager.is_loaded());

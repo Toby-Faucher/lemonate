@@ -1,6 +1,6 @@
-use crate::types::piece::PieceType;
-use crate::types::Color;
 use crate::Board;
+use crate::types::Color;
+use crate::types::piece::PieceType;
 
 pub struct Material {
     pub pawn: u16,
@@ -57,8 +57,12 @@ impl MaterialEvaluator {
             PieceType::Queen,
             PieceType::King,
         ] {
-            let white_count = board.piece_bitboard(Color::White, piece_type).count_pieces();
-            let black_count = board.piece_bitboard(Color::Black, piece_type).count_pieces();
+            let white_count = board
+                .piece_bitboard(Color::White, piece_type)
+                .count_pieces();
+            let black_count = board
+                .piece_bitboard(Color::Black, piece_type)
+                .count_pieces();
 
             let piece_value = self.material.value(piece_type) as i32;
             score += piece_value * white_count as i32;

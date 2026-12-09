@@ -1,6 +1,6 @@
+use super::zobrist::{zobrist_en_passant_hash, zobrist_side_to_move_hash};
 use crate::types::piece::PieceType;
 use crate::{Board, CastlingRights, Color, FenError, Piece, Square};
-use super::zobrist::{zobrist_en_passant_hash, zobrist_side_to_move_hash};
 impl Board {
     /// Parse a FEN (four to six fields) and check that the position is playable: one king per
     /// side, no pawns on the back ranks, and the side not to move not in check.
@@ -84,7 +84,8 @@ impl Board {
                 );
             // Like make_move, keep the square only when a pawn of the side to move can capture
             // onto it, so the hash matches the same position reached by moves.
-            let capturable = valid && board.pawn_beside(Square::from_index(behind), board.side_to_move);
+            let capturable =
+                valid && board.pawn_beside(Square::from_index(behind), board.side_to_move);
             if !capturable {
                 board.en_passant_square = None;
             }
@@ -122,7 +123,11 @@ impl Board {
         }
 
         let them = self.side_to_move.opposite();
-        let their_king = self.piece_bitboard(them, PieceType::King).into_iter().next().unwrap();
+        let their_king = self
+            .piece_bitboard(them, PieceType::King)
+            .into_iter()
+            .next()
+            .unwrap();
         if self.is_square_attacked(their_king, self.side_to_move) {
             return Err(FenError::OpponentInCheck);
         }
@@ -137,14 +142,44 @@ impl Board {
         };
         // Home squares: e1, h1, a1, e8, h8, a8.
         let (wk, bk) = (
-            has(self, Square::from_coords(4, 0), PieceType::King, Color::White),
-            has(self, Square::from_coords(4, 7), PieceType::King, Color::Black),
+            has(
+                self,
+                Square::from_coords(4, 0),
+                PieceType::King,
+                Color::White,
+            ),
+            has(
+                self,
+                Square::from_coords(4, 7),
+                PieceType::King,
+                Color::Black,
+            ),
         );
         let rights = [
-            (wk && has(self, Square::from_coords(7, 0), PieceType::Rook, Color::White)),
-            (wk && has(self, Square::from_coords(0, 0), PieceType::Rook, Color::White)),
-            (bk && has(self, Square::from_coords(7, 7), PieceType::Rook, Color::Black)),
-            (bk && has(self, Square::from_coords(0, 7), PieceType::Rook, Color::Black)),
+            (wk && has(
+                self,
+                Square::from_coords(7, 0),
+                PieceType::Rook,
+                Color::White,
+            )),
+            (wk && has(
+                self,
+                Square::from_coords(0, 0),
+                PieceType::Rook,
+                Color::White,
+            )),
+            (bk && has(
+                self,
+                Square::from_coords(7, 7),
+                PieceType::Rook,
+                Color::Black,
+            )),
+            (bk && has(
+                self,
+                Square::from_coords(0, 7),
+                PieceType::Rook,
+                Color::Black,
+            )),
         ];
         let cr = &mut self.castling_rights;
         cr.white_kingside &= rights[0];
@@ -183,9 +218,9 @@ impl Board {
                     return Err(FenError::InvalidPiecePlacement);
                 }
             }
-        if file != 8 {
-            return Err(FenError::InvalidPiecePlacement);
-        }
+            if file != 8 {
+                return Err(FenError::InvalidPiecePlacement);
+            }
         }
 
         Ok(())
@@ -198,9 +233,11 @@ mod tests {
 
     #[test]
     fn fen_without_move_counters_is_accepted() {
-        let board = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -").unwrap();
+        let board =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -").unwrap();
         assert_eq!(board.halfmove_clock(), 0);
-        let five = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 7").unwrap();
+        let five =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 7").unwrap();
         assert_eq!(five.halfmove_clock(), 7);
         assert_eq!(five.fullmove_number, 1);
         assert!(matches!(
@@ -220,11 +257,11 @@ mod tests {
     #[test]
     fn boards_without_exactly_one_king_per_side_are_rejected() {
         for fen in [
-            "8/8/8/8/8/8/8/8 w - - 0 1",           // no kings
-            "8/8/8/4k3/8/8/8/8 w - - 0 1",         // no white king
-            "4k3/8/8/8/8/8/8/8 b - - 0 1",         // no white king, black to move
-            "4k3/8/8/8/8/8/8/K3K3 w - - 0 1",      // two white kings
-            "k3k3/8/8/8/8/8/8/4K3 w - - 0 1",      // two black kings
+            "8/8/8/8/8/8/8/8 w - - 0 1",      // no kings
+            "8/8/8/4k3/8/8/8/8 w - - 0 1",    // no white king
+            "4k3/8/8/8/8/8/8/8 b - - 0 1",    // no white king, black to move
+            "4k3/8/8/8/8/8/8/K3K3 w - - 0 1", // two white kings
+            "k3k3/8/8/8/8/8/8/4K3 w - - 0 1", // two black kings
         ] {
             assert!(
                 matches!(Board::from_fen(fen), Err(FenError::InvalidKingCount)),
@@ -266,7 +303,9 @@ mod tests {
         // Only the h1 rook is home: only white kingside survives.
         let one = Board::from_fen("r3k3/8/8/8/8/8/8/4K2R w KQkq - 0 1").unwrap();
         let cr = one.castling_rights();
-        assert!(cr.white_kingside && !cr.white_queenside && !cr.black_kingside && cr.black_queenside);
+        assert!(
+            cr.white_kingside && !cr.white_queenside && !cr.black_kingside && cr.black_queenside
+        );
     }
 
     #[test]
@@ -277,16 +316,28 @@ mod tests {
         assert_eq!(bogus.position_hash, plain.position_hash);
         // Wrong rank for the side to move.
         let wrong_rank = Board::from_fen("4k3/8/8/8/3pP3/8/8/4K3 b - e6 0 1").unwrap();
-        assert_eq!(wrong_rank.position_hash, Board::from_fen("4k3/8/8/8/3pP3/8/8/4K3 b - - 0 1").unwrap().position_hash);
+        assert_eq!(
+            wrong_rank.position_hash,
+            Board::from_fen("4k3/8/8/8/3pP3/8/8/4K3 b - - 0 1")
+                .unwrap()
+                .position_hash
+        );
         // A genuine square survives.
         let real = Board::from_fen("4k3/8/8/8/3pP3/8/8/4K3 b - e3 0 1").unwrap();
-        assert_ne!(real.position_hash, Board::from_fen("4k3/8/8/8/3pP3/8/8/4K3 b - - 0 1").unwrap().position_hash);
+        assert_ne!(
+            real.position_hash,
+            Board::from_fen("4k3/8/8/8/3pP3/8/8/4K3 b - - 0 1")
+                .unwrap()
+                .position_hash
+        );
     }
 
     #[test]
     fn test_fen_hash_distinguishes_side_to_move() {
-        let w = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1").unwrap();
-        let b = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1").unwrap();
+        let w =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1").unwrap();
+        let b =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1").unwrap();
         assert_ne!(w.position_hash, b.position_hash);
     }
 
@@ -294,7 +345,8 @@ mod tests {
     fn test_fen_hash_distinguishes_castling_rights() {
         let full =
             Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1").unwrap();
-        let none = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1").unwrap();
+        let none =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1").unwrap();
         assert_ne!(full.position_hash, none.position_hash);
     }
 
@@ -302,7 +354,8 @@ mod tests {
     fn test_fen_hash_distinguishes_en_passant() {
         // Black's d4 pawn can take on e3, so the square is part of the position.
         let with_ep =
-            Board::from_fen("rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1").unwrap();
+            Board::from_fen("rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1")
+                .unwrap();
         let without_ep =
             Board::from_fen("rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1").unwrap();
         assert_ne!(with_ep.position_hash, without_ep.position_hash);

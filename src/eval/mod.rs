@@ -1,5 +1,5 @@
-use crate::types::Color;
 use crate::Board;
+use crate::types::Color;
 
 mod king_safety;
 mod material;
@@ -99,10 +99,10 @@ impl Evaluator {
         let pst = if packed_default {
             self.pst.evaluate_packed_default(board, phase)
         } else {
-            self.pst.evaluate_with_phase_and_weights(board, phase, weights)
+            self.pst
+                .evaluate_with_phase_and_weights(board, phase, weights)
         };
-        pst
-            + self.pawn_structure.taper(pawn_mg, pawn_eg, phase)
+        pst + self.pawn_structure.taper(pawn_mg, pawn_eg, phase)
             + self
                 .king_safety
                 .evaluate_with_attacks(board, phase, weights, &attacks)
@@ -152,7 +152,10 @@ mod tests {
     use crate::Board;
 
     const KNOWN_CASES: [(&str, i32); 4] = [
-        ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 0),
+        (
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            0,
+        ),
         (
             "r1bqkbnr/pppppppp/8/8/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 1",
             449,
@@ -169,7 +172,12 @@ mod tests {
         let evaluator = Evaluator::new();
         for (fen, expected) in KNOWN_CASES {
             let board = Board::from_fen(fen).unwrap();
-            assert_eq!(evaluator.evaluate(&board), expected + rook::TEMPO, "mismatch for {}", fen);
+            assert_eq!(
+                evaluator.evaluate(&board),
+                expected + rook::TEMPO,
+                "mismatch for {}",
+                fen
+            );
         }
     }
 
@@ -189,12 +197,12 @@ mod tests {
     fn drawn_material_evaluates_to_zero() {
         let evaluator = Evaluator::new();
         let drawn = [
-            "8/8/8/4k3/8/8/8/K7 w - - 0 1",         // K v K
-            "8/8/8/4k3/8/8/8/K6B w - - 0 1",        // K+B v K
-            "8/8/8/4k3/8/8/8/K6N b - - 0 1",        // K+N v K
-            "8/8/8/4k3/8/8/8/KNN5 w - - 0 1",       // K+N+N v K
-            "4k3/8/8/8/8/8/8/KB5b w - - 0 1",       // K+B v K+B, bishops on b1 and h1 (both light squares)
-            "4kb2/8/8/8/8/8/8/KB6 w - - 0 1",       // K+B v K+B, opposite colours, no pawns
+            "8/8/8/4k3/8/8/8/K7 w - - 0 1",   // K v K
+            "8/8/8/4k3/8/8/8/K6B w - - 0 1",  // K+B v K
+            "8/8/8/4k3/8/8/8/K6N b - - 0 1",  // K+N v K
+            "8/8/8/4k3/8/8/8/KNN5 w - - 0 1", // K+N+N v K
+            "4k3/8/8/8/8/8/8/KB5b w - - 0 1", // K+B v K+B, bishops on b1 and h1 (both light squares)
+            "4kb2/8/8/8/8/8/8/KB6 w - - 0 1", // K+B v K+B, opposite colours, no pawns
         ];
         for fen in drawn {
             let board = Board::from_fen(fen).unwrap();
@@ -206,15 +214,20 @@ mod tests {
     fn mating_material_is_not_scored_as_a_draw() {
         let evaluator = Evaluator::new();
         let winning = [
-            "8/8/8/4k3/8/8/8/K6R w - - 0 1",        // K+R v K
-            "4k3/8/8/8/8/8/P7/K7 w - - 0 1",        // K+P v K
-            "8/8/8/4k3/8/8/8/KBN5 w - - 0 1",       // K+B+N v K
-            "4k3/8/8/8/8/8/8/KN5n w - - 0 1",       // K+N v K+N: mate is possible
-            "4kb2/8/8/8/8/8/P7/KB6 w - - 0 1",      // opposite bishops WITH a pawn
+            "8/8/8/4k3/8/8/8/K6R w - - 0 1",   // K+R v K
+            "4k3/8/8/8/8/8/P7/K7 w - - 0 1",   // K+P v K
+            "8/8/8/4k3/8/8/8/KBN5 w - - 0 1",  // K+B+N v K
+            "4k3/8/8/8/8/8/8/KN5n w - - 0 1",  // K+N v K+N: mate is possible
+            "4kb2/8/8/8/8/8/P7/KB6 w - - 0 1", // opposite bishops WITH a pawn
         ];
         for fen in winning {
             let board = Board::from_fen(fen).unwrap();
-            assert_ne!(evaluator.evaluate(&board), 0, "should not be a draw: {}", fen);
+            assert_ne!(
+                evaluator.evaluate(&board),
+                0,
+                "should not be a draw: {}",
+                fen
+            );
         }
     }
 
@@ -255,7 +268,11 @@ mod tests {
                     .collect()
             })
             .collect();
-        let stm = if parts.next().unwrap() == "w" { "b" } else { "w" };
+        let stm = if parts.next().unwrap() == "w" {
+            "b"
+        } else {
+            "w"
+        };
         format!("{} {} - - 0 1", board.join("/"), stm)
     }
 
@@ -299,25 +316,69 @@ mod tests {
     fn bench_fen_scores_unchanged() {
         // (FEN, evaluate(), static_eval_white_pov())
         const CASES: [(&str, i32, i32); 14] = [
-            ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 10, 0),
-            ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", 85, 75),
+            (
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                10,
+                0,
+            ),
+            (
+                "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+                85,
+                75,
+            ),
             ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", 65, 55),
-            ("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", -145, -155),
-            ("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", -55, -65),
-            ("r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", 10, 0),
-            ("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4", -145, -155),
-            ("2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1", 176, 166),
+            (
+                "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+                -145,
+                -155,
+            ),
+            (
+                "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+                -55,
+                -65,
+            ),
+            (
+                "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+                10,
+                0,
+            ),
+            (
+                "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4",
+                -145,
+                -155,
+            ),
+            (
+                "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1",
+                176,
+                166,
+            ),
             ("8/8/4k3/8/2p5/8/B2K4/8 w - - 0 1", 166, 156),
             ("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1", 258, 248),
             ("8/5pk1/6p1/8/8/6P1/5PK1/3R4 w - - 0 1", 709, 699),
-            ("r2q1rk1/pp2ppbp/2np1np1/2pP4/4P1b1/2N1BN2/PPP1BPPP/R2Q1RK1 w - - 0 9", 54, 44),
-            ("3r2k1/pp3ppp/2p5/8/3P4/2P2N2/PP3PPP/6K1 b - - 0 1", 248, -238),
-            ("r1b2rk1/2q1bppp/p2p1n2/np2p3/3NP3/1BN1BP2/PPP3PP/R2Q1RK1 w - - 0 12", 355, 345),
+            (
+                "r2q1rk1/pp2ppbp/2np1np1/2pP4/4P1b1/2N1BN2/PPP1BPPP/R2Q1RK1 w - - 0 9",
+                54,
+                44,
+            ),
+            (
+                "3r2k1/pp3ppp/2p5/8/3P4/2P2N2/PP3PPP/6K1 b - - 0 1",
+                248,
+                -238,
+            ),
+            (
+                "r1b2rk1/2q1bppp/p2p1n2/np2p3/3NP3/1BN1BP2/PPP3PP/R2Q1RK1 w - - 0 12",
+                355,
+                345,
+            ),
         ];
         let evaluator = Evaluator::new();
         for (fen, expected_eval, expected_pov) in CASES {
             let board = Board::from_fen(fen).unwrap();
-            assert_eq!(evaluator.evaluate(&board), expected_eval, "evaluate mismatch for {fen}");
+            assert_eq!(
+                evaluator.evaluate(&board),
+                expected_eval,
+                "evaluate mismatch for {fen}"
+            );
             assert_eq!(
                 evaluator.static_eval_white_pov(&board, &EvalWeights::DEFAULT),
                 expected_pov,

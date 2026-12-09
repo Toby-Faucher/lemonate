@@ -2,9 +2,9 @@ use super::zobrist::{
     zobrist_castling_hash, zobrist_en_passant_hash, zobrist_piece_hash, zobrist_side_to_move_hash,
 };
 use super::{Board, Move, MoveType};
+use crate::Bitboard;
 use crate::types::castling::CastlingRights;
 use crate::types::{Color, Piece, PieceType, Square};
-use crate::Bitboard;
 
 /// Stores all reversible board state that needs to be saved before making a move
 #[derive(Clone, Copy, Debug)]
@@ -391,7 +391,10 @@ impl Board {
     /// being tracked. Used to seed repetition detection for a search.
     pub fn game_history_hashes(&self) -> Vec<u64> {
         match &self.move_history {
-            Some(history) => history.iter().map(|(_, state)| state.position_hash).collect(),
+            Some(history) => history
+                .iter()
+                .map(|(_, state)| state.position_hash)
+                .collect(),
             None => Vec::new(),
         }
     }
@@ -514,12 +517,16 @@ mod tests {
     fn double_push_beside_an_enemy_pawn_sets_en_passant() {
         // 1.e4 d5 2.e5 f5: the e5 pawn can take on f6.
         let board = play(START, &["e2e4", "d7d5", "e4e5", "f7f5"]);
-        let ep = board.en_passant_square().expect("f6 should be the en passant square");
+        let ep = board
+            .en_passant_square()
+            .expect("f6 should be the en passant square");
         assert_eq!((ep.file(), ep.rank()), (5, 5));
-        assert!(board
-            .generate_legal_moves()
-            .iter()
-            .any(|m| m.move_type == MoveType::EnPassant));
+        assert!(
+            board
+                .generate_legal_moves()
+                .iter()
+                .any(|m| m.move_type == MoveType::EnPassant)
+        );
         let no_ep = Board::from_fen("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq - 0 3");
         assert_ne!(board.position_hash(), no_ep.unwrap().position_hash());
     }
@@ -606,10 +613,7 @@ mod tests {
             for mv in moves {
                 let st = board.do_move(mv);
                 board.undo_move(mv, st);
-                board.assert_full_eq(
-                    &before,
-                    &format!("drift for {:?} in {}", mv, fen),
-                );
+                board.assert_full_eq(&before, &format!("drift for {:?} in {}", mv, fen));
             }
             board.assert_full_eq(&before, &format!("end {}", fen));
         }
@@ -640,8 +644,14 @@ mod tests {
                 let mut board = Board::from_fen(fen).unwrap();
                 board.enable_history();
                 let mut undo: Vec<(super::Move, BoardState)> = Vec::new();
-                let ctx = |board: &Board, ply: usize| format!("{fen} game {game} ply {ply}: {board:?}");
-                assert_eq!(board.position_hash, board.hash_from_scratch(), "{}", ctx(&board, 0));
+                let ctx =
+                    |board: &Board, ply: usize| format!("{fen} game {game} ply {ply}: {board:?}");
+                assert_eq!(
+                    board.position_hash,
+                    board.hash_from_scratch(),
+                    "{}",
+                    ctx(&board, 0)
+                );
                 for ply in 1..=120 {
                     let moves = board.generate_legal_moves();
                     if moves.is_empty() {
@@ -654,7 +664,12 @@ mod tests {
                         // A null move and back, when legal for the search (not in check).
                         3 if !board.is_in_check() => {
                             board.make_null_move();
-                            assert_eq!(board.position_hash, board.hash_from_scratch(), "null {}", ctx(&board, ply));
+                            assert_eq!(
+                                board.position_hash,
+                                board.hash_from_scratch(),
+                                "null {}",
+                                ctx(&board, ply)
+                            );
                             board.unmake_null_move();
                             continue;
                         }
@@ -664,22 +679,42 @@ mod tests {
                                 // make_move/unmake_move must not interleave with a do_move stack.
                                 while let Some((m, st)) = undo.pop() {
                                     board.undo_move(m, st);
-                                    assert_eq!(board.position_hash, board.hash_from_scratch(), "undo {}", ctx(&board, ply));
+                                    assert_eq!(
+                                        board.position_hash,
+                                        board.hash_from_scratch(),
+                                        "undo {}",
+                                        ctx(&board, ply)
+                                    );
                                 }
                                 continue;
                             }
                             assert!(board.make_move(mv));
                             if walk_next(&mut rng).is_multiple_of(4) {
-                                assert_eq!(board.position_hash, board.hash_from_scratch(), "make {}", ctx(&board, ply));
+                                assert_eq!(
+                                    board.position_hash,
+                                    board.hash_from_scratch(),
+                                    "make {}",
+                                    ctx(&board, ply)
+                                );
                                 assert!(board.unmake_move());
                             }
                         }
                     }
-                    assert_eq!(board.position_hash, board.hash_from_scratch(), "{}", ctx(&board, ply));
+                    assert_eq!(
+                        board.position_hash,
+                        board.hash_from_scratch(),
+                        "{}",
+                        ctx(&board, ply)
+                    );
                 }
                 while let Some((m, st)) = undo.pop() {
                     board.undo_move(m, st);
-                    assert_eq!(board.position_hash, board.hash_from_scratch(), "unwind {}", ctx(&board, 0));
+                    assert_eq!(
+                        board.position_hash,
+                        board.hash_from_scratch(),
+                        "unwind {}",
+                        ctx(&board, 0)
+                    );
                 }
             }
         }

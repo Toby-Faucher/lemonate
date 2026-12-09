@@ -92,7 +92,10 @@ fn castling_rights_lost_by_captures_and_checks() {
         "r3k2r/1b4bq/8/8/8/8/7B/R3K2R w KQkq - 0 1",
         &[26, 1_141, 27_826, 1_274_206],
     );
-    check("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", &[26, 568, 13_744, 314_346]);
+    check(
+        "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+        &[26, 568, 13_744, 314_346],
+    );
 }
 
 #[test]
@@ -100,9 +103,11 @@ fn en_passant_that_exposes_the_king() {
     // Capturing en passant removes two pawns from a rank at once; both positions have a
     // capture that is pseudo-legal but leaves the king in check.
     check("8/8/8/8/k2Pp2Q/8/8/3K4 b - d3 0 1", &[6, 136, 863, 20_471]);
-    check("8/8/1k6/2b5/2pP4/8/5K2/8 b - d3 0 1", &[15, 126, 1_928, 13_931]);
+    check(
+        "8/8/1k6/2b5/2pP4/8/5K2/8 b - d3 0 1",
+        &[15, 126, 1_928, 13_931],
+    );
 }
-
 
 // Deeper counts, behind the `slow-tests` feature so the main test run stays fast (about 10 s
 // together in release mode on bawn; CI runs them in their own job). Run them with
@@ -118,7 +123,11 @@ fn check_depth(fen: &str, depth: u8, want: u64) {
 #[test]
 #[cfg(feature = "slow-tests")]
 fn deep_startpos() {
-    check_depth("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 6, 119_060_324);
+    check_depth(
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        6,
+        119_060_324,
+    );
 }
 
 #[test]
@@ -140,13 +149,21 @@ fn deep_position3() {
 #[test]
 #[cfg(feature = "slow-tests")]
 fn deep_position4() {
-    check_depth("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", 5, 15_833_292);
+    check_depth(
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        5,
+        15_833_292,
+    );
 }
 
 #[test]
 #[cfg(feature = "slow-tests")]
 fn deep_position5() {
-    check_depth("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", 5, 89_941_194);
+    check_depth(
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        5,
+        89_941_194,
+    );
 }
 
 #[test]

@@ -1,6 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use lemonate::board::Move;
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use lemonate::Board;
+use lemonate::board::Move;
 
 /// `buffers[depth]` is the scratch move list for nodes at that remaining
 /// depth, reused across the whole run: no allocation per node.
@@ -31,8 +31,7 @@ fn bench_perft(c: &mut Criterion) {
 
     c.bench_function("perft depth 4", |b| {
         b.iter(|| {
-            let mut buffers: Vec<Vec<Move>> =
-                (0..=4).map(|_| Vec::with_capacity(256)).collect();
+            let mut buffers: Vec<Vec<Move>> = (0..=4).map(|_| Vec::with_capacity(256)).collect();
             perft(black_box(&mut board), black_box(4), &mut buffers)
         })
     });
