@@ -589,7 +589,8 @@ impl Features {
                     }
                 }
                 if board.piece_bitboard(*color, lemonate::PieceType::Bishop).count_pieces() >= 2 {
-                    mobility_counts[132] += sign;
+                    mobility_counts[132] += sign; // bishop_pair_mg
+                    mobility_counts[133] += sign; // bishop_pair_eg
                 }
             }
 
@@ -1337,5 +1338,87 @@ mod tests {
             hash = hash.wrapping_mul(0x100_0000_01b3);
         }
         assert_eq!(hash, 0xfd6e_30bb_9246_c8f8, "golden tuned weights changed (k={k})");
+    }
+
+    /// Only White has the bishop pair and doubled pawns: in the pool these all cancel out or
+    /// are missing.
+    fn imbalanced_position() -> LabeledPosition {
+        LabeledPosition {
+            board: Board::from_fen("4k3/8/8/8/8/2P5/2P5/2B1KB2 w - - 0 1").unwrap(),
+            result: 0.5,
+        }
+    }
+
+    #[test]
+    fn incremental_steps_track_evaluator_for_every_weight() {
+        // `Features::build` folds whatever it does not model into a per-position constant
+        // fixed at the build weights, so checking evals at build time proves nothing. Instead
+        // step every weight in turn through trial/apply and compare each position's eval with
+        // the evaluator at the stepped weights: a feature that is missing or has the wrong
+        // coefficient shows up as a mismatch.
+        let mut positions = pool_positions();
+        positions.push(imbalanced_position());
+        let evaluator = Evaluator::new();
+        let mut state = 0x0bad_5eed_1234_5678u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as i32
+        };
+        let k = 1.3;
+        let mut linear_scratch = Vec::new();
+        let mut attack_scratch = Vec::new();
+        for round in 0..3 {
+            let mut params: Vec<i32> = if round == 0 {
+                EvalWeights::DEFAULT.to_vec()
+            } else {
+                (0..lemonate::WEIGHT_COUNT)
+                    .map(|i| {
+                        let span = if i < 768 { 501 } else if i < 934 { 161 } else { 241 };
+                        next().rem_euclid(span) - span / 2
+                    })
+                    .collect()
+            };
+            let mut features = Features::build(&positions, &EvalWeights::from_vec(&params));
+            features.refresh_contrib(k);
+            for i in 0..lemonate::WEIGHT_COUNT {
+                let delta = next().rem_euclid(15) - 7;
+                if i < LINEAR_WEIGHTS {
+                    trial_linear(&mut features, i, delta, k, &mut linear_scratch);
+                    apply_linear(&mut features, component_of(i), &linear_scratch);
+                } else {
+                    trial_attack(&mut features, i - LINEAR_WEIGHTS, delta, k, &mut attack_scratch);
+                    apply_attack(&mut features, &attack_scratch);
+                }
+                params[i] += delta;
+                let weights = EvalWeights::from_vec(&params);
+                for (p, pos) in positions.iter().enumerate() {
+                    let direct = evaluator.static_eval_white_pov(&pos.board, &weights);
+                    assert_eq!(
+                        features.eval[p], direct,
+                        "round {round}, after stepping weight {i} by {delta}: position {p}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_weight_has_a_feature_in_the_pool() {
+        // The step test above only checks weights that some pool position uses; make sure the
+        // pool covers the feature classes (one weight per class is enough).
+        let mut positions = pool_positions();
+        positions.push(imbalanced_position());
+        let features = Features::build(&positions, &EvalWeights::DEFAULT);
+        // Doubled pawns, a pawn-shield term, each piece's mobility table, the bishop pair.
+        let classes = [768..770, 792..794, 800..818, 818..846, 846..876, 876..932, 932..933, 933..934];
+        for range in classes {
+            assert!(
+                range.clone().any(|w| !features.linear[w].is_empty()),
+                "no feature in the pool for weights {range:?}"
+            );
+        }
+        for o in [0, 4, 8, 9, 22, 23] {
+            assert!(!features.attack[o].is_empty(), "king-attack weight {o} has no feature");
+        }
     }
 }
