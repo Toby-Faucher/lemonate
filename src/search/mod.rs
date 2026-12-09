@@ -1157,7 +1157,11 @@ impl SearchEngine {
 
             // Late move reductions (never for moves that give check).
             let reduction = if lmr_applies && gives_check == Some(false) {
-                self.late_move_reduction(depth, move_count, &mv) + i32::from(!improving)
+                // Capped so the reduced search keeps at least one ply (`depth - 1 - r >= 1`):
+                // LMR never sends a quiet move straight to quiescence.
+                (self.late_move_reduction(depth, move_count, &mv) + i32::from(!improving))
+                    .min(depth - 2)
+                    .max(0)
             } else {
                 0
             };
