@@ -60,7 +60,9 @@ fn floor_power_of_two(n: usize) -> usize {
 fn prefetch_ptr<T>(p: &T) {
     #[cfg(target_arch = "x86_64")]
     {
-        // SSE prefetch, part of the x86-64 baseline.
+        // SAFETY: SSE is part of the x86-64 baseline, so the intrinsic is available, and a
+        // prefetch is only a hint: it never faults and never changes memory. `p` is a live
+        // reference anyway.
         unsafe {
             std::arch::x86_64::_mm_prefetch(p as *const T as *const i8, std::arch::x86_64::_MM_HINT_T0);
         }
@@ -592,7 +594,7 @@ impl Packed {
         self.hash == 0 && self.depth() == 0
     }
     /// The eval to store for `hash`: the new one, else this entry's when it is the same position
-    /// (the shared twin of [`keep_eval`]).
+    /// (used by both tables).
     #[inline]
     fn keep_eval(self, hash: u64, eval: Option<i32>) -> i16 {
         match pack_eval(eval) {
