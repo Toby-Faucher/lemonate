@@ -642,3 +642,26 @@ fn multipv_and_ponder_are_advertised() {
     assert!(out.iter().any(|l| l == "option name MultiPV type spin default 1 min 1 max 256"), "{out:?}");
     assert!(out.iter().any(|l| l == "option name Ponder type check default false"), "{out:?}");
 }
+
+#[test]
+fn a_keyword_after_a_valueless_keyword_still_applies() {
+    let out = run("position startpos\ngo wtime depth 5\n", 1);
+    assert!(out.iter().any(|l| l == "info string error: go: wtime needs a value"), "{out:?}");
+    assert_eq!(info_depths(&out).last(), Some(&5), "{out:?}");
+    assert!(bestmove(&out).is_some());
+}
+
+#[test]
+fn an_increment_without_a_clock_is_reported() {
+    // Behaves like a bare `go` (searches until `stop`), but says why the increment did nothing.
+    let out = run("position startpos\ngo winc 5000\nstop\n", 1);
+    assert!(out.iter().any(|l| l.starts_with("info string error: go: winc/binc/movestogo")), "{out:?}");
+    assert!(bestmove(&out).is_some());
+}
+
+#[test]
+fn movestogo_zero_still_plays_on_the_clock() {
+    let out = run("position startpos\ngo movestogo 0 wtime 1000 btime 1000\n", 1);
+    assert!(out.iter().any(|l| l == "info string error: go: movestogo 0 ignored"), "{out:?}");
+    assert_ne!(bestmove(&out), Some("0000"));
+}

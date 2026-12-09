@@ -484,7 +484,8 @@ impl TimeManager {
         let increment_ms = increment.as_millis() as f64;
 
         // Estimate moves remaining.
-        let moves = moves_to_go.unwrap_or(DEFAULT_MOVES_TO_GO) as f64;
+        // At least one move: `movestogo 0` must not divide by zero.
+        let moves = moves_to_go.unwrap_or(DEFAULT_MOVES_TO_GO).max(1) as f64;
 
         // Base allocation: remaining time divided by expected moves.
         let base_time_ms = remaining_ms * TIME_FRACTION + remaining_ms / moves;
@@ -674,6 +675,16 @@ mod tests {
         // Wait for time to expire.
         thread::sleep(Duration::from_millis(110));
         assert!(tm.should_stop());
+    }
+
+    #[test]
+    fn movestogo_zero_budgets_like_one_move() {
+        // The API still accepts Some(0); it must not divide by zero (an infinite base that only
+        // the 25% cap hid). It now budgets as for one move to go.
+        let zero = TimeManager::new(&SearchLimits::game_clock(60_000, 0, Some(0)));
+        let one = TimeManager::new(&SearchLimits::game_clock(60_000, 0, Some(1)));
+        assert_eq!(zero.soft_limit(), one.soft_limit());
+        assert_eq!(zero.hard_limit(), one.hard_limit());
     }
 
     #[test]
