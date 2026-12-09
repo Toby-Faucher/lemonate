@@ -33,3 +33,7 @@ criterion = "0.5"
 [[bench]]
 name = "perft"
 harness = false
+
+[[bench]]
+name = "book_uci"
+harness = false
