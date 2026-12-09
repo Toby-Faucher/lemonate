@@ -91,11 +91,26 @@ impl Board {
         let ctx = self.legality_context();
 
         let mut w = 0;
-        for r in 0..buf.len() {
-            let mv = buf[r];
-            if self.is_legal_with(mv, ctx) {
-                buf[w] = mv;
-                w += 1;
+        if !ctx.test_all && ctx.pinned.is_empty() {
+            // Common case: not in check and nothing pinned, so only king
+            // moves and en passant can be illegal. Testing mv.from against
+            // an empty pinned set per move would be pure overhead.
+            for r in 0..buf.len() {
+                let mv = buf[r];
+                let needs_test = mv.piece.piece_type == PieceType::King
+                    || mv.move_type == MoveType::EnPassant;
+                if !needs_test || self.is_legal_move_fast(mv) {
+                    buf[w] = mv;
+                    w += 1;
+                }
+            }
+        } else {
+            for r in 0..buf.len() {
+                let mv = buf[r];
+                if self.is_legal_with(mv, ctx) {
+                    buf[w] = mv;
+                    w += 1;
+                }
             }
         }
         buf.truncate(w);
