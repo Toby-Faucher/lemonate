@@ -113,6 +113,8 @@ const PACKED_PST: [[u64; 64]; 6] = {
         while sq < 64 {
             let mg = (MG_VALUE[i] + MG_TABLES[i][sq]) as i64 + PST_BIAS;
             let eg = (EG_VALUE[i] + EG_TABLES[i][sq]) as i64 + PST_BIAS;
+            // Compile-time guard for retuned tables: 64 pieces * 8191 still fits 32 bits.
+            assert!(mg >= 0 && mg < 8192 && eg >= 0 && eg < 8192);
             t[i][sq] = ((eg as u64) << 32) | (mg as u64);
             sq += 1;
         }

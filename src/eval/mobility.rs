@@ -45,6 +45,10 @@ pub const BISHOP_PAIR_EG: i32 = 50;
 const MOB_BIAS: u32 = 512;
 
 const fn pack_mobility(mg: i32, eg: i32) -> u32 {
+    // Checked at compile time (the tables are consts): a retuned value outside the bias range
+    // would let one field carry into the other. 62 * 1056 < 65536.
+    assert!(mg + MOB_BIAS as i32 >= 0 && mg + MOB_BIAS as i32 <= 1056);
+    assert!(eg + MOB_BIAS as i32 >= 0 && eg + MOB_BIAS as i32 <= 1056);
     (((eg as u32).wrapping_add(MOB_BIAS)) << 16) | ((mg as u32).wrapping_add(MOB_BIAS) & 0xFFFF)
 }
 

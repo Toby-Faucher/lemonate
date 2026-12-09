@@ -1031,4 +1031,86 @@ mod tests {
             );
         }
     }
+
+    /// The per-pawn reference the bitboard-parallel code replaced, built from the kept
+    /// `is_*_pawn` helpers and per-file counts.
+    fn reference_pawns(
+        eval: &PawnStructureEval,
+        our: Bitboard,
+        enemy: Bitboard,
+        color: Color,
+        w: &super::super::EvalWeights,
+    ) -> (i32, i32) {
+        let (mut mg, mut eg) = (0, 0);
+        let mut pawns = our;
+        while pawns.0 != 0 {
+            let sq = pawns.pop_lsb().unwrap();
+            let file = sq.file() as usize;
+            let rank = sq.rank() as usize;
+            let eval_rank = if color == Color::White { rank } else { 7 - rank };
+            if (our & FILES[file]).count_pieces() > 1 {
+                mg += w.doubled_pawn_mg;
+                eg += w.doubled_pawn_eg;
+            }
+            if (our & ADJACENT_FILES[file]).is_empty() {
+                mg += w.isolated_pawn_mg;
+                eg += w.isolated_pawn_eg;
+            }
+            if eval.is_passed_pawn(sq, enemy, color) {
+                mg += w.passed_pawn_mg[eval_rank];
+                eg += w.passed_pawn_eg[eval_rank];
+            }
+            if eval.is_connected_pawn(sq, our, color) {
+                mg += w.connected_pawn_mg;
+                eg += w.connected_pawn_eg;
+            }
+            if eval.is_backward_pawn(sq, our, enemy, color) {
+                mg += w.backward_pawn_mg;
+                eg += w.backward_pawn_eg;
+            }
+        }
+        (mg, eg)
+    }
+
+    /// Differential check of the bitboard-parallel terms against the per-pawn reference on
+    /// random (also illegal: ranks 1 and 8, overlapping) pawn sets of every density. The
+    /// weights are distinct per term, so a wrong count in any one term shows.
+    #[test]
+    fn bitboard_parallel_terms_match_per_pawn_reference() {
+        let eval = PawnStructureEval::new();
+        let mut w = super::super::EvalWeights::DEFAULT;
+        (w.doubled_pawn_mg, w.doubled_pawn_eg) = (-1, -1_000);
+        (w.isolated_pawn_mg, w.isolated_pawn_eg) = (-7, -7_000);
+        (w.backward_pawn_mg, w.backward_pawn_eg) = (-49, -49_000);
+        (w.connected_pawn_mg, w.connected_pawn_eg) = (343, 343_000);
+        for r in 0..8 {
+            w.passed_pawn_mg[r] = 2_401 * (r as i32 + 1);
+            w.passed_pawn_eg[r] = 17 * (r as i32 + 3);
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 0..200_000 {
+            // Density from 1/8 to 1/2: AND of up to three random words.
+            let mut pick = || match i % 3 {
+                0 => next() & next() & next(),
+                1 => next() & next(),
+                _ => next(),
+            };
+            let (a, b) = (Bitboard(pick()), Bitboard(pick()));
+            for color in [Color::White, Color::Black] {
+                assert_eq!(
+                    eval.evaluate_pawns_with_weights(a, b, color, &w),
+                    reference_pawns(&eval, a, b, color, &w),
+                    "our={:016x} enemy={:016x} {color:?}",
+                    a.0,
+                    b.0
+                );
+            }
+        }
+    }
 }
