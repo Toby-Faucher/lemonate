@@ -114,6 +114,15 @@ class FastchessCommand(unittest.TestCase):
     def test_at_most_16_games_at_once(self):
         self.assertLessEqual(int(self.cmd[self.cmd.index("-concurrency") + 1]), 16)
 
+    def test_one_thread_sets_no_threads_option(self):
+        self.assertFalse(any(x.startswith("option.Threads") for x in self.cmd))
+
+    def test_threads_reach_both_engines_and_keep_the_same_cores(self):
+        c = sprt.fastchess_cmd("/fc", "/cand", "/base", "/book.epd", "/out/games.pgn", 8000, 0, 5, "4+0.04", 4)
+        each = c.index("-each")
+        self.assertIn("option.Threads=4", c[each:c.index("-games")])
+        self.assertEqual(int(c[c.index("-concurrency") + 1]) * 4, sprt.FC["concurrency"])
+
 
 class LocalScript(unittest.TestCase):
     def test_match_waits_on_the_shared_lock_and_runs_niced_on_the_p_cores(self):

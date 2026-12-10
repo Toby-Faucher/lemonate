@@ -205,15 +205,20 @@ def cutechess_cmd(cand_path, base_path, book, pgn, concurrency, rounds, elo0, el
     )
 
 
-def fastchess_cmd(fastchess, cand_path, base_path, book, pgn, rounds, elo0, elo1, tc=None):
+def fastchess_cmd(fastchess, cand_path, base_path, book, pgn, rounds, elo0, elo1, tc=None, threads=1):
     """The bawn match: same openings, adjudication and bounds as the cutechess one. Games are played in
-    pairs on one opening with colours swapped (-games 2 -repeat), so fastchess scores pairs (pentanomial)."""
+    pairs on one opening with colours swapped (-games 2 -repeat), so fastchess scores pairs (pentanomial).
+    With threads > 1 both engines get `Threads` and fewer games run at once, so the match still uses
+    the same cores (16 threads: 4 games at Threads=4)."""
     m, s = RESEARCH["match"], RESEARCH["sprt"]
+    each = ["-each", "proto=uci", f"tc={tc or m['tc']}"]
+    if threads > 1:
+        each.append(f"option.Threads={threads}")
     return [
         fastchess,
         "-engine", "name=new", f"cmd={cand_path}", "-engine", "name=old", f"cmd={base_path}",
-        "-each", "proto=uci", f"tc={tc or m['tc']}",
-        "-games", "2", "-repeat", "-rounds", str(rounds), "-concurrency", str(FC["concurrency"]),
+        *each,
+        "-games", "2", "-repeat", "-rounds", str(rounds), "-concurrency", str(max(1, FC["concurrency"] // threads)),
         "-openings", f"file={book}", "format=epd", "order=random",
         "-resign", "movecount=3", "score=400", "-draw", "movenumber=40", "movecount=8", "score=10",
         "-sprt", f"elo0={elo0}", f"elo1={elo1}", f"alpha={s['alpha']}", f"beta={s['beta']}", f"model={FC['model']}",
@@ -299,11 +304,11 @@ def launch_local(rdir, cmd, fresh=True):
                      start_new_session=True)
 
 
-def start_local(name, b_bin, c_bin, elo0, elo1, rounds, tc):
+def start_local(name, b_bin, c_bin, elo0, elo1, rounds, tc, threads=1):
     fastchess, book = ensure_fastchess(), ensure_book()
     rdir = WORK / name
     cmd = fastchess_cmd(str(fastchess), str(c_bin), str(b_bin), str(book), str(rdir / "games.pgn"),
-                        rounds, elo0, elo1, tc)
+                        rounds, elo0, elo1, tc, threads)
     launch_local(rdir, cmd)
     return {"dir": str(rdir), "fastchess": str(fastchess), "cmd": cmd}
 
@@ -335,11 +340,16 @@ def start(args):
             budget = None
     rounds = (budget or cap) // 2
     tc = args.tc or m["tc"]
+    threads = args.threads or 1
+    if threads < 1 or threads > FC["concurrency"]:
+        sys.exit(f"--threads must be between 1 and {FC['concurrency']}")
+    if threads > 1 and runner != "bawn":
+        sys.exit("--threads needs the bawn runner")
     meta = {"name": args.name, "base": base, "cand": cand, "elo0": elo0, "elo1": elo1, "rounds": rounds,
-            "game_cap": cap, "budget": budget, "tc": tc, "runner": runner}
+            "game_cap": cap, "budget": budget, "tc": tc, "runner": runner, "threads": threads}
     if runner == "bawn":
         b_bin, c_bin = build_native(base), build_native(cand)
-        meta.update(start_local(args.name, b_bin, c_bin, elo0, elo1, rounds, tc), tool="fastchess",
+        meta.update(start_local(args.name, b_bin, c_bin, elo0, elo1, rounds, tc, threads), tool="fastchess",
                     model=FC["model"], queued=int(time.time()))
     else:
         b_bin, c_bin = build(base), build(cand)
@@ -860,7 +870,8 @@ def resume(args):
     else:  # paused before fastchess saved anything: start over
         cmd = meta.get("cmd") or fastchess_cmd(
             str(ensure_fastchess()), str(build_native(meta["cand"])), str(build_native(meta["base"])),
-            str(ensure_book()), str(rdir / "games.pgn"), rounds, meta["elo0"], meta["elo1"], meta.get("tc"))
+            str(ensure_book()), str(rdir / "games.pgn"), rounds, meta["elo0"], meta["elo1"], meta.get("tc"),
+            meta.get("threads", 1))
         cmd = list(cmd)
         cmd[cmd.index("-rounds") + 1] = str(rounds)
         fresh = True
@@ -914,6 +925,8 @@ def main():
                    help="budget (bawn): stop at N games as 'stopped at budget', resumable with a larger one")
     s.add_argument("--tc", help="time control (default: [match] tc), e.g. 4+0.04 for a quick check")
     s.add_argument("--force", action="store_true")
+    s.add_argument("--threads", type=int,
+                   help="UCI Threads for both engines (bawn); games at once drop to keep the same cores")
     s.add_argument("--runner", choices=("auto",) + RUNNERS, default="bawn",
                    help="which machine plays the match (default bawn; auto: the one with the shorter queue)")
     s.set_defaults(fn=start)

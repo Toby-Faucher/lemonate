@@ -130,6 +130,7 @@ from `research/config.toml`), lets several wait their turn, and lets them be wat
 bench/sprt.py start 0015-pvs origin/main exp/0015-pvs   # build both, queue on bawn (bounds from the config)
 bench/sprt.py start 0019-x origin/main feat/x --elo0 -4 --elo1 1   # non-regression bounds
 bench/sprt.py start aa origin/main origin/main --tc 4+0.04         # quick check at a short time control
+bench/sprt.py start 0081-smp origin/main feat/smp --threads 4   # both engines at Threads=4, 4 games at once
 bench/sprt.py status                             # games, W-L-D, Elo, LLR/bound, pentanomial, wall time, verdict
 bench/sprt.py start 0021-y origin/main feat/y --max-games 4000   # a budget: stops as "stopped at budget"
 bench/sprt.py wait NAME                          # block until it finishes (keeps waiting through a pause)
