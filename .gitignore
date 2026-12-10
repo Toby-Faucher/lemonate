@@ -13,3 +13,23 @@ __pycache__/
 
 # Relay games (tools: src/bin/relay)
 /games/
+
+# Nix build outputs (bench/*.nix) and direnv
+/result
+/result-*
+.direnv/
+
+# Local environment and secrets
+.env
+.env.*
+
+# Editors, OS and profilers
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+perf.data
+perf.data.old
+flamegraph.svg
+*.profraw
