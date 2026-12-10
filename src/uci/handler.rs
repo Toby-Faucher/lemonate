@@ -10,7 +10,7 @@ use crate::board::{Board, Move, MoveType};
 use crate::book::BookManager;
 use crate::search::{
     InfoEvent, InfoSink, MAX_DEPTH, Ponder, SearchEngine, SearchLimits, SearchResult, SharedTT,
-    parallel_search,
+    parallel_search_with,
 };
 use crate::types::Color;
 
@@ -83,6 +83,8 @@ fn write_final_info(
 /// Result sent back by the search worker thread.
 struct WorkerResult {
     engine: SearchEngine,
+    /// SMP helper engines, kept for the next search.
+    helpers: Vec<SearchEngine>,
     result: SearchResult,
     elapsed_ms: u128,
     /// The last `info` line streamed while the search ran, if any.
@@ -109,6 +111,9 @@ pub struct UciEngine {
     /// Search engine. Moved to the worker thread while searching
     /// (`None` in that case) and reclaimed afterwards.
     engine: Option<SearchEngine>,
+    /// Lazy SMP helper engines (threads 1..), kept across moves like the main engine so their
+    /// history and killers stay warm; with the search worker while it runs.
+    helpers: Vec<SearchEngine>,
     /// Search currently running on the worker thread, if any.
     active: Option<ActiveSearch>,
     /// Debug mode.
@@ -141,6 +146,7 @@ impl UciEngine {
         Self {
             board,
             engine: Some(SearchEngine::new()),
+            helpers: Vec::new(),
             active: None,
             debug: false,
             num_threads: 1,
@@ -177,6 +183,7 @@ impl UciEngine {
         self.join_worker();
         worker.map(|w| {
             self.engine = Some(w.engine);
+            self.helpers = w.helpers;
             (w.result, w.elapsed_ms, w.streamed)
         })
     }
@@ -327,6 +334,7 @@ impl UciEngine {
             Poll::Done(worker) => {
                 self.join_worker();
                 self.engine = Some(worker.engine);
+                self.helpers = worker.helpers;
                 write_final_info(
                     stdout,
                     &worker.result,
@@ -450,6 +458,7 @@ impl UciEngine {
                 {
                     self.abort_search();
                     self.num_threads = n.clamp(1, 256);
+                    self.helpers.truncate(self.num_threads - 1);
                     if self.num_threads == 1 {
                         self.shared_tt = None;
                     }
@@ -468,6 +477,9 @@ impl UciEngine {
         let mut engine = self.take_engine();
         engine.new_game();
         self.engine = Some(engine);
+        for helper in &mut self.helpers {
+            helper.new_game();
+        }
         // The shared table is cleared once here, not once per worker.
         if let Some(tt) = &self.shared_tt {
             tt.clear();
@@ -646,6 +658,7 @@ impl UciEngine {
         }
 
         let engine = self.engine.take().unwrap_or_default();
+        let helpers = std::mem::take(&mut self.helpers);
         let board = self.board.clone();
         let num_threads = self.num_threads;
         let hash_mb = self.hash_mb;
@@ -665,14 +678,14 @@ impl UciEngine {
             .spawn(move || {
                 // Threads == 1 keeps the exact historical path
                 // (private TT, no SMP machinery).
-                let (engine, result) = match shared_tt {
+                let (engine, helpers, result) = match shared_tt {
                     Some(shared) if num_threads > 1 => {
-                        parallel_search(&board, limits, num_threads, &shared, engine)
+                        parallel_search_with(&board, limits, num_threads, &shared, engine, helpers)
                     }
                     _ => {
                         let mut engine = engine;
                         let result = engine.search(&board, limits);
-                        (engine, result)
+                        (engine, helpers, result)
                     }
                 };
                 // Same clock as the streamed info lines, so the final `time` never runs backwards.
@@ -680,6 +693,7 @@ impl UciEngine {
                 let streamed = streamed.lock().unwrap_or_else(|e| e.into_inner()).take();
                 let _ = result_tx.send(WorkerResult {
                     engine,
+                    helpers,
                     result,
                     elapsed_ms,
                     streamed,
@@ -753,6 +767,7 @@ impl UciEngine {
         if let Some(worker) = active.held.take() {
             self.join_worker();
             self.engine = Some(worker.engine);
+            self.helpers = worker.helpers;
             write_final_info(
                 stdout,
                 &worker.result,

@@ -8,7 +8,8 @@
 //!
 //! Threading model: threads are spawned per search and joined before
 //! returning, so no worker outlives its search and no threads leak
-//! across games. A single-threaded call behaves exactly like
+//! across games. The helper *engines* (history, killers) can be kept
+//! across searches with [`parallel_search_with`], as worker 0's are. A single-threaded call behaves exactly like
 //! [`SearchEngine::search`](super::SearchEngine::search) on a private
 //! table (the UCI handler keeps using that path for `Threads 1`).
 //!
@@ -60,6 +61,23 @@ pub fn parallel_search(
     shared: &Arc<SharedTT>,
     main_engine: SearchEngine,
 ) -> (SearchEngine, SearchResult) {
+    let (engine, _, result) =
+        parallel_search_with(board, limits, num_threads, shared, main_engine, Vec::new());
+    (engine, result)
+}
+
+/// [`parallel_search`] with helper engines kept from the previous search: helper `i` (thread
+/// `i + 1`) reuses `helpers[i]`, so its history, continuation history and killers carry over
+/// from move to move the way worker 0's do. Missing helpers are created fresh; extra ones are
+/// handed back untouched. Returns the helpers in thread order, ready for the next search.
+pub fn parallel_search_with(
+    board: &Board,
+    limits: SearchLimits,
+    num_threads: usize,
+    shared: &Arc<SharedTT>,
+    main_engine: SearchEngine,
+    helpers: Vec<SearchEngine>,
+) -> (SearchEngine, Vec<SearchEngine>, SearchResult) {
     let num_threads = num_threads.clamp(1, MAX_THREADS);
 
     // Single worker: no threads, same staggered start as worker 0.
@@ -69,8 +87,9 @@ pub fn parallel_search(
         shared.new_search();
         let result = engine.search_worker(board, limits, 1);
         engine.set_shared_tt(None);
-        return (engine, result);
+        return (engine, helpers, result);
     }
+    let mut pool = helpers.into_iter();
 
     shared.new_search();
 
@@ -125,16 +144,19 @@ pub fn parallel_search(
                     .expect("failed to spawn SMP worker"),
             );
         } else {
+            // Reuse the previous search's helper; a new one gets a minimal private table
+            // (all TT traffic goes to the shared table).
+            let mut engine = pool
+                .next()
+                .unwrap_or_else(|| SearchEngine::with_hash_size(1));
             handles.push(
                 std::thread::Builder::new()
                     .name(format!("lemonate-smp-{thread_id}"))
                     .stack_size(WORKER_STACK_SIZE)
                     .spawn(move || {
-                        // Helpers use a minimal private table; all TT
-                        // traffic goes to the shared table.
-                        let mut engine = SearchEngine::with_hash_size(1);
                         engine.set_shared_tt(Some(shared));
                         let result = engine.search_worker(&board, limits, start_depth);
+                        engine.set_shared_tt(None);
                         (thread_id, engine, result)
                     })
                     .expect("failed to spawn SMP worker"),
@@ -142,9 +164,10 @@ pub fn parallel_search(
         }
     }
 
-    // Collect. Thread 0's engine is recycled; helpers are dropped.
-    // A panicking worker simply contributes nothing.
+    // Collect. Every engine is handed back for the next search; a panicking worker
+    // contributes nothing (and its helper engine is lost; a fresh one replaces it next time).
     let mut main_engine: Option<SearchEngine> = None;
+    let mut kept: Vec<SearchEngine> = Vec::with_capacity(num_threads - 1);
     let mut collected: Vec<(usize, SearchResult)> = Vec::with_capacity(num_threads);
     for (index, handle) in handles.into_iter().enumerate() {
         let joined = handle.join();
@@ -157,16 +180,20 @@ pub fn parallel_search(
         if let Ok((id, engine, result)) = joined {
             if id == 0 {
                 main_engine = Some(engine);
+            } else {
+                kept.push(engine);
             }
-            // Helper engines are dropped here with `engine`.
             collected.push((id, result));
         }
     }
 
     let main_engine = main_engine.unwrap_or_default();
 
+    // Helpers beyond this search's thread count stay for a later, wider one.
+    kept.extend(pool);
+
     if collected.is_empty() {
-        return (main_engine, SearchResult::default());
+        return (main_engine, kept, SearchResult::default());
     }
 
     // Deepest completed iteration wins; ties go to the lowest thread
@@ -194,7 +221,7 @@ pub fn parallel_search(
         combined.stats.seldepth = combined.stats.seldepth.max(r.stats.seldepth);
     }
 
-    (main_engine, combined)
+    (main_engine, kept, combined)
 }
 
 #[cfg(test)]
@@ -437,5 +464,33 @@ mod tests {
         let best = result.best_move.expect("should find a move");
         let board = Board::from_fen(PARITY_FENS[1]).unwrap();
         assert!(board.generate_legal_moves().contains(&best));
+    }
+
+    #[test]
+    fn test_helpers_are_handed_back_and_reused() {
+        let (kept, again, narrower) = on_search_stack(|| {
+            let board = Board::starting_position();
+            let shared = Arc::new(SharedTT::new(4));
+            let (main, kept, r) = parallel_search_with(
+                &board,
+                SearchLimits::depth(6),
+                4,
+                &shared,
+                SearchEngine::new(),
+                Vec::new(),
+            );
+            assert!(r.best_move.is_some());
+            let n = kept.len();
+            let (main, again, _) =
+                parallel_search_with(&board, SearchLimits::depth(6), 4, &shared, main, kept);
+            let (_, narrower, r2) =
+                parallel_search_with(&board, SearchLimits::depth(6), 2, &shared, main, again);
+            assert!(r2.best_move.is_some());
+            (n, 3, narrower.len())
+        });
+        assert_eq!(kept, 3);
+        assert_eq!(again, 3);
+        // A 2-thread search uses one helper and hands the other two back unused.
+        assert_eq!(narrower, 3);
     }
 }

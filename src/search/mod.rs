@@ -40,7 +40,7 @@ pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{
     MAX_MOVES, MoveOrderer, ScoredMove, is_good_capture, order_captures_into, see,
 };
-pub use smp::{MAX_THREADS, parallel_search};
+pub use smp::{MAX_THREADS, parallel_search, parallel_search_with};
 pub use time_manager::{
     InfoEvent, InfoSink, Ponder, SHARED_NODE_BATCH, ScoreBound, SearchLimits, TimeControl,
     TimeManager,
