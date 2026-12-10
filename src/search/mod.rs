@@ -1034,8 +1034,9 @@ impl SearchEngine {
             && !in_check
             && depth >= NULL_MOVE_MIN_DEPTH
             && static_eval >= beta
+            && !(ply > 0 && self.played[ply as usize - 1].is_none())
             && self.can_null_move(board, ply)
-            && let Some(score) = self.null_move_prune(board, depth, beta, ply)
+            && let Some(score) = self.null_move_prune(board, depth, beta, ply, static_eval)
         {
             return score;
         }
@@ -1594,6 +1595,7 @@ impl SearchEngine {
         depth: i32,
         beta: i32,
         ply: u8,
+        static_eval: i32,
     ) -> Option<i32> {
         // Make null move (just switch side to move). The position we leave joins the
         // path so child distances stay aligned with real plies.
@@ -1603,7 +1605,12 @@ impl SearchEngine {
         self.played[ply as usize] = None;
 
         // Search with reduced depth.
-        let reduction = tp!(NULL_MOVE_REDUCTION) + depth / tp!(NULL_MOVE_DEPTH_DIV);
+        // The further the static eval is above beta, the less the verification needs to see:
+        // up to 3 more plies of reduction (Stockfish's eval term). The caller ensures
+        // `static_eval >= beta`, so the term is never negative.
+        let reduction = tp!(NULL_MOVE_REDUCTION)
+            + depth / tp!(NULL_MOVE_DEPTH_DIV)
+            + ((static_eval - beta) / tp!(NULL_MOVE_EVAL_DIV)).min(3);
         let score = -self.negamax(
             board,
             depth - 1 - reduction,

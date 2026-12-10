@@ -67,6 +67,9 @@ tunables! {
     NULL_MOVE_REDUCTION = 3, 1, 5, 0.5;
     /// Null move: the reduction grows by one ply every this many plies of depth.
     NULL_MOVE_DEPTH_DIV = 5, 3, 12, 0.6;
+    /// Null move: one more ply of reduction per this many centipawns of static eval above beta
+    /// (at most 3).
+    NULL_MOVE_EVAL_DIV = 200, 80, 500, 20.0;
     /// Reverse futility: margin per ply of depth.
     REVERSE_FUTILITY_MARGIN = 87, 40, 200, 8.0;
     /// Reverse futility: margin removed when the static eval is improving.
