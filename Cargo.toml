@@ -14,6 +14,7 @@ inherits = "release"
 name = "lemonate"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 # Oldest compiler the engine is checked on (the nix cargo on bawn and the rooms); clippy then
 # does not suggest newer std APIs. CI builds with the pinned rust-toolchain.toml.
 rust-version = "1.95"
