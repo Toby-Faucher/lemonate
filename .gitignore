@@ -10,3 +10,6 @@ plan.md
 __pycache__/
 /bench/.work/
 /bench/__pycache__/
+
+# Relay games (tools: src/bin/relay)
+/games/

@@ -57,6 +57,46 @@ Each finished iteration prints one `info` line. Once a search has run 3 seconds,
 `info depth D currmove M currmovenumber N` for each root move, and a `score ... lowerbound` or
 `upperbound` line when a root search fails outside its aspiration window and is searched again.
 
+## Playing a chess.com bot (relay)
+
+`relay` lets Lemonate play a chess.com computer bot (Play → Play Bots) **with moves copied by
+hand**. You type the bot's move, Lemonate thinks, and the relay prints the move for you to make
+on chess.com.
+
+**Relay by hand only.** chess.com's Fair Play Policy does not cover games against their bots,
+but their User Agreement forbids scripts and automation that touch the site. So the relay never
+contacts chess.com: no browser control, no screen reading, no network calls. A person reads every
+move off one screen and plays it on the other. Do not add anything that changes that.
+
+On bawn, over ssh:
+
+```bash
+cd ~/code/lemonate
+RUSTFLAGS="-C target-cpu=native -C target-feature=+bmi2,+popcnt" cargo build --release
+./target/release/relay                    # 2 s per move; --movetime 5000 for 5 s
+```
+
+It asks for Lemonate's colour (`w`/`b`; this is the colour you pick on chess.com) and the bot's
+name (e.g. `Martin`), then starts the game:
+
+- At `Bot's move 1.` type the bot's move as chess.com shows it: `Nf3`, `exd5`, `O-O`, `e8=Q+`
+  (check signs, a missing `x` and `0-0` are fine), or UCI such as `g1f3`. A typo or illegal move
+  is refused and asked again. The game does not change.
+- Lemonate's reply appears between `====` lines, e.g. `PLAY:   3... Nf6` followed by
+  `knight g8 -> f6`. Make that move on chess.com.
+- `undo` takes back the last move pair (the bot's move and Lemonate's reply), for when a move was
+  mistyped or misclicked. `board` shows the position from Lemonate's side, `fen` prints the FEN,
+  `moves` lists the game so far, and `help` lists the commands.
+- `quit` ends the game and saves it. `quit 1-0`, `quit 0-1` or `quit 1/2-1/2` records a result
+  decided off the board (resignation, time, a draw by agreement). Checkmate, stalemate,
+  threefold repetition, the 50-move rule and insufficient material are detected, announced and
+  saved without asking.
+
+The PGN goes to `games/relay/` (gitignored), and its path is printed. Other options:
+`--threads N`, `--hash MB`, `--color white|black` and `--bot NAME` to skip the questions,
+`--out DIR`, and `--engine PATH`. `./target/release/relay --check FILE.pgn` replays a saved game
+and checks that every move is legal.
+
 ## What is in it
 
 | Area | Where | Notes |
@@ -67,6 +107,7 @@ Each finished iteration prints one `info` line. Once a search has run 3 seconds,
 | Hand-crafted evaluation | `src/eval` | Tapered material and piece-square tables, pawn structure, king safety (pawn shield, open files, king attack), mobility, bishop pair, rooks; no longer used by the search, kept for the tuner and as the first data generator's evaluation |
 | UCI | `src/uci` | Search runs on a worker thread so `stop` works at any time |
 | Opening book | `src/book` | Polyglot reader and hashing, used when `OwnBook` is on and `BookFile` is set |
+| Relay | `src/bin/relay` | Copy moves by hand between Lemonate and a chess.com bot (above) |
 | Tuner | `src/bin/tuner` | Texel tuning of the hand-crafted evaluation weights from a labelled EPD file |
 
 ## Tests
@@ -123,7 +164,7 @@ tests, clippy, `cargo fmt --check`, tooling tests, caltrop); benchmarks never ru
 ```text
 src/            engine library, the `lemonate` binary, and the `tuner`, `datagen` and `nnue-trainer` binaries
 nets/           the embedded NNUE net
-tests/          perft and end-to-end UCI tests
+tests/          perft, end-to-end UCI and relay tests
 benches/        criterion benchmarks
 bench/          speed history, A/B compare, SPRT queue (Python, stdlib only)
 research/       experiment gate, catalog and backlog
