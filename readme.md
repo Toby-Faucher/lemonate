@@ -94,4 +94,4 @@ including the ones that failed. Start with:
 
 ## License
 
-No license has been chosen yet; there is no `LICENSE` file, so default copyright applies.
+Lemonate is released under the [MIT License](LICENSE).
