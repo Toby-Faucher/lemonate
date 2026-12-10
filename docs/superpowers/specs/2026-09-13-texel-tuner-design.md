@@ -144,7 +144,7 @@ once confirmed.
 
 Paste the tuned consts in, `cargo build --release` on the container,
 run the same cutechess-cli + ordo SPRT pipeline already set up
-(`/root/engines/`, `10.0.0.63`, `UHO_Lichess_4852_v1.epd`,
+(the engines directory on the test machine, `UHO_Lichess_4852_v1.epd`,
 `elo0=0 elo1=10`) comparing tuned-eval build vs. the pre-tuning
 build.
 
