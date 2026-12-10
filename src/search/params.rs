@@ -63,6 +63,8 @@ tunables! {
     LMR_DIVISOR = 163, 120, 400, 15.0;
     /// LMR: shallowest depth at which late moves are reduced.
     LMR_MIN_DEPTH = 2, 1, 6, 0.5;
+    /// LMR: a quiet move's combined history score worth one ply less reduction.
+    HIST_LMR_DIV = 16384, 4096, 49152, 2000.0;
     /// Null move: base reduction (plus `depth / NULL_MOVE_DEPTH_DIV`).
     NULL_MOVE_REDUCTION = 3, 1, 5, 0.5;
     /// Null move: the reduction grows by one ply every this many plies of depth.
@@ -117,15 +119,23 @@ macro_rules! tp {
 
 pub(crate) use tp;
 
-/// LMR reduction for one (depth, move count) cell, from the base and divisor in hundredths.
+/// LMR reduction for one (depth, move count) cell in 1/1024 ply, from the base and divisor in
+/// hundredths. The whole plies (`cell >> 10`) are the classic clamped table.
 /// With base 0 and divisor 200 (the pre-SPSA values) it is bit for bit the original `ln(d) * ln(m) / 2.0` formula:
 /// adding `0.0` changes nothing but the sign of a zero, which truncates to 0 either way.
 pub fn lmr_cell(depth: usize, move_count: usize, base: i32, divisor: i32) -> i32 {
     let ln_depth = (depth as f64).ln();
     let ln_move_count = (move_count as f64).ln();
-    let reduction =
-        (ln_depth * ln_move_count / (divisor as f64 / 100.0) + base as f64 / 100.0) as i32;
-    reduction.min(depth as i32 - 1).max(1)
+    let exact = ln_depth * ln_move_count / (divisor as f64 / 100.0) + base as f64 / 100.0;
+    let reduction = (exact as i32).min(depth as i32 - 1).max(1);
+    // The fraction of a ply the whole-ply cell dropped (none when the cell was clamped), so
+    // the history adjustment can tip a reduction over a whole ply before it is rounded down.
+    let frac = if exact.is_finite() && reduction == exact as i32 && exact >= 0.0 {
+        ((exact - reduction as f64) * 1024.0) as i32
+    } else {
+        0
+    };
+    reduction * 1024 + frac
 }
 
 /// The `uci` option lines for the tunables (tune build only).
@@ -217,7 +227,7 @@ mod tests {
                 let original = ((depth as f64).ln() * (move_count as f64).ln() / 2.0) as i32;
                 let original = original.min(depth as i32 - 1).max(1);
                 assert_eq!(
-                    lmr_cell(depth, move_count, 0, 200),
+                    lmr_cell(depth, move_count, 0, 200) >> 10,
                     original,
                     "d={depth} m={move_count}"
                 );
