@@ -96,10 +96,10 @@ static LMR_TABLE: std::sync::LazyLock<[[i32; 256]; 129]> = std::sync::LazyLock::
 });
 
 /// Tune build: the LMR table follows the `LMR_BASE` / `LMR_DIVISOR` options. It is filled on
-/// first use and rebuilt by `setoption` (never during a search); every reduction fits a byte.
+/// first use and rebuilt by `setoption` (never during a search).
 #[cfg(feature = "tune")]
-static LMR_TABLE: [[std::sync::atomic::AtomicU8; 256]; 129] =
-    [const { [const { std::sync::atomic::AtomicU8::new(0) }; 256] }; 129];
+static LMR_TABLE: [[std::sync::atomic::AtomicI32; 256]; 129] =
+    [const { [const { std::sync::atomic::AtomicI32::new(0) }; 256] }; 129];
 
 #[cfg(feature = "tune")]
 static LMR_INIT: std::sync::Once = std::sync::Once::new();
@@ -111,10 +111,7 @@ pub(crate) fn rebuild_lmr_table() {
     let (base, divisor) = (tp!(LMR_BASE), tp!(LMR_DIVISOR));
     for (depth, row) in LMR_TABLE.iter().enumerate() {
         for (move_count, cell) in row.iter().enumerate() {
-            cell.store(
-                params::lmr_cell(depth, move_count, base, divisor) as u8,
-                Relaxed,
-            );
+            cell.store(params::lmr_cell(depth, move_count, base, divisor), Relaxed);
         }
     }
 }
@@ -122,7 +119,7 @@ pub(crate) fn rebuild_lmr_table() {
 /// Search time after which `currmove` and aspiration-bound `info` lines are reported.
 const INFO_EXTRAS_MS: u128 = 3000;
 
-/// LMR table entry (`d` <= 128, `m` <= 255).
+/// LMR table entry in 1/1024 ply (`d` <= 128, `m` <= 255).
 #[inline]
 fn lmr_lookup(d: usize, m: usize) -> i32 {
     #[cfg(not(feature = "tune"))]
@@ -132,7 +129,7 @@ fn lmr_lookup(d: usize, m: usize) -> i32 {
     #[cfg(feature = "tune")]
     {
         LMR_INIT.call_once(rebuild_lmr_table);
-        LMR_TABLE[d][m].load(std::sync::atomic::Ordering::Relaxed) as i32
+        LMR_TABLE[d][m].load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -1261,7 +1258,7 @@ impl SearchEngine {
 
             // Late move reductions (never for moves that give check).
             let reduction = if lmr_applies && gives_check == Some(false) {
-                self.late_move_reduction(depth, move_count, &mv) + i32::from(!improving)
+                self.late_move_reduction(depth, move_count, &mv, ply) + i32::from(!improving)
             } else {
                 0
             };
@@ -1715,13 +1712,28 @@ impl SearchEngine {
     /// (late in move ordering, not tactical).
     ///
     /// # Returns
-    /// The reduction amount (0 if no reduction).
-    fn late_move_reduction(&self, depth: i32, move_count: usize, _mv: &Move) -> i32 {
+    /// The reduction amount in whole plies; the caller adds the `!improving` ply.
+    fn late_move_reduction(&self, depth: i32, move_count: usize, mv: &Move, ply: u8) -> i32 {
         // Table lookup with the identical formula (depth/move_count clamped
         // to the table range; legal move counts never exceed 218).
         let d = depth.clamp(0, 128) as usize;
         let m = move_count.min(255);
-        lmr_lookup(d, m)
+        // In 1/1024 ply: the table less one ply per HIST_LMR_DIV of the quiet move's history
+        // (more reduction for negative history), rounded down only at the end. With no history
+        // it is exactly the whole-ply table. Never below 0, never past the table's own cap.
+        let fine = lmr_lookup(d, m) - self.quiet_history_score(ply, mv) * 1024 / tp!(HIST_LMR_DIV);
+        (fine >> 10).clamp(0, (depth - 1).max(1))
+    }
+
+    /// The quiet move's combined history score, the one the quiet move orderer sorts by:
+    /// the history table plus the continuation history of the moves one and two plies back.
+    fn quiet_history_score(&self, ply: u8, mv: &Move) -> i32 {
+        let key = PieceTo::of(mv);
+        let mut stat = self.history.get(mv.piece.color, mv);
+        for prev in self.continuation_context(ply).into_iter().flatten() {
+            stat += self.continuation.row(prev)[key.index()];
+        }
+        stat
     }
 
     /// Futility pruning margin.
@@ -2120,7 +2132,7 @@ mod tests {
                 let d = depth.clamp(0, 128) as usize;
                 let m = move_count.min(255);
                 assert_eq!(
-                    lmr_lookup(d, m),
+                    lmr_lookup(d, m) >> 10,
                     reference(depth, move_count),
                     "LMR mismatch at depth={} moves={}",
                     depth,
@@ -2638,5 +2650,41 @@ mod tests {
             (a.stats.nodes, a.best_move, a.score),
             (b.stats.nodes, b.best_move, b.score)
         );
+    }
+
+    #[test]
+    fn history_lmr_reduces_good_quiets_less_and_bad_ones_more() {
+        let board =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1").unwrap();
+        let mv = find_move(&board, "g1f3");
+        let depth = 12;
+        let table = |m: usize| lmr_lookup(depth as usize, m) >> 10;
+        let reductions = |e: &SearchEngine| -> Vec<(i32, i32)> {
+            (4..60)
+                .map(|m| (e.late_move_reduction(depth, m, &mv, 0), table(m)))
+                .collect()
+        };
+
+        // No history: exactly the whole-ply table.
+        let fresh = SearchEngine::new();
+        assert_eq!(fresh.quiet_history_score(0, &mv), 0);
+        assert!(reductions(&fresh).into_iter().all(|(r, t)| r == t));
+
+        let mut good = SearchEngine::new();
+        let mut bad = SearchEngine::new();
+        for _ in 0..40 {
+            good.history
+                .update_cutoff(crate::types::Color::White, &mv, 12);
+            bad.history
+                .update_penalty(crate::types::Color::White, &mv, 12);
+        }
+        assert!(reductions(&good).into_iter().all(|(r, t)| r <= t));
+        assert!(reductions(&good).into_iter().any(|(r, t)| r < t));
+        assert!(
+            reductions(&bad)
+                .into_iter()
+                .all(|(r, t)| r >= t && r < depth)
+        );
+        assert!(reductions(&bad).into_iter().any(|(r, t)| r > t));
     }
 }
