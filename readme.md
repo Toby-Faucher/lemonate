@@ -9,9 +9,9 @@ binary, and it runs in any UCI chess GUI.
 ## Strength
 
 <!-- RATING: update this block after each bench/elo.py run; bench/elo.jsonl is the source. -->
-**About 2340 Elo** on the Stockfish 15.1 `UCI_Elo` scale: 2338 ± 43 from 400 games against
+**About 2380 Elo** on the Stockfish 15.1 `UCI_Elo` scale: 2382 ± 45 from 400 games against
 Stockfish 15.1 limited to `UCI_Elo` 1800, 2100, 2400 and 2700, at 10+0.1 s, one thread each.
-*Last measured 2026-11-30, on commit `c619c4c` (NNUE net 7).*
+*Last measured 2026-12-10, on commit `ff5ab6b` (NNUE net 7, SPSA-tuned search).*
 <!-- /RATING -->
 
 This is not a CCRL or CEGT rating; those lists use their own pools and time controls. How the
