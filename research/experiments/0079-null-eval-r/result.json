@@ -1,0 +1,43 @@
+{
+  "baseline_commit": "ff5ab6ba55e21f41b30f6cde64a78d9278c857a9",
+  "candidate_commit": "494bd0116e99c0b2fc2977a47c6d8a21a4e23b9e",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "fail"
+  },
+  "sprt": {
+    "games": 6000,
+    "wins": 1673,
+    "losses": 1683,
+    "draws": 2644,
+    "elo": -0.58,
+    "elo_err": 5.65,
+    "llr": -1.85,
+    "verdict": "inconclusive",
+    "penta": [
+      118,
+      754,
+      1282,
+      712,
+      134
+    ],
+    "nelo": -0.9,
+    "nelo_err": 8.79,
+    "wall_s": 10388,
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      0,
+      5
+    ],
+    "game_cap": 16000,
+    "budget": 6000
+  },
+  "status": "inconclusive",
+  "reason": "no gain: -0.6 +- 5.7 Elo at the 6000-game budget, LLR -1.85; not merged"
+}
