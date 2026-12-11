@@ -1,0 +1,246 @@
+diff --git a/src/search/correction.rs b/src/search/correction.rs
+new file mode 100644
+index 0000000..1cb29de
+--- /dev/null
++++ b/src/search/correction.rs
+@@ -0,0 +1,103 @@
++//! Correction history: how far the static eval tends to be from the search's result, learnt per
++//! pawn structure.
++//!
++//! The net misjudges some pawn structures consistently (a blocked chain it overrates, a passer
++//! it underrates). After each searched node the difference between the search result and the
++//! raw static eval is folded into a running average, kept per side to move and per pawn
++//! structure (both sides' pawns, hashed). The search then prunes on `raw eval + average`, so
++//! reverse futility, null move and futility decisions start from a better estimate. Used by
++//! Stockfish (`correction_value`) and Ethereal (`pawn correction history`).
++
++use crate::{Board, Color, PieceType};
++
++use super::{MATE_SCORE, MAX_DEPTH, is_mate_score};
++
++/// Entries per side to move (power of two).
++const SIZE: usize = 16_384;
++/// Corrections are stored in 1/GRAIN centipawns.
++const GRAIN: i32 = 256;
++/// Weights are out of WEIGHT_SCALE; a node of depth d counts with weight min(d + 1, 16).
++const WEIGHT_SCALE: i32 = 256;
++/// Largest correction, in centipawns.
++const MAX_CP: i32 = 32;
++
++pub struct CorrectionHistory {
++    table: Box<[[i32; SIZE]; 2]>,
++}
++
++/// Index of `board`'s pawn structure.
++#[inline]
++fn pawn_index(board: &Board) -> usize {
++    let white = board.piece_bitboard(Color::White, PieceType::Pawn).0;
++    let black = board.piece_bitboard(Color::Black, PieceType::Pawn).0;
++    let mix = white.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ black.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
++    (mix >> (64 - SIZE.trailing_zeros())) as usize
++}
++
++impl CorrectionHistory {
++    pub fn new() -> Self {
++        Self {
++            table: Box::new([[0; SIZE]; 2]),
++        }
++    }
++
++    pub fn clear(&mut self) {
++        self.table.iter_mut().for_each(|t| t.fill(0));
++    }
++
++    /// `raw` (the net's eval of `board`, side to move's view) plus the learnt correction,
++    /// kept clear of the mate range.
++    #[inline]
++    pub fn correct(&self, board: &Board, raw: i32) -> i32 {
++        let c = self.table[board.side_to_move() as usize][pawn_index(board)] / GRAIN;
++        let bound = MATE_SCORE - MAX_DEPTH as i32 - 1;
++        (raw + c).clamp(-bound, bound)
++    }
++
++    /// The search of `board` to `depth` found `score` where the net said `raw`.
++    pub fn update(&mut self, board: &Board, depth: i32, score: i32, raw: i32) {
++        if is_mate_score(score) {
++            return;
++        }
++        let entry = &mut self.table[board.side_to_move() as usize][pawn_index(board)];
++        let target = (score - raw).clamp(-MAX_CP, MAX_CP) * GRAIN;
++        let weight = (depth + 1).min(16);
++        *entry = (*entry * (WEIGHT_SCALE - weight) + target * weight) / WEIGHT_SCALE;
++    }
++}
++
++impl Default for CorrectionHistory {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_fresh_table_corrects_nothing() {
++        let board = Board::starting_position();
++        assert_eq!(CorrectionHistory::new().correct(&board, 37), 37);
++    }
++
++    #[test]
++    fn corrections_move_toward_the_search_and_stay_bounded() {
++        let board = Board::starting_position();
++        let mut ch = CorrectionHistory::new();
++        for _ in 0..200 {
++            ch.update(&board, 15, 100, 20); // the search keeps finding +80 over the eval
++        }
++        let c = ch.correct(&board, 20) - 20;
++        assert!((MAX_CP - 2..=MAX_CP).contains(&c), "correction {c}");
++        // The other side to move and other pawn structures are untouched.
++        let other =
++            Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1").unwrap();
++        assert_eq!(ch.correct(&other, 5), 5);
++        // Mate scores teach nothing.
++        let mut m = CorrectionHistory::new();
++        m.update(&board, 10, MATE_SCORE - 3, 0);
++        assert_eq!(m.correct(&board, 0), 0);
++    }
++}
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 067317f..729841a 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -26,6 +26,7 @@
+ //! └── TimeManager               - Time allocation and termination
+ //! ```
+ 
++mod correction;
+ mod history;
+ mod killer_moves;
+ mod large_buffer;
+@@ -52,6 +53,7 @@ use crate::board::BoardState;
+ use crate::board::{Move, MoveType};
+ use crate::nnue::NnueStack;
+ use crate::types::PieceType;
++use correction::CorrectionHistory;
+ use params::tp;
+ use std::sync::Arc;
+ 
+@@ -271,6 +273,8 @@ pub struct SearchEngine {
+     /// The move made at each ply of the searched line, as continuation-history context
+     /// (`None` for a null move).
+     played: [Option<PieceTo>; PV_SIZE + 2],
++    /// Learnt static-eval corrections per pawn structure.
++    correction: CorrectionHistory,
+     /// NNUE accumulators along the line being searched.
+     nnue: NnueStack,
+     /// Time manager.
+@@ -315,6 +319,7 @@ impl SearchEngine {
+             history: HistoryTable::new(),
+             continuation: ContinuationHistory::new(),
+             played: [None; PV_SIZE + 2],
++            correction: CorrectionHistory::new(),
+             nnue: NnueStack::new(MAX_DEPTH as usize + 2),
+             time_manager: TimeManager::default(),
+             stats: SearchStats::default(),
+@@ -351,6 +356,7 @@ impl SearchEngine {
+         self.killers.clear();
+         self.history.clear();
+         self.continuation.clear();
++        self.correction.clear();
+         self.stats.reset();
+         self.pv_len = [0; PV_SIZE];
+         for buf in &mut self.move_buffers {
+@@ -985,15 +991,21 @@ impl SearchEngine {
+         // Static evaluation for pruning decisions. Every use is guarded by `!in_check`, so it is
+         // not computed in check (`NO_EVAL`), and an eval stored with the TT entry is reused.
+         let in_check = board.is_in_check();
+-        let static_eval = if in_check {
++        let raw_eval = if in_check {
+             NO_EVAL
+         } else {
+             hash_entry
+                 .and_then(|e| e.static_eval())
+                 .unwrap_or_else(|| self.static_eval(board))
+         };
+-        // Stored with this node's TT entry so the next visit can skip the evaluation.
+-        let tt_eval = (!in_check).then_some(static_eval);
++        // The raw eval is stored with this node's TT entry so the next visit can skip the
++        // evaluation; pruning uses it corrected by the pawn-structure correction history.
++        let tt_eval = (!in_check).then_some(raw_eval);
++        let static_eval = if in_check {
++            NO_EVAL
++        } else {
++            self.corrected_eval(board, raw_eval)
++        };
+ 
+         // Improving: the static eval is higher than it was two plies ago, so this side is
+         // doing better than the line suggested. Pruning can be a little bolder when it is
+@@ -1361,6 +1373,11 @@ impl SearchEngine {
+                             );
+                         }
+ 
++                        // A quiet cutoff above the eval says the eval was too low.
++                        if excluded.is_none() && !in_check && !is_tactical && score > static_eval {
++                            self.correction.update(board, depth, score, raw_eval);
++                        }
++
+                         // Store in TT with adjusted mate score (not from a verification search).
+                         if excluded.is_none() {
+                             let stored_score =
+@@ -1389,6 +1406,15 @@ impl SearchEngine {
+         };
+ 
+         if excluded.is_none() {
++            // Learn from a result whose bound points the right way: an exact score, or an
++            // upper bound below the eval. Not when a capture was best (the eval of a position
++            // with a capture pending says little about its pawn structure).
++            let quiet_best = best_move.is_none_or(|m| !self.is_tactical(&m));
++            let consistent = entry_type == EntryType::Exact || best_score < static_eval;
++            if !in_check && quiet_best && consistent && best_score > -INFINITY {
++                self.correction.update(board, depth, best_score, raw_eval);
++            }
++
+             let stored_score = TranspositionTable::adjust_score_for_storage(best_score, ply);
+             self.tt_store(
+                 hash,
+@@ -1454,14 +1480,19 @@ impl SearchEngine {
+         // stand pat and every use below is guarded, so the eval is skipped; an eval stored
+         // with the TT entry is reused.
+         let in_check = board.is_in_check();
+-        let stand_pat = if in_check {
++        let raw_eval = if in_check {
+             -INFINITY
+         } else {
+             tt_entry
+                 .and_then(|e| e.static_eval())
+                 .unwrap_or_else(|| self.static_eval(board))
+         };
+-        let tt_eval = (!in_check).then_some(stand_pat);
++        let tt_eval = (!in_check).then_some(raw_eval);
++        let stand_pat = if in_check {
++            -INFINITY
++        } else {
++            self.corrected_eval(board, raw_eval)
++        };
+ 
+         if !in_check {
+             if stand_pat >= beta {
+@@ -1833,6 +1864,16 @@ impl SearchEngine {
+         self.nnue.evaluate(board)
+     }
+ 
++    /// `raw` (the static eval of `board`) with the correction history applied. Drawn material
++    /// stays exactly 0.
++    #[inline]
++    fn corrected_eval(&self, board: &Board, raw: i32) -> i32 {
++        if raw == 0 && board.is_drawn_material() {
++            return 0;
++        }
++        self.correction.correct(board, raw)
++    }
++
+     /// Seed the repetition path with the game history since the last irreversible move.
+     fn seed_path(&mut self, board: &Board) {
+         let history = board.game_history_hashes();
