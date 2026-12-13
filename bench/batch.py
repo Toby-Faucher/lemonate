@@ -92,12 +92,15 @@ def pool(*args):
 
 
 def push(path, name):
-    """Copy a static binary to ~/bin/NAME on the host (batch-pool refuses anything not static). Returns NAME."""
-    path = Path(path)
-    staged = path.parent / name
-    if staged != path:
+    """Copy a static binary to ~/bin/NAME on the host (batch-pool refuses anything not static). Returns NAME.
+    batch-pool names the remote file after the local one, so it is staged under NAME in a temporary directory
+    (the source may be a read-only store path)."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as t:
+        staged = Path(t) / name
         shutil.copy2(path, staged)
-    r = pool("push", HOST, str(staged))
+        staged.chmod(0o755)
+        r = pool("push", HOST, str(staged))
     if r.returncode:
         sys.exit(f"batch-pool push {name} failed: {(r.stderr or r.stdout).strip()[-400:]}")
     return name
