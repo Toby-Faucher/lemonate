@@ -40,6 +40,8 @@ fn history_malus(depth: i32) -> i32 {
 pub struct HistoryTable {
     /// History scores: [color][from_square][to_square]
     history: [[[i32; 64]; 64]; 2],
+    /// Capture history scores: [color][attacker piece type][to_square][captured piece type]
+    capture: [[[[i32; 6]; 64]; 6]; 2],
 }
 
 impl HistoryTable {
@@ -47,11 +49,13 @@ impl HistoryTable {
     pub fn new() -> Self {
         Self {
             history: [[[0; 64]; 64]; 2],
+            capture: [[[[0; 6]; 64]; 6]; 2],
         }
     }
 
     /// Clear all history scores (call at start of new game).
     pub fn clear(&mut self) {
+        self.capture = [[[[0; 6]; 64]; 6]; 2];
         for color in &mut self.history {
             for from in color {
                 from.fill(0);
@@ -116,6 +120,9 @@ impl HistoryTable {
     /// overflow and maintain relevance of recent moves.
     /// Divides all scores by 2.
     pub fn age(&mut self) {
+        for v in self.capture.iter_mut().flatten().flatten().flatten() {
+            *v /= 2;
+        }
         for color in &mut self.history {
             for from in color {
                 for to in from {
@@ -144,6 +151,47 @@ impl HistoryTable {
             if mv != best_move {
                 self.update_penalty(color, mv, depth);
             }
+        }
+    }
+
+    /// Capture history score of a capture; 0 for a non-capture.
+    #[inline]
+    pub fn get_capture(&self, color: Color, mv: &Move) -> i32 {
+        match mv.captured {
+            Some(c) => {
+                self.capture[color as usize][mv.piece.piece_type as usize][mv.to.index()]
+                    [c.piece_type as usize]
+            }
+            None => 0,
+        }
+    }
+
+    /// Capture history after a beta cutoff: a bonus for the cutoff move when it is a
+    /// capture (`best` is `None` when a quiet move cut off), a malus for the captures
+    /// searched before it that failed to raise alpha.
+    pub fn update_captures(
+        &mut self,
+        color: Color,
+        best: Option<&Move>,
+        failed: &[Move],
+        depth: i32,
+    ) {
+        if let Some(mv) = best {
+            self.bump_capture(color, mv, history_bonus(depth));
+        }
+        let malus = history_malus(depth);
+        for mv in failed {
+            self.bump_capture(color, mv, -malus);
+        }
+    }
+
+    fn bump_capture(&mut self, color: Color, mv: &Move, bonus: i32) {
+        if let Some(c) = mv.captured {
+            gravity(
+                &mut self.capture[color as usize][mv.piece.piece_type as usize][mv.to.index()]
+                    [c.piece_type as usize],
+                bonus,
+            );
         }
     }
 }
@@ -399,5 +447,45 @@ mod tests {
         assert!(table.get(Color::White, &best) > 0);
         assert!(table.get(Color::White, &failed1) < 0);
         assert!(table.get(Color::White, &failed2) < 0);
+    }
+
+    fn capture(from: &str, to: &str, piece_type: PieceType, victim: PieceType) -> Move {
+        Move {
+            move_type: MoveType::Capture,
+            captured: Some(Piece {
+                piece_type: victim,
+                color: Color::Black,
+            }),
+            ..make_move(from, to, piece_type)
+        }
+    }
+
+    #[test]
+    fn capture_history_bonus_malus_clamp_age_clear() {
+        let mut table = HistoryTable::new();
+        let good = capture("f3", "e5", PieceType::Knight, PieceType::Pawn);
+        let bad = capture("d1", "d7", PieceType::Queen, PieceType::Pawn);
+        let quiet = make_move("e2", "e4", PieceType::Pawn);
+
+        table.update_captures(Color::White, Some(&good), &[bad], 5);
+        assert!(table.get_capture(Color::White, &good) > 0);
+        assert!(table.get_capture(Color::White, &bad) < 0);
+        assert_eq!(table.get_capture(Color::Black, &good), 0);
+        assert_eq!(table.get_capture(Color::White, &quiet), 0);
+        // The quiet table is untouched.
+        assert_eq!(table.get(Color::White, &good), 0);
+
+        for _ in 0..1000 {
+            table.update_captures(Color::White, Some(&good), &[bad], 20);
+        }
+        assert!(table.get_capture(Color::White, &good) <= MAX_HISTORY_SCORE);
+        assert!(table.get_capture(Color::White, &bad) >= -MAX_HISTORY_SCORE);
+
+        let before = table.get_capture(Color::White, &good);
+        table.age();
+        assert_eq!(table.get_capture(Color::White, &good), before / 2);
+        table.clear();
+        assert_eq!(table.get_capture(Color::White, &good), 0);
+        assert_eq!(table.get_capture(Color::White, &bad), 0);
     }
 }

@@ -1155,6 +1155,10 @@ impl SearchEngine {
         // behavior is identical to the unbounded Vec.
         let mut quiets_tried = [Move::NONE; MAX_MOVES];
         let mut quiets_len = 0usize;
+        // Captures that failed to raise alpha, for capture history maluses. Left
+        // uninitialized: only the prefix `..caps_len` is ever written or read.
+        let mut caps_tried = [const { std::mem::MaybeUninit::<Move>::uninit() }; MAX_MOVES];
+        let mut caps_len = 0usize;
 
         // Futility pruning conditions
         let can_futility_prune = !is_pv
@@ -1329,6 +1333,10 @@ impl SearchEngine {
                     quiets_len += 1;
                 }
             }
+            if is_capture && score <= alpha && caps_len < caps_tried.len() {
+                caps_tried[caps_len].write(mv);
+                caps_len += 1;
+            }
 
             // Update best score.
             if score > best_score {
@@ -1358,6 +1366,19 @@ impl SearchEngine {
                     // Beta cutoff.
                     if score >= beta {
                         self.stats.beta_cutoffs += 1;
+
+                        // Capture history: bonus for a capture cutoff, malus for failed captures.
+                        // SAFETY: slots `..caps_len` were written above, and `MaybeUninit<Move>`
+                        // has the same layout as `Move`.
+                        let caps = unsafe {
+                            std::slice::from_raw_parts(caps_tried.as_ptr().cast::<Move>(), caps_len)
+                        };
+                        self.history.update_captures(
+                            board.side_to_move(),
+                            is_capture.then_some(&mv),
+                            caps,
+                            depth,
+                        );
 
                         // Update heuristics for quiet moves.
                         if !is_capture {
