@@ -77,6 +77,17 @@ How it keeps a busy dev box from deciding the verdict:
   (REGRESS), 2 to 6 rounds. Undecided at 6 rounds, it fails only if the slowdown is significant
   (interval above zero) and its estimate is over the tolerance.
 
+**Quiet machine first.** `compare` and `check` wait until the 1-minute load average is below
+`quiet_load` (config.json, 1.0), printing the load every 15 s, and give up after `quiet_wait_s`
+(1800 s) with exit 4 (the hook then warns and pushes). While measuring they sample the CPUs busy
+outside their own engines in 5 s windows; min/median/max go in the git note (`load_outside`, with
+`noisy`), and a max over the threshold prints a NOISY warning, marks the verdict `PASS (NOISY)`, and
+keeps the hook from reusing that PASS. Change the threshold with `--max-load 2` or
+`LEMONATE_BENCH_MAX_LOAD=2`, the wait with `--wait-timeout`/`LEMONATE_BENCH_WAIT_TIMEOUT`; skip the
+wait (still sampled and warned) with `--no-wait` or `LEMONATE_BENCH_NO_WAIT=1`. A speed-only change
+passes the gate only on a run without the warning: a profiling A/B at load 2.4-2.8 read +0.3% (CI
+0.960 .. 1.053) for a change that read +7.1% on a quiet bawn.
+
 Measured on bawn at load 10-15: an identical binary reads +0.03% (95% CI -0.12 .. +0.18) after
 16 pairs, and per-pair noise is about 0.35%. Sharing a core compresses slowdowns: a spin loop that
 costs 22% measured one side at a time reads +12% here, and the 1% tolerance is roughly 2% single-threaded. That

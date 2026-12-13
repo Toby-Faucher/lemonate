@@ -27,6 +27,7 @@ while read -r _lref lsha rref _rsha; do
   case $? in
     0) recorded=1 ;;
     3) blocked=1 ;;
+    4) echo "bench check: bawn stayed busy, no clean timing for ${lsha:0:7}; pushing anyway" >&2 ;;
     *) echo "bench check: could not run for ${lsha:0:7}; pushing anyway" >&2 ;;
   esac
 done

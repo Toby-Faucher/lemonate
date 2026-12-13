@@ -369,5 +369,76 @@ class Builders(unittest.TestCase):
             self.assertEqual(built, [("h1", "abc", None)])
 
 
+class LoadGuard(unittest.TestCase):
+    def fake_clock(self):
+        t = [0.0]
+        return t, (lambda: t[0]), (lambda s: t.__setitem__(0, t[0] + s))
+
+    def test_starts_at_once_when_quiet(self):
+        _, clock, sleep = self.fake_clock()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(bench.wait_for_quiet(1.0, 60, read_load=lambda: 0.4, sleep=sleep, clock=clock), 0.4)
+
+    def test_waits_until_load_drops(self):
+        t, clock, sleep = self.fake_clock()
+        loads = iter([3.0, 2.0, 0.9])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(bench.wait_for_quiet(1.0, 600, read_load=lambda: next(loads), sleep=sleep, clock=clock), 0.9)
+        self.assertEqual(t[0], 30)
+        self.assertIn("waiting for a quiet machine: 1-min load 3.00", out.getvalue())
+
+    def test_times_out_with_its_own_exit_code(self):
+        _, clock, sleep = self.fake_clock()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit) as cm:
+            bench.wait_for_quiet(1.0, 60, read_load=lambda: 2.5, sleep=sleep, clock=clock)
+        self.assertEqual(cm.exception.code, bench.EXIT_BUSY)
+        self.assertIn("gave up after 60s", err.getvalue())
+
+    def test_monitor_subtracts_our_own_engines(self):
+        # 16 engines busy plus 2 CPUs of someone else's build, then the build stops.
+        t, busy, own = [0.0], [0.0], [0.0]
+        m = bench.LoadMonitor(lambda: own[0], busy_ms=lambda: busy[0], clock=lambda: t[0], count_self=False)
+        m.sample()
+        for outside in (2.0, 2.0, 0.0, 0.0, 0.0):
+            t[0] += 1
+            own[0] += 16 * 1000
+            busy[0] += (16 + outside) * 1000
+            m.sample()
+        self.assertEqual(m.summary(), {"min": 0.0, "median": 0.0, "max": 2.0, "n": 5})
+
+    def test_monitor_skips_a_short_tail_unless_it_is_the_only_window(self):
+        t, busy = [0.0], [0.0]
+        m = bench.LoadMonitor(lambda: 0, busy_ms=lambda: busy[0], clock=lambda: t[0], count_self=False)
+        m.sample()
+        t[0], busy[0] = 0.2, 800.0  # 4 CPUs for 0.2 s: a blip
+        m.sample(force=True)
+        self.assertEqual(m.samples, [4.0])
+        t[0], busy[0] = 5.2, 1800.0
+        m.sample()
+        t[0], busy[0] = 5.4, 2600.0
+        m.sample(force=True)
+        self.assertEqual(m.samples, [4.0, 0.2])
+
+    def test_report_warns_only_over_the_threshold(self):
+        lines, noisy = bench.load_report({"min": 0.1, "median": 0.3, "max": 0.8, "n": 9}, 1.0)
+        self.assertFalse(noisy)
+        self.assertEqual(len(lines), 1)
+        lines, noisy = bench.load_report({"min": 0.1, "median": 1.4, "max": 2.8, "n": 9}, 1.0)
+        self.assertTrue(noisy)
+        self.assertIn("NOISY", "\n".join(lines))
+
+    def test_options_flags_beat_env_beat_config(self):
+        a = Namespace(max_load=None, no_wait=False, wait_timeout=None)
+        with mock.patch.dict(bench.os.environ, {}, clear=True):
+            self.assertEqual(bench.load_opts(a), (bench.CONFIG["quiet_load"], True, bench.CONFIG["quiet_wait_s"]))
+        env = {"LEMONATE_BENCH_MAX_LOAD": "3", "LEMONATE_BENCH_NO_WAIT": "1", "LEMONATE_BENCH_WAIT_TIMEOUT": "5"}
+        with mock.patch.dict(bench.os.environ, env, clear=True):
+            self.assertEqual(bench.load_opts(a), (3.0, False, 5.0))
+            self.assertEqual(bench.load_opts(Namespace(max_load=2.0, no_wait=False, wait_timeout=9)), (2.0, False, 9))
+
+
 if __name__ == "__main__":
     unittest.main()

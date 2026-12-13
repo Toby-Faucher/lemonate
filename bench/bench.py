@@ -713,6 +713,125 @@ def cmd_run(args):
 # ----------------------------------------------------------------------------- compare
 
 
+# ----------------------------------------------------------------------------- load guard
+#
+# Speed A/Bs on a busy bawn come out as noise, so `compare` and `check` first wait for the 1-minute
+# load average to drop below a threshold, then sample the machine while they measure. The 1-minute
+# average would count our own engines (16 in `check`), so the samples instead read the CPUs busy
+# outside our engines: busy time from /proc/stat minus our own CPU time, in 5-second windows
+# (1-second windows catch harmless blips on an idle bawn).
+
+EXIT_BUSY = 4  # timed out waiting for a quiet machine; the pre-push hook warns and lets the push go
+
+
+def load_opts(args):
+    """(threshold, wait, timeout_s) from the flags, else LEMONATE_BENCH_* env, else config.json."""
+    env = os.environ
+    thr = args.max_load if args.max_load is not None else float(env.get("LEMONATE_BENCH_MAX_LOAD", CONFIG["quiet_load"]))
+    wait = not (args.no_wait or env.get("LEMONATE_BENCH_NO_WAIT", "") not in ("", "0"))
+    timeout = args.wait_timeout if args.wait_timeout is not None else \
+        float(env.get("LEMONATE_BENCH_WAIT_TIMEOUT", CONFIG["quiet_wait_s"]))
+    return thr, wait, timeout
+
+
+def wait_for_quiet(threshold, timeout_s, read_load=lambda: os.getloadavg()[0], sleep=time.sleep,
+                   clock=time.monotonic, poll_s=15):
+    """Block until the 1-minute load average is below `threshold`; exit with EXIT_BUSY after `timeout_s`."""
+    t0 = clock()
+    load = read_load()
+    if load < threshold:
+        print(f"load {load:.2f} < {threshold}: quiet enough, starting", flush=True)
+        return load
+    print(f"waiting for a quiet machine: 1-min load {load:.2f}, need < {threshold} "
+          f"(up to {timeout_s:.0f}s; --no-wait or LEMONATE_BENCH_NO_WAIT=1 to skip)", flush=True)
+    while True:
+        if clock() - t0 >= timeout_s:
+            print(f"gave up after {timeout_s:.0f}s: 1-min load still {load:.2f} (need < {threshold}). A timing "
+                  "on a busy machine is noise; retry when it is quiet, or raise --max-load / pass --no-wait "
+                  "and accept the warning.", file=sys.stderr)
+            sys.exit(EXIT_BUSY)
+        sleep(min(poll_s, max(0.0, timeout_s - (clock() - t0))))
+        load = read_load()
+        print(f"  load {load:.2f} after {clock() - t0:.0f}s", flush=True)
+        if load < threshold:
+            print("quiet enough, starting", flush=True)
+            return load
+
+
+def proc_stat_busy_ms():
+    """CPU time spent busy on all CPUs since boot (user nice system irq softirq steal), in ms."""
+    f = Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]
+    return sum(int(f[i]) for i in (0, 1, 2, 5, 6, 7)) * 1000 / os.sysconf("SC_CLK_TCK")
+
+
+class LoadMonitor:
+    """Samples outside load (CPUs busy with anything but `own_ms()`'s processes) every `every_s`."""
+
+    def __init__(self, own_ms, busy_ms=proc_stat_busy_ms, clock=time.monotonic, every_s=5.0, count_self=True):
+        # count_self: bench.py's own threads (pumping engine output) are ours too, not outside load.
+        self.own_ms, self.busy_ms, self.clock, self.every_s = own_ms, busy_ms, clock, every_s
+        self.count_self = count_self
+        self.samples = []
+        self._last = None
+        self._stop = threading.Event()
+        self._thread = None
+
+    def sample(self, force=False):
+        """One sample per window; a window under a second (the tail at stop) is too spiky to count unless it is all we have."""
+        now = (self.clock(), self.busy_ms(), self.own_ms() + (time.process_time() * 1000 if self.count_self else 0))
+        if self._last:
+            dt = (now[0] - self._last[0]) * 1000
+            if dt < 1000 and not (force and not self.samples):
+                return
+            if dt > 0:
+                self.samples.append(max(0.0, ((now[1] - self._last[1]) - (now[2] - self._last[2])) / dt))
+        self._last = now
+
+    def start(self):
+        self.sample()
+
+        def loop():
+            while not self._stop.wait(self.every_s):
+                try:
+                    self.sample()
+                except (OSError, ValueError):
+                    pass  # an engine exiting mid-read; the next sample catches up
+        self._thread = threading.Thread(target=loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join()
+        try:
+            self.sample(force=True)
+        except (OSError, ValueError):
+            pass
+        return self.summary()
+
+    def summary(self):
+        s = self.samples
+        if not s:
+            return None
+        return {"min": round(min(s), 2), "median": round(statistics.median(s), 2), "max": round(max(s), 2), "n": len(s)}
+
+
+def load_report(summary, threshold):
+    """Summary lines about outside load; a loud warning when it went over the threshold. Returns (lines, noisy)."""
+    if not summary:
+        return ["outside load: no samples"], False
+    line = (f"outside load during the run (CPUs busy besides our engines): "
+            f"min {summary['min']:.2f}, median {summary['median']:.2f}, max {summary['max']:.2f}")
+    if summary["max"] <= threshold:
+        return [line], False
+    bar = "!" * 78
+    return [line, bar,
+            f"!! NOISY: outside load reached {summary['max']:.2f}, above the {threshold} threshold.",
+            "!! Treat this timing as noise, not as a clean result. Rerun on a quiet machine.",
+            bar], True
+
+
 def bootstrap_ratio(a, b, n=4000, seed=1):
     """95% CI of median(a)/median(b)."""
     rng = random.Random(seed)
@@ -726,6 +845,9 @@ def bootstrap_ratio(a, b, n=4000, seed=1):
 
 
 def cmd_compare(args):
+    thr, wait, timeout = load_opts(args)
+    if wait:
+        wait_for_quiet(thr, timeout)
     builder = Builder(args.builder)
     sides = []
     jobs = []
@@ -756,6 +878,7 @@ def cmd_compare(args):
     nodes = [None, None]
     order = list(range(2))
     print(f"comparing {sides[0][0]} (A) vs {sides[1][0]} (B), {args.runs} interleaved runs each")
+    mon = LoadMonitor(lambda: sum(e.cpu_ms() for e in engines)).start()
     for r in range(args.runs):
         random.shuffle(order)  # alternate who goes first so ordering effects cancel
         for i in order:
@@ -765,6 +888,7 @@ def cmd_compare(args):
             totals[i].append(sum(t))
             nodes[i] = sum(n)
         print(f"  run {r + 1}: A {totals[0][-1]:.0f} ms   B {totals[1][-1]:.0f} ms", flush=True)
+    load = mon.stop()
     for e in engines:
         e.close()
     ma, mb = statistics.median(totals[0]), statistics.median(totals[1])
@@ -782,6 +906,7 @@ def cmd_compare(args):
     else:
         print(f"nodes differ: A {nodes[0]:,} vs B {nodes[1]:,} ({(nodes[1] / nodes[0] - 1) * 100:+.1f}%): search behaviour changed, "
               "so 'faster' may mean 'searches less' - check strength with the SPRT gate")
+    print("\n".join(load_report(load, thr)[0]))
 
 
 # ----------------------------------------------------------------------------- check (pre-push gate)
@@ -1033,11 +1158,14 @@ def cmd_check(args):
     if args.hook and cand["commit"] != "WORKTREE":
         for row in all_notes():
             if (row.get("cand_srchash"), row.get("base_srchash"), row.get("tol_pct")) == (cand["srchash"], base["srchash"], tol) \
-                    and row.get("verdict") == "PASS":
+                    and row.get("verdict") == "PASS" and not row.get("noisy"):
                 print(f"verdict: PASS (same source already checked on {row['cand'][:7]}: {row['est_pct']:+.2f}%)")
                 return 0
-    env, rustc = rust_env()
+    thr, wait, timeout = load_opts(args)
     lock = check_lock()  # noqa: F841 (held until the process exits)
+    if wait:
+        wait_for_quiet(thr, timeout)
+    env, rustc = rust_env()
     t0 = time.time()
     bindir = native_build_sides([base, cand], env, rustc)
     t_build = time.time() - t0
@@ -1093,6 +1221,7 @@ def cmd_check(args):
         return res
 
     samples, stats = [], None
+    mon = LoadMonitor(lambda: sum(e.cpu_ms() for es in workers for e in es.values())).start()
     t1 = time.time()
     with ThreadPoolExecutor(max_workers=len(cores)) as ex:
         for rnd in range(1, args.max_rounds + 1):
@@ -1108,6 +1237,8 @@ def cmd_check(args):
                   f"(95% CI {stats['lo_pct']:+.2f} .. {stats['hi_pct']:+.2f})", flush=True)
             if rnd >= args.min_rounds and stats["verdict"]:
                 break
+    outside = mon.stop()
+    load_lines, noisy = load_report(outside, thr)
     for es in workers:
         for e in es.values():
             e.close()
@@ -1127,6 +1258,7 @@ def cmd_check(args):
         "ttd_pct": round((b_ms / a_ms - 1) * 100, 3), "build_s": round(t_build), "measure_s": round(time.time() - t1),
         "cfg": suite_hash(), "measured": int(time.time()),
         "env": {**env_info(), "pinned_cpu": cores, "rustc": rustc, "load1": round(load, 2)},
+        "load_outside": outside, "max_load": thr, "noisy": noisy,
     }
     print(f"\nbase {base['short']}: {a_ms:.0f} ms CPU, {a_nodes:,} nodes | cand {cand['short']}: {b_ms:.0f} ms CPU, {b_nodes:,} nodes")
     if a_nodes == b_nodes:
@@ -1142,7 +1274,8 @@ def cmd_check(args):
     if cand["commit"] != "WORKTREE" and not args.no_record:
         write_note(cand["commit"], row)
         print(f"recorded in git notes ({NOTES_REF}) on {cand['short']}")
-    print(f"verdict: {verdict}{' (undecided at the run limit)' if forced else ''}: "
+    print("\n".join(load_lines))
+    print(f"verdict: {verdict}{' (undecided at the run limit)' if forced else ''}{' (NOISY)' if noisy else ''}: "
           f"CPU time per node {stats['est_pct']:+.2f}% (95% CI {stats['lo_pct']:+.2f} .. {stats['hi_pct']:+.2f}), tolerance {tol}%")
     return EXIT_REGRESS if verdict == "REGRESS" else 0
 
@@ -1484,6 +1617,15 @@ def cmd_report(args):
     print(f"wrote {out}")
 
 
+def load_args(p):
+    p.add_argument("--max-load", type=float, help="wait for the 1-min load average to drop below this; warn if "
+                   "outside load passes it during the run (default: LEMONATE_BENCH_MAX_LOAD or config quiet_load)")
+    p.add_argument("--no-wait", action="store_true", help="start at once (also LEMONATE_BENCH_NO_WAIT=1); "
+                   "the run is still sampled and warned about")
+    p.add_argument("--wait-timeout", type=float, help="seconds to wait for a quiet machine before giving up with "
+                   f"exit {EXIT_BUSY} (default: LEMONATE_BENCH_WAIT_TIMEOUT or config quiet_wait_s)")
+
+
 def builder_arg(p):
     p.add_argument("--builder", choices=["native", "podman"],
                    help="how to build: native cargo (default, see config.json) or the podman image")
@@ -1508,6 +1650,7 @@ def main():
     s.add_argument("b")
     s.add_argument("--runs", type=int, default=8)
     s.set_defaults(fn=cmd_compare)
+    load_args(s)
     builder_arg(s)
     s = sub.add_parser("check", help="pre-push gate: is REV slower than its main base?")
     s.add_argument("rev", nargs="?", default="HEAD", help="commit to check, or WORKTREE (default HEAD)")
@@ -1520,6 +1663,7 @@ def main():
     s.add_argument("--no-record", action="store_true", help="do not write the result to git notes")
     s.add_argument("--hook", action="store_true", help="reuse an earlier PASS for the same source pair")
     s.set_defaults(fn=cmd_check)
+    load_args(s)
     s = sub.add_parser("checks", help="stored check results (and STS scores) along the history")
     s.add_argument("rev", nargs="?", default="HEAD")
     s.add_argument("--limit", type=int, default=100)
