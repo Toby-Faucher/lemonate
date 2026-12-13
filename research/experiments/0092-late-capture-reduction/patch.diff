@@ -1,0 +1,54 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 62ed4d0..35bc045 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1212,17 +1212,26 @@ impl SearchEngine {
+ 
+             // SEE pruning: a capture that loses material by more than a depth-scaled margin
+             // is not worth searching in a non-PV node. The first move is always searched.
+-            if !is_pv
++            let see_for_pruning = (!is_pv
+                 && !in_check
+                 && is_capture
+                 && move_count > 1
+                 && depth <= SEE_PRUNE_MAX_DEPTH
+-                && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
+-                && see(board, &mv) < -tp!(SEE_PRUNE_MARGIN) * depth
+-            {
++                && best_score > -(MATE_SCORE - MAX_DEPTH as i32))
++                .then(|| see(board, &mv));
++            if see_for_pruning.is_some_and(|value| value < -tp!(SEE_PRUNE_MARGIN) * depth) {
+                 continue;
+             }
+ 
++            // Scout late losing captures one ply shallower, reusing the pruning SEE.
++            let capture_lmr_applies = !is_pv
++                && !in_check
++                && move_count > 3
++                && depth >= 3
++                && is_capture
++                && !matches!(mv.move_type, MoveType::Promotion(_))
++                && see_for_pruning.unwrap_or_else(|| see(board, &mv)) < 0;
++
+             // Futility pruning - skip quiet moves that can't raise alpha.
+             // Never prune moves that give check: they are tactical even
+             // though is_tactical() can't see that before the move is made.
+@@ -1258,7 +1267,8 @@ impl SearchEngine {
+                 && move_count > (tp!(LMP_BASE) + depth * depth) as usize
+                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32);
+             let gives_check =
+-                (futility_prunable || lmp_prunable || lmr_applies).then(|| board.gives_check(&mv));
++                (futility_prunable || lmp_prunable || lmr_applies || capture_lmr_applies)
++                    .then(|| board.gives_check(&mv));
+             if futility_prunable && gives_check == Some(false) {
+                 continue;
+             }
+@@ -1281,6 +1291,8 @@ impl SearchEngine {
+             // Late move reductions (never for moves that give check).
+             let reduction = if lmr_applies && gives_check == Some(false) {
+                 lmr_reduction
++            } else if capture_lmr_applies && gives_check == Some(false) {
++                1
+             } else {
+                 0
+             };
