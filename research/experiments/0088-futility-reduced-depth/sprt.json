@@ -1,0 +1,30 @@
+{
+  "games": 2884,
+  "wins": 819,
+  "losses": 720,
+  "draws": 1345,
+  "elo": 11.93,
+  "elo_err": 7.82,
+  "llr": 2.96,
+  "verdict": "H1",
+  "penta": [
+    36,
+    337,
+    617,
+    396,
+    56
+  ],
+  "nelo": 19.36,
+  "nelo_err": 12.68,
+  "wall_s": 10093,
+  "machine": "proxmox",
+  "tool": "fastchess",
+  "model": "logistic",
+  "tc": "10+0.1",
+  "bounds": [
+    0,
+    5
+  ],
+  "game_cap": 16000,
+  "budget": 4000
+}
