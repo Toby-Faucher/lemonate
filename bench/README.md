@@ -77,6 +77,15 @@ How it keeps a busy dev box from deciding the verdict:
   (REGRESS), 2 to 6 rounds. Undecided at 6 rounds, it fails only if the slowdown is significant
   (interval above zero) and its estimate is over the tolerance.
 
+**E-core gate: `check --cores efficiency`.** An SPRT keeps CPUs 0-15 loaded, so the P-core gate never
+sees a quiet machine beside one. This mode measures on the E-cores 16-19 (`check_cores_efficiency`, two
+slots of two cores): base and candidate run at the same time, one core each, with the core and the
+start order drawn at random per position. Same ratio, stop rule and tolerance; with 2 pairs per round
+the default is 8-24 rounds (16-48 pairs, as before). It waits on, and flags NOISY by, only the busy time
+of CPUs 16-19 outside its own engines (5 s windows, CPUs-worth, same `quiet_load`/`noisy_load`): a stray
+build there blocks it, an SPRT on 0-15 does not. Notes get `"cores": "efficiency"`; `--hook` reuses only
+a PASS of the same mode. Pre-push hook: `LEMONATE_BENCH_CORES=efficiency git push`.
+
 **Quiet machine first.** `compare` and `check` wait until the 1-minute load average is below
 `quiet_load` (config.json, 1.0), printing the load every 15 s, and give up after `quiet_wait_s`
 (1800 s) with exit 4 (the hook then warns and pushes). While measuring they sample the CPUs busy

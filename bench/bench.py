@@ -739,24 +739,26 @@ def load_opts(args):
 
 
 def wait_for_quiet(threshold, timeout_s, read_load=lambda: os.getloadavg()[0], sleep=time.sleep,
-                   clock=time.monotonic, poll_s=15):
-    """Block until the 1-minute load average is below `threshold`; exit with EXIT_BUSY after `timeout_s`."""
+                   clock=time.monotonic, poll_s=15, label=None):
+    """Block until the 1-minute load average is below `threshold`; exit with EXIT_BUSY after `timeout_s`.
+    `read_load` and `label` swap in another measure (the E-core busy figure of `check --cores efficiency`)."""
+    short, long = label or "load", label or "1-min load"
     t0 = clock()
     load = read_load()
     if load < threshold:
-        print(f"load {load:.2f} < {threshold}: quiet enough, starting", flush=True)
+        print(f"{short} {load:.2f} < {threshold}: quiet enough, starting", flush=True)
         return load
-    print(f"waiting for a quiet machine: 1-min load {load:.2f}, need < {threshold} "
+    print(f"waiting for a quiet machine: {long} {load:.2f}, need < {threshold} "
           f"(up to {timeout_s:.0f}s; --no-wait or LEMONATE_BENCH_NO_WAIT=1 to skip)", flush=True)
     while True:
         if clock() - t0 >= timeout_s:
-            print(f"gave up after {timeout_s:.0f}s: 1-min load still {load:.2f} (need < {threshold}). A timing "
+            print(f"gave up after {timeout_s:.0f}s: {long} still {load:.2f} (need < {threshold}). A timing "
                   "on a busy machine is noise; retry when it is quiet, or raise --max-load / pass --no-wait "
                   "and accept the warning.", file=sys.stderr)
             sys.exit(EXIT_BUSY)
         sleep(min(poll_s, max(0.0, timeout_s - (clock() - t0))))
         load = read_load()
-        print(f"  load {load:.2f} after {clock() - t0:.0f}s", flush=True)
+        print(f"  {short} {load:.2f} after {clock() - t0:.0f}s", flush=True)
         if load < threshold:
             print("quiet enough, starting", flush=True)
             return load
@@ -766,6 +768,33 @@ def proc_stat_busy_ms():
     """CPU time spent busy on all CPUs since boot (user nice system irq softirq steal), in ms."""
     f = Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]
     return sum(int(f[i]) for i in (0, 1, 2, 5, 6, 7)) * 1000 / os.sysconf("SC_CLK_TCK")
+
+
+def proc_stat_cpus_busy_ms(cpus, text=None):
+    """Busy CPU time (same fields as `proc_stat_busy_ms`), in ms, summed over the CPUs in `cpus` only,
+    from the per-CPU `cpuN` lines of /proc/stat (`text`: a snapshot, default the live file)."""
+    if text is None:
+        text = Path("/proc/stat").read_text()
+    want = {f"cpu{c}" for c in cpus}
+    found, total = set(), 0
+    for line in text.splitlines():
+        f = line.split()
+        if f and f[0] in want:
+            found.add(f[0])
+            total += sum(int(f[1 + i]) for i in (0, 1, 2, 5, 6, 7))
+    if found != want:
+        raise ValueError(f"/proc/stat has no line for {', '.join(sorted(want - found))}")
+    return total * 1000 / os.sysconf("SC_CLK_TCK")
+
+
+def read_cpus_busy(cpus, window_s=5.0, busy_ms=proc_stat_cpus_busy_ms, sleep=time.sleep, clock=time.monotonic):
+    """Busy CPUs-worth on `cpus` (1.0 = one CPU busy the whole window) over one `window_s` window: the
+    two-snapshot delta of /proc/stat. The unit of the 1-minute load average, so `quiet_load` and
+    `noisy_load` apply to it as they are."""
+    t0, b0 = clock(), busy_ms(cpus)
+    sleep(window_s)
+    t1, b1 = clock(), busy_ms(cpus)
+    return max(0.0, (b1 - b0) / ((t1 - t0) * 1000)) if t1 > t0 else 0.0
 
 
 class LoadMonitor:
@@ -1149,6 +1178,51 @@ def previous_check(cand_commit, limit=200):
     return None
 
 
+EFFICIENCY = "efficiency"  # `check --cores efficiency`: measure on the E-cores in `check_cores_efficiency`
+
+
+def parse_cores(v):
+    """`--cores` value: hyperthread pairs like 0+1,2+3, or the word `efficiency`."""
+    if v == EFFICIENCY:
+        return EFFICIENCY
+    return [[int(c) for c in p.split("+")] for p in v.split(",")]
+
+
+def efficiency_cores(cores):
+    """The E-core slots, checked: each is two distinct CPUs (base on one, candidate on the other) and no
+    CPU is in two slots, or two slots would fight over a core and the pairs would not be independent."""
+    flat = [c for slot in cores for c in slot]
+    if not cores or any(len(slot) != 2 or slot[0] == slot[1] for slot in cores) or len(set(flat)) != len(flat):
+        sys.exit(f"check_cores_efficiency must be pairs of distinct CPUs, none used twice: {cores}")
+    return cores
+
+
+def draw_cpus(rng):
+    """Per position and slot: which of the slot's two CPUs (indices) runs base and which the candidate.
+    Always two different ones. P-core mode: the two hyperthreads; efficiency mode: the two E-cores."""
+    base = rng.randrange(2)
+    return base, 1 - base
+
+
+def check_reuse(rows, cand_srchash, base_srchash, tol, cores_mode):
+    """The stored clean PASS the hook may reuse for this source pair, tolerance and core mode, else None.
+    A row without a `cores` field was measured on the P-cores; the modes never stand in for each other."""
+    for row in rows:
+        if (row.get("cand_srchash"), row.get("base_srchash"), row.get("tol_pct"), row.get("cores")) \
+                == (cand_srchash, base_srchash, tol, cores_mode) \
+                and row.get("verdict") == "PASS" and not row.get("noisy"):
+            return row
+    return None
+
+
+def check_rounds(args, n_slots):
+    """(min, max) rounds. Defaults 2 and 6 rounds of one pair per P-core pair; with fewer slots (the E-cores)
+    the defaults grow in proportion, so a verdict rests on the same number of pairs."""
+    scale = 1 if args.cores != EFFICIENCY else math.ceil(len(CONFIG["check_cores"]) / n_slots)
+    return (args.min_rounds if args.min_rounds is not None else 2 * scale,
+            args.max_rounds if args.max_rounds is not None else 6 * scale)
+
+
 def cmd_check(args):
     tol = args.tolerance if args.tolerance is not None else CONFIG["check_tolerance_pct"]
     cand = native_prepare(args.rev)
@@ -1159,29 +1233,47 @@ def cmd_check(args):
     if base["srchash"] == cand["srchash"]:
         print("verdict: PASS (no source change against the base)")
         return 0
+    efficiency = args.cores == EFFICIENCY
     if args.hook and cand["commit"] != "WORKTREE":
-        for row in all_notes():
-            if (row.get("cand_srchash"), row.get("base_srchash"), row.get("tol_pct")) == (cand["srchash"], base["srchash"], tol) \
-                    and row.get("verdict") == "PASS" and not row.get("noisy"):
-                print(f"verdict: PASS (same source already checked on {row['cand'][:7]}: {row['est_pct']:+.2f}%)")
-                return 0
+        row = check_reuse(all_notes(), cand["srchash"], base["srchash"], tol, EFFICIENCY if efficiency else None)
+        if row:
+            print(f"verdict: PASS (same source already checked on {row['cand'][:7]}: {row['est_pct']:+.2f}%)")
+            return 0
     thr, noisy_thr, wait, timeout = load_opts(args)
     lock = check_lock()  # noqa: F841 (held until the process exits)
-    if wait:
-        wait_for_quiet(thr, timeout)
+    if efficiency:
+        cores = efficiency_cores(CONFIG["check_cores_efficiency"])
+        flat = [c for slot in cores for c in slot]
+        # The SPRT keeps CPUs 0-15 loaded all the time, so the global load average could never drop: only
+        # the E-cores' own busy time (5 s windows) says whether this run would be disturbed.
+        try:
+            proc_stat_cpus_busy_ms(flat)
+        except (OSError, ValueError) as e:
+            sys.exit(f"cannot read the E-cores' load: {e}")
+        if wait:
+            wait_for_quiet(thr, timeout, read_load=lambda: read_cpus_busy(flat),
+                           label=f"E-core busy (CPUs {min(flat)}-{max(flat)})")
+    else:
+        cores = args.cores or CONFIG["check_cores"]
+        if wait:
+            wait_for_quiet(thr, timeout)
+    min_rounds, max_rounds = check_rounds(args, len(cores))
     env, rustc = rust_env()
     t0 = time.time()
     bindir = native_build_sides([base, cand], env, rustc)
     t_build = time.time() - t0
-    cores = args.cores or CONFIG["check_cores"]
     load = os.getloadavg()[0]
-    print(f"measuring on {len(cores)} cores ({' '.join(f'{x}+{y}' for x, y in cores)}, load {load:.1f}); "
-          f"{args.min_rounds}-{args.max_rounds} rounds of {len(cores)} pairs, depth {CONFIG['depth']}", flush=True)
+    if efficiency:
+        print(f"measuring on the E-cores ({' '.join(f'{x}|{y}' for x, y in cores)}, base and candidate on one each); "
+              f"{min_rounds}-{max_rounds} rounds of {len(cores)} pairs, depth {CONFIG['depth']}", flush=True)
+    else:
+        print(f"measuring on {len(cores)} cores ({' '.join(f'{x}+{y}' for x, y in cores)}, load {load:.1f}); "
+              f"{min_rounds}-{max_rounds} rounds of {len(cores)} pairs, depth {CONFIG['depth']}", flush=True)
     positions = load_suite()
     cap = CONFIG["cap_s"]
 
     def start(core):
-        """Four engines per physical core: each side on each of its two hyperthreads."""
+        """Four engines per slot: each side on each of the slot's two CPUs (hyperthreads; E-cores in efficiency mode)."""
         es = {}
         for side, s in enumerate((base, cand)):
             for slot, cpu in enumerate(core):
@@ -1205,8 +1297,8 @@ def cmd_check(args):
         res = [[0.0, 0, 0.0], [0.0, 0, 0.0]]  # cpu ms, nodes, wall ms
         cpu0 = {k: e.cpu_ms() for k, e in es.items()}
         for fen, depth in positions:
-            slot_a = rng.randrange(2)
-            run = [es[0, slot_a], es[1, 1 - slot_a]]
+            slot_a, slot_b = draw_cpus(rng)
+            run = [es[0, slot_a], es[1, slot_b]]
             # Both clear their hash and set up first, then start in random order: a side that set up
             # while the other already searched would slow it, and a fixed start order is a bias.
             if not all(e.prepare(fen) for e in run):
@@ -1225,10 +1317,15 @@ def cmd_check(args):
         return res
 
     samples, stats = [], None
-    mon = LoadMonitor(lambda: sum(e.cpu_ms() for es in workers for e in es.values())).start()
+    own_ms = lambda: sum(e.cpu_ms() for es in workers for e in es.values())  # noqa: E731
+    if efficiency:
+        # Only the E-cores' busy time, minus our engines on them (bench.py itself is not pinned there).
+        mon = LoadMonitor(own_ms, busy_ms=lambda: proc_stat_cpus_busy_ms(flat), count_self=False).start()
+    else:
+        mon = LoadMonitor(own_ms).start()
     t1 = time.time()
     with ThreadPoolExecutor(max_workers=len(cores)) as ex:
-        for rnd in range(1, args.max_rounds + 1):
+        for rnd in range(1, max_rounds + 1):
             got = list(ex.map(pair, range(len(cores))))
             if any(g is None for g in got):
                 sys.exit("an engine did not finish the suite within the cap")
@@ -1239,7 +1336,7 @@ def cmd_check(args):
             stats = check_stats(ratios, tol)
             print(f"  round {rnd}: {stats['n']} pairs, B {stats['est_pct']:+.2f}% "
                   f"(95% CI {stats['lo_pct']:+.2f} .. {stats['hi_pct']:+.2f})", flush=True)
-            if rnd >= args.min_rounds and stats["verdict"]:
+            if rnd >= min_rounds and stats["verdict"]:
                 break
     outside = mon.stop()
     load_lines, noisy = load_report(outside, noisy_thr)
@@ -1264,6 +1361,8 @@ def cmd_check(args):
         "env": {**env_info(), "pinned_cpu": cores, "rustc": rustc, "load1": round(load, 2)},
         "load_outside": outside, "quiet_load": thr, "noisy_load": noisy_thr, "noisy": noisy,
     }
+    if efficiency:
+        row["cores"] = EFFICIENCY  # P-core rows carry no such field; the hook's reuse lookup keys on it
     print(f"\nbase {base['short']}: {a_ms:.0f} ms CPU, {a_nodes:,} nodes | cand {cand['short']}: {b_ms:.0f} ms CPU, {b_nodes:,} nodes")
     if a_nodes == b_nodes:
         print("nodes identical: same search tree, so this is a pure speed change")
@@ -1296,7 +1395,8 @@ def cmd_checks(args):
         for row in read_notes(r) if r in noted else []:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["measured"]))
             print(f"{r[:7]} vs {row['base'][:7]}  {row['verdict']:<7} {row['est_pct']:+6.2f}% "
-                  f"[{row['lo_pct']:+.2f}, {row['hi_pct']:+.2f}]  {row['cand_ms']:>7.0f} ms  {row['pairs']:>3} pairs  {when}  {subj[:50]}")
+                  f"[{row['lo_pct']:+.2f}, {row['hi_pct']:+.2f}]  {row['cand_ms']:>7.0f} ms  {row['pairs']:>3} pairs  {when}  "
+                  f"{'[E-cores] ' if row.get('cores') == EFFICIENCY else ''}{subj[:50]}")
         for row in sts_notes(r) if r in sts else []:
             print(f"{r[:7]} STS {row['subset']:<4} {row['nodes']:>8} nodes  solved {row['solved']:>4}/{row['positions']}  "
                   f"points {row['points']:>5}/{row['max_points']}  {subj[:50]}")
@@ -1662,10 +1762,12 @@ def main():
     s.add_argument("rev", nargs="?", default="HEAD", help="commit to check, or WORKTREE (default HEAD)")
     s.add_argument("--base", help="baseline revision (default: merge-base with origin/main)")
     s.add_argument("--tolerance", type=float, help="allowed slowdown in percent (default from config.json)")
-    s.add_argument("--cores", type=lambda v: [[int(c) for c in p.split("+")] for p in v.split(",")],
-                   help="hyperthread pairs of physical cores, e.g. 0+1,2+3 (default from config.json)")
-    s.add_argument("--min-rounds", type=int, default=2)
-    s.add_argument("--max-rounds", type=int, default=6)
+    s.add_argument("--cores", type=parse_cores,
+                   help="hyperthread pairs of physical cores, e.g. 0+1,2+3 (default from config.json), or "
+                   "'efficiency': base and candidate on separate E-cores (check_cores_efficiency), waiting on "
+                   "and sampling only those cores' load, so a running SPRT on the P-cores does not block it")
+    s.add_argument("--min-rounds", type=int, help="default 2 (efficiency: 8, the same number of pairs)")
+    s.add_argument("--max-rounds", type=int, help="default 6 (efficiency: 24)")
     s.add_argument("--no-record", action="store_true", help="do not write the result to git notes")
     s.add_argument("--hook", action="store_true", help="reuse an earlier PASS for the same source pair")
     s.set_defaults(fn=cmd_check)
