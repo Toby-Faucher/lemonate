@@ -8,11 +8,12 @@ from unittest import mock
 import batch
 import sprt
 
-RUNNING = "@@STATE\nActiveState=active\nSubState=running\nExecMainStatus=0\nExecMainExitTimestamp=\n@@LOG\nStarted game 1 of 400\n"
-DONE = ("@@STATE\nActiveState=active\nSubState=exited\nExecMainStatus=0\nExecMainExitTimestamp=Sun 2026-12-13 06:20:01 MST\n"
+RUNNING = "@@STATE\nLoadState=loaded\nActiveState=active\nSubState=running\nExecMainStatus=0\nExitEpoch=\n@@LOG\nStarted game 1 of 400\n"
+DONE = ("@@STATE\nLoadState=loaded\nActiveState=active\nSubState=exited\nExecMainStatus=0\nExitEpoch=1797000000\n"
         "@@LOG\nStarted game 1 of 400\n")
-FAILED = "@@STATE\nActiveState=failed\nSubState=failed\nExecMainStatus=1\nExecMainExitTimestamp=x\n@@LOG\nboom\n"
-GONE = "@@STATE\nActiveState=inactive\nSubState=dead\n@@LOG\n"
+FAILED = "@@STATE\nLoadState=loaded\nActiveState=failed\nSubState=failed\nExecMainStatus=1\nExitEpoch=1797000100\n@@LOG\nboom\n"
+# What systemd prints for a unit that does not exist (a rebooted host, `batch-pool rm`): rc 0 and no exit time.
+GONE = "@@STATE\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nExecMainStatus=0\nExitEpoch=\n@@LOG\n"
 
 
 class Parse(unittest.TestCase):
@@ -25,7 +26,10 @@ class Parse(unittest.TestCase):
         self.assertEqual(batch.parse_state(GONE.split("@@STATE\n")[1])[0], "gone")
 
     def test_job_name_is_safe(self):
-        self.assertEqual(batch.job_name("0085b-lmr pv/ttcap"), "sprt-0085b-lmr-pv-ttcap")
+        self.assertEqual(batch.job_name("0085b-lmr pv/ttcap"), "sprt-x-0085b-lmr-pv-ttcap")
+        a, b = batch.job_name("foo", "/wt/a/.work"), batch.job_name("foo", "/wt/b/.work")
+        self.assertNotEqual(a, b)  # two worktrees may both have a match called foo
+        self.assertRegex(a, r"^sprt-[0-9a-f]{6}-foo$")
 
     def test_remote_cmd_has_no_pgn_and_a_threads_placeholder(self):
         cmd = batch.remote_cmd("c", "b", "/home/batch/book20k.epd", 3000, 0, 5, 0.05, 0.05, "logistic", "10+0.1")
@@ -41,7 +45,7 @@ class Sync(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.d = Path(self.tmp.name)
         (self.d / "started").write_text("started=100\n")
-        self.meta = {"name": "0090-x", "dir": str(self.d), "runner": "batch"}
+        self.meta = {"name": "0090-x", "dir": str(self.d), "runner": "batch", "job": "sprt-abc123-0090-x"}
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -55,10 +59,15 @@ class Sync(unittest.TestCase):
         self.assertIn("Started game", (self.d / "log").read_text())
         self.assertFalse((self.d / "finished").exists())
 
-    def test_done_writes_finished_with_rc(self):
+    def test_done_writes_finished_with_rc_and_the_real_exit_time(self):
         with self.fake(DONE):
             self.assertEqual(batch.sync(self.meta), "done")
-        self.assertRegex((self.d / "finished").read_text(), r"finished=\d+ rc=0")
+        self.assertEqual((self.d / "finished").read_text().strip(), "finished=1797000000 rc=0")
+
+    def test_a_missing_unit_is_gone_not_finished(self):
+        with self.fake(GONE):
+            self.assertEqual(batch.sync(self.meta), "gone")
+        self.assertFalse((self.d / "finished").exists())
 
     def test_failed_job_records_its_rc(self):
         with self.fake(FAILED):
@@ -86,6 +95,8 @@ class StatusHook(unittest.TestCase):
                     self.assertEqual(sprt.status_many(["m"])[0]["state"], "RUNNING")
                 with mock.patch.object(batch, "sync", return_value="unreachable"):
                     self.assertEqual(sprt.status_many(["m"])[0]["state"], "UNREACHABLE")
+                with mock.patch.object(batch, "sync", return_value="gone"):
+                    self.assertEqual(sprt.status_many(["m"])[0]["state"], "STOPPED")
                 (d / "finished").write_text("finished=200 rc=0\n")
                 self.assertEqual(sprt.status_many(["m"])[0]["state"], "FINISHED")
 

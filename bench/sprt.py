@@ -319,7 +319,7 @@ def start_local(name, b_bin, c_bin, elo0, elo1, rounds, tc, threads=1):
     return {"dir": str(rdir), "fastchess": str(fastchess), "cmd": cmd}
 
 
-def start_batch(name, base, cand, elo0, elo1, rounds, tc):
+def start_batch(name, meta, base, cand, elo0, elo1, rounds, tc):
     """Play on the lab's batch host (bench/batch.py): static builds, pushed, started at once. The local match
     directory mirrors the remote job (`batch.sync`), so status, wait, queue and record work as for bawn."""
     s = RESEARCH["sprt"]
@@ -334,10 +334,14 @@ def start_batch(name, base, cand, elo0, elo1, rounds, tc):
     rdir = WORK / name
     shutil.rmtree(rdir, ignore_errors=True)
     rdir.mkdir(parents=True)
-    batch.remove_job(name)  # a leftover unit of an earlier run of this name
-    batch.start_job(name, cmd)
+    job = batch.job_name(name, WORK)
+    info = {"dir": str(rdir), "host": batch.HOST, "job": job, "cmd": cmd}
+    # The match is on record before its job exists, so a crash in between cannot leave an unowned remote job.
+    (WORK / f"{name}.json").write_text(json.dumps(dict(meta, **info, tool="fastchess", queued=int(time.time())), indent=2))
+    batch.remove_job(job)  # a leftover unit of an earlier run of this name
+    batch.start_job(job, cmd)
     (rdir / "started").write_text(f"started={int(time.time())}\n")
-    return {"dir": str(rdir), "host": batch.HOST, "job": batch.job_name(name), "cmd": cmd}
+    return info
 
 
 def start(args):
@@ -379,7 +383,7 @@ def start(args):
         meta.update(start_local(args.name, b_bin, c_bin, elo0, elo1, rounds, tc, threads), tool="fastchess",
                     model=FC["model"], queued=int(time.time()))
     elif runner == "batch":
-        meta.update(start_batch(args.name, base, cand, elo0, elo1, rounds, tc), tool="fastchess",
+        meta.update(start_batch(args.name, meta, base, cand, elo0, elo1, rounds, tc), tool="fastchess",
                     model=FC["model"], queued=int(time.time()))
     else:
         b_bin, c_bin = build(base), build(cand)
@@ -575,7 +579,8 @@ def status_many(names, cancelled=False, work=None):
     for n, m in local.items():
         d = Path(m["dir"])
         fin = d / "finished"
-        remote = batch.sync(m) if m.get("runner") == "batch" and not fin.exists() else None
+        remote = (batch.sync(m) if m.get("runner") == "batch" and not fin.exists() and not m.get("_cancelled")
+                  else None)
         if m.get("paused"):
             state = "PAUSED"
         elif fin.exists():
@@ -585,7 +590,7 @@ def status_many(names, cancelled=False, work=None):
         elif m.get("runner") == "batch":
             # Its job runs on the batch host: the mirror says whether it is still playing (or whether the
             # host cannot be reached, which must not read as running).
-            state = "UNREACHABLE" if remote == "unreachable" else "RUNNING"
+            state = ("UNREACHABLE" if remote == "unreachable" else "STOPPED" if remote == "gone" else "RUNNING")
         else:
             # Started and not finished: playing only while its shell or fastchess lives. A match killed
             # from outside (its shell too, so nothing wrote `finished`) is STOPPED, and `resume` restarts it.
@@ -944,7 +949,7 @@ def cancel(args):
     pattern = f"sprt/{args.name}[/ ;]"
     if meta.get("runner") == "batch":
         try:
-            batch.stop_job(args.name)
+            batch.stop_job(meta["job"])
         except RuntimeError as e:
             sys.exit(f"{e}; '{args.name}' may still be running on {batch.HOST}")
         left = "0"
@@ -1041,6 +1046,8 @@ def queue_row(res, meta, wt, procs):
     if res["state"] == "RUNNING" and meta.get("runner") != "batch" and not fastchess_alive(d, procs):
         # status_many also accepts any process that names the match (or its name, in another worktree).
         state, note = "stalled", "started, but its pid is not a live fastchess for this directory"
+    elif res["state"] == "STOPPED" and meta.get("runner") == "batch":
+        state, note = "stalled", "its job is gone from the batch host; cancel it, or record what was played with --stopped"
     elif res["state"] == "STOPPED":
         state, note = "stalled", f"started, its processes are gone (server restart?); `sprt.py resume {res['name']}` there continues it"
     elif res["state"] == "QUEUED" and not any(names_dir(c, d) for c in procs.values()):

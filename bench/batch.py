@@ -76,12 +76,19 @@ def ensure_static_fastchess(bench_dir, runner_dir):
     return exe
 
 
+TIMEOUT = 90  # seconds: a host that accepts the connection and then stalls must not hang status/wait/cancel
+
+
 def ssh(script):
-    return run("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"batch@{ADDR}", script, stdin=subprocess.DEVNULL)
+    try:
+        return run("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
+                   "-o", "ServerAliveCountMax=3", f"batch@{ADDR}", script, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess([], 255, "", "ssh timed out")
 
 
 def pool(*args):
-    return run(str(BATCH_POOL), *args)
+    return run(str(BATCH_POOL), *args, timeout=TIMEOUT * 4)
 
 
 def push(path, name):
@@ -113,8 +120,11 @@ def push_book(book, cache_dir):
     return f"{REMOTE_HOME}/{small.name}"
 
 
-def job_name(name):
-    return "sprt-" + re.sub(r"[^A-Za-z0-9._-]", "-", name)
+def job_name(name, work=""):
+    """The remote job's name. Match names are only unique per worktree but the host is shared, so a short
+    hash of the worktree's match directory is part of it."""
+    ns = hashlib.sha256(str(work).encode()).hexdigest()[:6] if work else "x"
+    return f"sprt-{ns}-" + re.sub(r"[^A-Za-z0-9._-]", "-", name)
 
 
 def remote_cmd(cand, base, book, rounds, elo0, elo1, alpha, beta, model, tc):
@@ -132,20 +142,20 @@ def remote_cmd(cand, base, book, rounds, elo0, elo1, alpha, beta, model, tc):
     ]
 
 
-def start_job(name, cmd):
-    r = pool("start", HOST, job_name(name), "--", *cmd)
+def start_job(job, cmd):
+    r = pool("start", HOST, job, "--", *cmd)
     if r.returncode:
         sys.exit(f"batch-pool start failed: {(r.stderr or r.stdout).strip()[-400:]}")
 
 
-def stop_job(name):
-    r = pool("stop", HOST, job_name(name))
+def stop_job(job):
+    r = pool("stop", HOST, job)
     if r.returncode:
         raise RuntimeError(f"batch-pool stop failed: {(r.stderr or r.stdout).strip()[-300:]}")
 
 
-def remove_job(name):
-    pool("rm", HOST, job_name(name))
+def remove_job(job):
+    pool("rm", HOST, job)
 
 
 def health():
@@ -155,8 +165,9 @@ def health():
 
 
 STATE_SCRIPT = (
-    "echo '@@STATE'; systemctl --user show batch-{job} -p ActiveState -p SubState -p ExecMainStatus "
-    "-p ExecMainExitTimestamp 2>&1; echo '@@LOG'; cat jobs/{job}/log 2>/dev/null"
+    "echo '@@STATE'; systemctl --user show batch-{job} -p LoadState -p ActiveState -p SubState -p ExecMainStatus 2>&1; "
+    "echo \"ExitEpoch=$(date -d \"$(systemctl --user show batch-{job} -p ExecMainExitTimestamp --value 2>/dev/null)\" +%s 2>/dev/null)\"; "
+    "echo '@@LOG'; cat jobs/{job}/log 2>/dev/null"
 )
 
 
@@ -165,11 +176,13 @@ def parse_state(text):
     head, _, log = text.partition("@@LOG\n")
     props = dict(line.split("=", 1) for line in head.splitlines() if "=" in line)
     active, sub = props.get("ActiveState", ""), props.get("SubState", "")
+    if props.get("LoadState") == "not-found":  # the unit is gone (host rebooted, `batch-pool rm`)
+        return "gone", None, None, log
     if active == "active" and sub == "running":
         return "running", None, None, log
     if sub in ("exited", "failed", "dead") and "ExecMainStatus" in props:
-        ts = props.get("ExecMainExitTimestamp", "").strip()
-        return "done", int(props.get("ExecMainStatus") or 0), ts, log
+        ts = props.get("ExitEpoch", "").strip()
+        return "done", int(props.get("ExecMainStatus") or 0), int(ts) if ts.isdigit() else None, log
     return "gone", None, None, log
 
 
@@ -178,16 +191,17 @@ def sync(meta):
     local match: `started` (written at start), `log`, and `finished` (rc=...) once the job has ended.
     Returns 'running', 'done', or 'unreachable'."""
     d = Path(meta["dir"])
-    r = ssh(STATE_SCRIPT.format(job=job_name(meta["name"])))
+    r = ssh(STATE_SCRIPT.format(job=meta["job"]))
     if r.returncode == 255 or "@@STATE" not in r.stdout:
         return "unreachable"
     state, rc, ts, log = parse_state(r.stdout.split("@@STATE\n", 1)[1])
+    if log:
+        (d / "log.tmp").write_text(log)
+        (d / "log.tmp").replace(d / "log")
     if state == "gone":
-        # the unit is not there (host rebooted, or `batch-pool rm`/stop reset it): keep what we have
-        (d / "log").write_text(log) if log else None
-        return "done" if (d / "finished").exists() else "unreachable"
-    (d / "log.tmp").write_text(log)
-    (d / "log.tmp").replace(d / "log")
+        # No unit and no way to know how it ended: neither running nor finished. `sprt.py` reads it as
+        # STOPPED (cancel it, or record what was played with --stopped).
+        return "gone"
     if state == "done" and not (d / "finished").exists():
-        (d / "finished").write_text(f"finished={int(time.time())} rc={rc}\n")
+        (d / "finished").write_text(f"finished={ts or int(time.time())} rc={rc}\n")
     return state
