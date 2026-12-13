@@ -198,6 +198,16 @@ Raising the budget of a running match is `pause` then `resume --max-games M`.
 stood, inconclusive, as with `--stopped`. To try the tooling without queueing behind real matches, set
 `LEMONATE_SPRT_LOCK` to a private lock file (and use a short `--tc` while nothing else plays).
 
+**batch: a second match on the lab's Proxmox slot.** `sprt.py start NAME BASE CAND --runner batch` plays the
+match with fastchess on the batch host of ADR 0028 (8 threads, idle priority, an unprivileged user in a capped
+slice; about 15 games/min against bawn's 35) while bawn plays another. The engines are built static (musl, same
+x86-64-v3 flags), the pinned fastchess is built static with nix (`--arg static true`), and everything is pushed with
+`tools/batch-pool` from the lab repo. Both engines of a match always play on the same host, so its Elo is valid on
+its own; speed-sensitive changes still belong on bawn. The book is its first 20000 lines, no PGN is kept on the host
+(its disk is shared with VMs), and the local match directory mirrors the remote job, so `status`, `wait`, `queue`,
+`cancel` and `record` work as for bawn (`sprt.json` gets `"machine": "proxmox"`). `pause`/`resume` are bawn only.
+Check the host first (`batch-pool status proxmox`, `pvesm status`, vesper `/health`) and stop a run with `cancel`.
+
 **chess-test: cutechess, trinomial.** `--runner chess-test` sends the match to the container the
 research gate uses, with the gate's cutechess settings and its 4000-game cap (`[match]`). Engines
 are built in the pinned Rust container (needs `podman`) and copied over. Remote matches queue on the

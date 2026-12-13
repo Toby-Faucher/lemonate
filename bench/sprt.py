@@ -45,6 +45,8 @@ import time
 import tomllib
 from pathlib import Path
 
+import batch
+
 BENCH = Path(__file__).resolve().parent
 ROOT = BENCH.parent
 WORK = BENCH / ".work" / "sprt"
@@ -63,6 +65,8 @@ RUNNER = CACHE / "lemonate-sprt"
 LOCAL_LOCK = Path(os.environ.get("LEMONATE_SPRT_LOCK") or CACHE / "lemonate-sprt.lock")
 BOOK = RUNNER / "UHO_Lichess_4852_v1.epd"
 RUNNERS = ("bawn", "chess-test")
+# `batch` is explicit only (never picked by `auto`): a second machine for a second match, see bench/batch.py.
+RUNNER_CHOICES = RUNNERS + ("batch",)
 # Portable: the chess-test machine is a different CPU from the build machine. bawn uses the same flags
 # so a binary means the same thing on both.
 RUSTFLAGS = "-C target-cpu=x86-64-v3 -C target-feature=+bmi2,+popcnt"
@@ -272,7 +276,7 @@ def ensure_book():
 
 
 def pick_runner(requested):
-    if requested in RUNNERS:
+    if requested in RUNNER_CHOICES:
         return requested
     # auto: the machine with fewer matches still waiting or running
     load = {r: 0 for r in RUNNERS}
@@ -315,6 +319,31 @@ def start_local(name, b_bin, c_bin, elo0, elo1, rounds, tc, threads=1):
     return {"dir": str(rdir), "fastchess": str(fastchess), "cmd": cmd}
 
 
+def start_batch(name, meta, base, cand, elo0, elo1, rounds, tc):
+    """Play on the lab's batch host (bench/batch.py): static builds, pushed, started at once. The local match
+    directory mirrors the remote job (`batch.sync`), so status, wait, queue and record work as for bawn."""
+    s = RESEARCH["sprt"]
+    b_bin = batch.build_static(base, rust_env, checkout, WORK, RUSTFLAGS)
+    c_bin = batch.build_static(cand, rust_env, checkout, WORK, RUSTFLAGS)
+    fastchess = batch.ensure_static_fastchess(BENCH, RUNNER)
+    batch.push(fastchess, "fastchess-static")
+    b_name = batch.push(b_bin, f"lemonate-{base[:12]}-musl")
+    c_name = batch.push(c_bin, f"lemonate-{cand[:12]}-musl")
+    book = batch.push_book(ensure_book(), RUNNER)
+    cmd = batch.remote_cmd(c_name, b_name, book, rounds, elo0, elo1, s["alpha"], s["beta"], FC["model"], tc)
+    rdir = WORK / name
+    shutil.rmtree(rdir, ignore_errors=True)
+    rdir.mkdir(parents=True)
+    job = batch.job_name(name, WORK)
+    info = {"dir": str(rdir), "host": batch.HOST, "job": job, "cmd": cmd}
+    # The match is on record before its job exists, so a crash in between cannot leave an unowned remote job.
+    (WORK / f"{name}.json").write_text(json.dumps(dict(meta, **info, tool="fastchess", queued=int(time.time())), indent=2))
+    batch.remove_job(job)  # a leftover unit of an earlier run of this name
+    batch.start_job(job, cmd)
+    (rdir / "started").write_text(f"started={int(time.time())}\n")
+    return info
+
+
 def start(args):
     check_name(args.name)
     WORK.mkdir(parents=True, exist_ok=True)
@@ -329,13 +358,13 @@ def start(args):
     m, s = RESEARCH["match"], RESEARCH["sprt"]
     elo0 = args.elo0 if args.elo0 is not None else s["elo0"]
     elo1 = args.elo1 if args.elo1 is not None else s["elo1"]
-    cap = (args.games or (FC["game_cap"] if runner == "bawn" else m["game_cap"])) // 2 * 2
+    cap = (args.games or (FC["game_cap"] if runner in ("bawn", "batch") else m["game_cap"])) // 2 * 2
     # A budget is not the SPRT's cap: a match that reaches it reads "stopped at budget" and can be resumed
     # with a larger one. Pairs only, so it is even.
     budget = args.max_games // 2 * 2 if args.max_games else None
     if budget is not None:
-        if runner != "bawn":
-            sys.exit("--max-games needs the bawn runner (a cutechess match cannot be resumed); use --games")
+        if runner not in ("bawn", "batch"):
+            sys.exit("--max-games needs the bawn or batch runner (a cutechess match cannot be resumed); use --games")
         if budget < 2:
             sys.exit("--max-games must be at least 2")
         if budget >= cap:
@@ -352,6 +381,9 @@ def start(args):
     if runner == "bawn":
         b_bin, c_bin = build_native(base), build_native(cand)
         meta.update(start_local(args.name, b_bin, c_bin, elo0, elo1, rounds, tc, threads), tool="fastchess",
+                    model=FC["model"], queued=int(time.time()))
+    elif runner == "batch":
+        meta.update(start_batch(args.name, meta, base, cand, elo0, elo1, rounds, tc), tool="fastchess",
                     model=FC["model"], queued=int(time.time()))
     else:
         b_bin, c_bin = build(base), build(cand)
@@ -534,7 +566,7 @@ def status_many(names, cancelled=False, work=None):
         if (m := read_meta(n, cancelled, work)) is not None:
             metas[n] = m
     script = ""
-    local = {n: m for n, m in metas.items() if m.get("runner") == "bawn"}
+    local = {n: m for n, m in metas.items() if m.get("runner") in ("bawn", "batch")}
     for n, m in metas.items():
         if n in local:
             continue
@@ -547,12 +579,18 @@ def status_many(names, cancelled=False, work=None):
     for n, m in local.items():
         d = Path(m["dir"])
         fin = d / "finished"
+        remote = (batch.sync(m) if m.get("runner") == "batch" and not fin.exists() and not m.get("_cancelled")
+                  else None)
         if m.get("paused"):
             state = "PAUSED"
         elif fin.exists():
             state = "FAILED" if re.search(r"rc=[1-9]", fin.read_text()) else "FINISHED"
         elif not (d / "started").exists():
             state = "QUEUED"
+        elif m.get("runner") == "batch":
+            # Its job runs on the batch host: the mirror says whether it is still playing (or whether the
+            # host cannot be reached, which must not read as running).
+            state = ("UNREACHABLE" if remote == "unreachable" else "STOPPED" if remote == "gone" else "RUNNING")
         else:
             # Started and not finished: playing only while its shell or fastchess lives. A match killed
             # from outside (its shell too, so nothing wrote `finished`) is STOPPED, and `resume` restarts it.
@@ -708,6 +746,7 @@ def record_match(name, exp_id, reason=None, stopped=False, overwrite=True):
     for key in ("penta", "nelo", "nelo_err", "wall_s"):
         if res.get(key) is not None:
             sprt[key] = res[key]
+    sprt["machine"] = {"batch": batch.HOST}.get(meta.get("runner"), "bawn" if meta.get("tool") == "fastchess" else "chess-test")
     if meta.get("tool") == "fastchess":
         sprt.update(tool="fastchess", model=meta.get("model"), tc=meta.get("tc"),
                     bounds=[meta["elo0"], meta["elo1"]], game_cap=game_cap(meta))
@@ -908,7 +947,13 @@ def cancel(args):
     # Every process of the match (waiting shell, flock, fastchess or cutechess) carries its directory name.
     meta = json.loads(meta_path.read_text())
     pattern = f"sprt/{args.name}[/ ;]"
-    if meta.get("runner") == "bawn":
+    if meta.get("runner") == "batch":
+        try:
+            batch.stop_job(meta["job"])
+        except RuntimeError as e:
+            sys.exit(f"{e}; '{args.name}' may still be running on {batch.HOST}")
+        left = "0"
+    elif meta.get("runner") == "bawn":
         for pid in match_pids(pattern):
             try:
                 os.kill(pid, 15)
@@ -998,9 +1043,11 @@ def queue_row(res, meta, wt, procs):
     """One line of `queue` from status_many's result: its state, corrected by what is really running."""
     d = Path(meta["dir"])
     state, note = res["state"].lower(), None
-    if res["state"] == "RUNNING" and not fastchess_alive(d, procs):
+    if res["state"] == "RUNNING" and meta.get("runner") != "batch" and not fastchess_alive(d, procs):
         # status_many also accepts any process that names the match (or its name, in another worktree).
         state, note = "stalled", "started, but its pid is not a live fastchess for this directory"
+    elif res["state"] == "STOPPED" and meta.get("runner") == "batch":
+        state, note = "stalled", "its job is gone from the batch host; cancel it, or record what was played with --stopped"
     elif res["state"] == "STOPPED":
         state, note = "stalled", f"started, its processes are gone (server restart?); `sprt.py resume {res['name']}` there continues it"
     elif res["state"] == "QUEUED" and not any(names_dir(c, d) for c in procs.values()):
@@ -1019,6 +1066,7 @@ def queue_row(res, meta, wt, procs):
         eta = None
     return {
         "name": res["name"], "worktree": str(wt), "dir": str(d),
+        "machine": batch.HOST if meta.get("runner") == "batch" else "bawn",
         "state": state, "verdict": res.get("verdict") if state in ("finished", "failed") else None, "note": note,
         "games": res["games"], "target": target, "budget": meta.get("budget"), "game_cap": cap,
         "elo": res.get("elo"), "elo_err": res.get("err"), "llr": res.get("llr"), "llr_bounds": res.get("llr_bounds"),
@@ -1046,7 +1094,7 @@ def queue_rows(worktrees=None, procs=None):
                 continue
             if meta is None:
                 continue
-            if meta.get("runner") == "bawn":
+            if meta.get("runner") in ("bawn", "batch"):
                 local.append(n)
             else:
                 remote += 1
@@ -1070,6 +1118,8 @@ def state_text(r):
     if r["state"] == "finished":
         short = v if v in ("H1", "H0") else "cap" if "cap reached" in (v or "") else "budget" if "budget" in (v or "") else v
         return f"finished {short}" if v in ("H1", "H0") else f"finished ({short})"
+    if r.get("machine", "bawn") != "bawn" and r["state"] in ("running", "queued"):
+        return f"{r['state']}@{r['machine']}"
     return r["state"]
 
 
@@ -1201,8 +1251,9 @@ def main():
     s.add_argument("--force", action="store_true")
     s.add_argument("--threads", type=int,
                    help="UCI Threads for both engines (bawn); games at once drop to keep the same cores")
-    s.add_argument("--runner", choices=("auto",) + RUNNERS, default="bawn",
-                   help="which machine plays the match (default bawn; auto: the one with the shorter queue)")
+    s.add_argument("--runner", choices=("auto",) + RUNNER_CHOICES, default="bawn",
+                   help="which machine plays the match (default bawn; auto: the one with the shorter queue; "
+                        "batch: the lab's Proxmox batch slot, a second match at once, see bench/batch.py)")
     s.set_defaults(fn=start)
     s = sub.add_parser("status")
     s.add_argument("names", nargs="*")
