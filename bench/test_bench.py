@@ -431,13 +431,22 @@ class LoadGuard(unittest.TestCase):
         self.assertIn("NOISY", "\n".join(lines))
 
     def test_options_flags_beat_env_beat_config(self):
-        a = Namespace(max_load=None, no_wait=False, wait_timeout=None)
+        a = Namespace(max_load=None, noisy_load=None, no_wait=False, wait_timeout=None)
         with mock.patch.dict(bench.os.environ, {}, clear=True):
-            self.assertEqual(bench.load_opts(a), (bench.CONFIG["quiet_load"], True, bench.CONFIG["quiet_wait_s"]))
-        env = {"LEMONATE_BENCH_MAX_LOAD": "3", "LEMONATE_BENCH_NO_WAIT": "1", "LEMONATE_BENCH_WAIT_TIMEOUT": "5"}
+            self.assertEqual(bench.load_opts(a), (bench.CONFIG["quiet_load"], bench.CONFIG["noisy_load"], True,
+                                                  bench.CONFIG["quiet_wait_s"]))
+        env = {"LEMONATE_BENCH_MAX_LOAD": "3", "LEMONATE_BENCH_NOISY_LOAD": "4", "LEMONATE_BENCH_NO_WAIT": "1",
+               "LEMONATE_BENCH_WAIT_TIMEOUT": "5"}
         with mock.patch.dict(bench.os.environ, env, clear=True):
-            self.assertEqual(bench.load_opts(a), (3.0, False, 5.0))
-            self.assertEqual(bench.load_opts(Namespace(max_load=2.0, no_wait=False, wait_timeout=9)), (2.0, False, 9))
+            self.assertEqual(bench.load_opts(a), (3.0, 4.0, False, 5.0))
+            self.assertEqual(bench.load_opts(Namespace(max_load=2.0, noisy_load=6.0, no_wait=False, wait_timeout=9)),
+                             (2.0, 6.0, False, 9))
+
+    def test_start_and_noisy_thresholds_are_separate(self):
+        # Defaults: start below 1.0, but an idle spike to 1.6 during the run is not NOISY; 2.4 is.
+        self.assertEqual((bench.CONFIG["quiet_load"], bench.CONFIG["noisy_load"]), (1.0, 2.0))
+        self.assertFalse(bench.load_report({"min": 0.2, "median": 0.6, "max": 1.6, "n": 9}, bench.CONFIG["noisy_load"])[1])
+        self.assertTrue(bench.load_report({"min": 0.2, "median": 1.8, "max": 2.4, "n": 9}, bench.CONFIG["noisy_load"])[1])
 
 
 if __name__ == "__main__":

@@ -725,13 +725,17 @@ EXIT_BUSY = 4  # timed out waiting for a quiet machine; the pre-push hook warns 
 
 
 def load_opts(args):
-    """(threshold, wait, timeout_s) from the flags, else LEMONATE_BENCH_* env, else config.json."""
+    """(start threshold, noisy threshold, wait, timeout_s) from the flags, else LEMONATE_BENCH_* env, else config.json.
+    Two thresholds: start only below quiet_load, but flag NOISY only above noisy_load, so an idle bawn's
+    short spikes (~1.6 CPUs) do not cry wolf while a busy one (2.4+) still gets flagged."""
     env = os.environ
     thr = args.max_load if args.max_load is not None else float(env.get("LEMONATE_BENCH_MAX_LOAD", CONFIG["quiet_load"]))
+    noisy = args.noisy_load if args.noisy_load is not None else \
+        float(env.get("LEMONATE_BENCH_NOISY_LOAD", CONFIG["noisy_load"]))
     wait = not (args.no_wait or env.get("LEMONATE_BENCH_NO_WAIT", "") not in ("", "0"))
     timeout = args.wait_timeout if args.wait_timeout is not None else \
         float(env.get("LEMONATE_BENCH_WAIT_TIMEOUT", CONFIG["quiet_wait_s"]))
-    return thr, wait, timeout
+    return thr, noisy, wait, timeout
 
 
 def wait_for_quiet(threshold, timeout_s, read_load=lambda: os.getloadavg()[0], sleep=time.sleep,
@@ -845,7 +849,7 @@ def bootstrap_ratio(a, b, n=4000, seed=1):
 
 
 def cmd_compare(args):
-    thr, wait, timeout = load_opts(args)
+    thr, noisy_thr, wait, timeout = load_opts(args)
     if wait:
         wait_for_quiet(thr, timeout)
     builder = Builder(args.builder)
@@ -906,7 +910,7 @@ def cmd_compare(args):
     else:
         print(f"nodes differ: A {nodes[0]:,} vs B {nodes[1]:,} ({(nodes[1] / nodes[0] - 1) * 100:+.1f}%): search behaviour changed, "
               "so 'faster' may mean 'searches less' - check strength with the SPRT gate")
-    print("\n".join(load_report(load, thr)[0]))
+    print("\n".join(load_report(load, noisy_thr)[0]))
 
 
 # ----------------------------------------------------------------------------- check (pre-push gate)
@@ -1161,7 +1165,7 @@ def cmd_check(args):
                     and row.get("verdict") == "PASS" and not row.get("noisy"):
                 print(f"verdict: PASS (same source already checked on {row['cand'][:7]}: {row['est_pct']:+.2f}%)")
                 return 0
-    thr, wait, timeout = load_opts(args)
+    thr, noisy_thr, wait, timeout = load_opts(args)
     lock = check_lock()  # noqa: F841 (held until the process exits)
     if wait:
         wait_for_quiet(thr, timeout)
@@ -1238,7 +1242,7 @@ def cmd_check(args):
             if rnd >= args.min_rounds and stats["verdict"]:
                 break
     outside = mon.stop()
-    load_lines, noisy = load_report(outside, thr)
+    load_lines, noisy = load_report(outside, noisy_thr)
     for es in workers:
         for e in es.values():
             e.close()
@@ -1258,7 +1262,7 @@ def cmd_check(args):
         "ttd_pct": round((b_ms / a_ms - 1) * 100, 3), "build_s": round(t_build), "measure_s": round(time.time() - t1),
         "cfg": suite_hash(), "measured": int(time.time()),
         "env": {**env_info(), "pinned_cpu": cores, "rustc": rustc, "load1": round(load, 2)},
-        "load_outside": outside, "max_load": thr, "noisy": noisy,
+        "load_outside": outside, "quiet_load": thr, "noisy_load": noisy_thr, "noisy": noisy,
     }
     print(f"\nbase {base['short']}: {a_ms:.0f} ms CPU, {a_nodes:,} nodes | cand {cand['short']}: {b_ms:.0f} ms CPU, {b_nodes:,} nodes")
     if a_nodes == b_nodes:
@@ -1618,8 +1622,10 @@ def cmd_report(args):
 
 
 def load_args(p):
-    p.add_argument("--max-load", type=float, help="wait for the 1-min load average to drop below this; warn if "
-                   "outside load passes it during the run (default: LEMONATE_BENCH_MAX_LOAD or config quiet_load)")
+    p.add_argument("--max-load", type=float, help="wait for the 1-min load average to drop below this before starting "
+                   "(default: LEMONATE_BENCH_MAX_LOAD or config quiet_load)")
+    p.add_argument("--noisy-load", type=float, help="flag the result NOISY if outside load passes this during the run "
+                   "(default: LEMONATE_BENCH_NOISY_LOAD or config noisy_load)")
     p.add_argument("--no-wait", action="store_true", help="start at once (also LEMONATE_BENCH_NO_WAIT=1); "
                    "the run is still sampled and warned about")
     p.add_argument("--wait-timeout", type=float, help="seconds to wait for a quiet machine before giving up with "

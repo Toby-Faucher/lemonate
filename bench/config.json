@@ -16,5 +16,6 @@
   "check_tolerance_pct": 1.0,
   "sts_nodes": [100000],
   "quiet_load": 1.0,
+  "noisy_load": 2.0,
   "quiet_wait_s": 1800
 }

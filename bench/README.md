@@ -81,9 +81,9 @@ How it keeps a busy dev box from deciding the verdict:
 `quiet_load` (config.json, 1.0), printing the load every 15 s, and give up after `quiet_wait_s`
 (1800 s) with exit 4 (the hook then warns and pushes). While measuring they sample the CPUs busy
 outside their own engines in 5 s windows; min/median/max go in the git note (`load_outside`, with
-`noisy`), and a max over the threshold prints a NOISY warning, marks the verdict `PASS (NOISY)`, and
-keeps the hook from reusing that PASS. Change the threshold with `--max-load 2` or
-`LEMONATE_BENCH_MAX_LOAD=2`, the wait with `--wait-timeout`/`LEMONATE_BENCH_WAIT_TIMEOUT`; skip the
+`noisy`). A max over `noisy_load` (2.0; an idle bawn spikes to ~1.6) prints a NOISY warning, marks
+the verdict `PASS (NOISY)`, and keeps the hook from reusing that PASS. Change the start threshold with
+`--max-load`/`LEMONATE_BENCH_MAX_LOAD`, the noisy one with `--noisy-load`/`LEMONATE_BENCH_NOISY_LOAD`, the wait with `--wait-timeout`/`LEMONATE_BENCH_WAIT_TIMEOUT`; skip the
 wait (still sampled and warned) with `--no-wait` or `LEMONATE_BENCH_NO_WAIT=1`. A speed-only change
 passes the gate only on a run without the warning: a profiling A/B at load 2.4-2.8 read +0.3% (CI
 0.960 .. 1.053) for a change that read +7.1% on a quiet bawn.
