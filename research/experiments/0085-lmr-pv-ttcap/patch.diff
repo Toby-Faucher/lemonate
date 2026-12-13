@@ -1,0 +1,18 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index d2c81df..58f464f 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1270,7 +1270,12 @@ impl SearchEngine {
+ 
+             // Late move reductions (never for moves that give check).
+             let reduction = if lmr_applies && gives_check == Some(false) {
+-                self.late_move_reduction(depth, move_count, &mv, ply) + i32::from(!improving)
++                // One ply less in PV nodes (their scouts decide the principal line), one more
++                // when the hash move is a capture (the quiet moves are then unlikely to matter).
++                (self.late_move_reduction(depth, move_count, &mv, ply) + i32::from(!improving)
++                    - i32::from(is_pv)
++                    + i32::from(hash_move.is_some_and(|hm| hm.captured.is_some())))
++                .max(0)
+             } else {
+                 0
+             };
