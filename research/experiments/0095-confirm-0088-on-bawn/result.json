@@ -1,0 +1,44 @@
+{
+  "baseline_commit": "db3ace1f4529f964f0354569296024d1860504d1",
+  "candidate_commit": "785f07f6d9fd0d8647e6ca115fa627fe303e2f4e",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "fail"
+  },
+  "sprt": {
+    "games": 2000,
+    "wins": 564,
+    "losses": 512,
+    "draws": 924,
+    "elo": 9.04,
+    "elo_err": 9.45,
+    "llr": 1.72,
+    "verdict": "inconclusive",
+    "penta": [
+      34,
+      218,
+      450,
+      258,
+      40
+    ],
+    "nelo": 14.57,
+    "nelo_err": 15.23,
+    "wall_s": 3488,
+    "machine": "bawn",
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      -3.0,
+      1.0
+    ],
+    "game_cap": 16000,
+    "budget": 2000
+  },
+  "status": "inconclusive",
+  "reason": "confirmation of 0088 on bawn (bounds [-3, 1], non-regression guard for the Proxmox runner): +9.0 +- 9.4 Elo, LLR 1.72, stopped at the 2000-game budget"
+}
