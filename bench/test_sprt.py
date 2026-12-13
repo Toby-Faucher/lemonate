@@ -462,5 +462,390 @@ class RecordStopped(unittest.TestCase):
         self.assertEqual(result["status"], "inconclusive")
 
 
+class Pace(unittest.TestCase):
+    def test_eta_to_the_cap_at_the_pace_so_far(self):
+        gpm, eta = sprt.pace(2000, 3600, 16000)  # 2000 games in an hour: 14000 left, 7 hours
+        self.assertAlmostEqual(gpm, 100 / 3)
+        self.assertAlmostEqual(eta, 7 * 3600)
+
+    def test_eta_to_a_budget_and_at_the_target(self):
+        gpm, eta = sprt.pace(500, 1800, 1000)  # half way in half an hour
+        self.assertAlmostEqual(gpm, 500 / 30)
+        self.assertAlmostEqual(eta, 1800)
+        self.assertEqual(sprt.pace(1000, 1800, 1000)[1], 0)
+        self.assertEqual(sprt.pace(1200, 1800, 1000)[1], 0)  # never negative
+
+    def test_no_pace_before_games_or_a_minute_of_play(self):
+        self.assertEqual(sprt.pace(0, 3600, 16000), (None, None))
+        self.assertEqual(sprt.pace(10, 59, 16000), (None, None))
+        self.assertEqual(sprt.pace(10, None, 16000), (None, None))
+
+    def test_durations(self):
+        self.assertEqual(sprt.fmt_dur(25200), "7h00m")
+        self.assertEqual(sprt.fmt_dur(3599), "59m")
+        self.assertEqual(sprt.fmt_dur(150), "2m")
+
+
+class LlrTrend(unittest.TestCase):
+    LOG = "".join(fc_block(g, g // 2, g // 3, g - g // 2 - g // 3, [1, 2, 3, 4, 5], llr)
+                  for g, llr in ((1000, "0.50"), (1600, "1.00"), (1700, "1.20"), (2000, "1.50")))
+
+    def test_compares_with_the_last_block_at_least_ten_minutes_of_play_back(self):
+        # 33.3 games a minute: ten minutes back from 2000 games is game 1667, so the 1600 block.
+        self.assertEqual(sprt.llr_trend(self.LOG, 100 / 3), (1.5, 1.0))
+        # 200 games a minute: back to game 0, before any block.
+        self.assertIsNone(sprt.llr_trend(self.LOG, 200))
+
+    def test_not_derivable_gives_none(self):
+        self.assertIsNone(sprt.llr_trend(self.LOG, None))
+        self.assertIsNone(sprt.llr_trend(fc_block(40, 16, 10, 14, [1, 4, 8, 5, 2], "0.42"), 4))  # one block
+        self.assertIsNone(sprt.llr_trend("", 4))
+        self.assertIsNone(sprt.llr_trend(LOG, 4))  # a cutechess log has no blocks
+
+
+def fake_proc(*words):
+    """A live process whose command line holds `words` (a stand-in for fastchess or a waiting shell)."""
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *map(str, words)])
+
+
+class QueueFixture(unittest.TestCase):
+    """Matches of two worktrees in a tempdir, each with bench/.work/sprt, read by queue_rows."""
+
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.root = Path(self.t.name).resolve()
+        self.wts = [self.root / "wt-a", self.root / "wt-b"]
+        for wt in self.wts:
+            (wt / "bench" / ".work" / "sprt").mkdir(parents=True)
+        self.procs = []
+        self.saved = sprt.WORK, sprt.ROOT
+        sprt.WORK, sprt.ROOT = self.wts[0] / "bench" / ".work" / "sprt", self.wts[0]
+
+    def tearDown(self):
+        sprt.WORK, sprt.ROOT = self.saved
+        for p in self.procs:
+            p.kill()
+            p.wait()
+        self.t.cleanup()
+
+    def proc(self, *words):
+        p = fake_proc(*words)
+        self.procs.append(p)
+        return p
+
+    def mk(self, name, files=None, wt=0, cancelled=False, **meta):
+        work = self.wts[wt] / "bench" / ".work" / "sprt"
+        rdir = work / name
+        rdir.mkdir()
+        for f, text in (files or {}).items():
+            (rdir / f).write_text(text)
+        m = {"name": name, "base": "b", "cand": "c", "elo0": 0, "elo1": 5, "rounds": 8000, "game_cap": 16000,
+             "budget": None, "tc": "10+0.1", "runner": "bawn", "dir": str(rdir), "tool": "fastchess",
+             "queued": 1000}
+        m.update(meta)
+        (work / f"{name}{'.cancelled' if cancelled else '.json'}").write_text(json.dumps(m))
+        return rdir
+
+    def rows(self):
+        rows, remote = sprt.queue_rows(worktrees=self.wts, procs=sprt.process_cmdlines())
+        self.remote = remote
+        return {(Path(r["worktree"]).name, r["name"]): r for r in rows}
+
+
+class Queue(QueueFixture):
+    def test_running_match_has_pace_eta_and_llr_trend(self):
+        rdir = self.wts[0] / "bench" / ".work" / "sprt" / "r"
+        fc = self.proc("fastchess", "-pgnout", f"file={rdir}/games.pgn")
+        self.mk("r", {"started": f"started={int(time.time()) - 3600}", "pid": str(fc.pid), "log": LlrTrend.LOG})
+        r = self.rows()[("wt-a", "r")]
+        self.assertEqual((r["state"], r["games"], r["target"]), ("running", 2000, 16000))
+        self.assertAlmostEqual(r["games_per_min"], 100 / 3, delta=0.05)
+        self.assertAlmostEqual(r["eta_s"], 7 * 3600, delta=60)
+        self.assertEqual((r["llr"], r["llr_bounds"]), (1.5, [-2.94, 2.94]))
+        self.assertEqual((r["llr_10m_ago"], r["llr_change_10m"]), (1.0, 0.5))
+        self.assertIn("running", sprt.queue_table(list(self.rows().values())))
+
+    def test_eta_runs_to_the_budget_when_there_is_one(self):
+        rdir = self.wts[0] / "bench" / ".work" / "sprt" / "r"
+        fc = self.proc("fastchess", f"file={rdir}/games.pgn")
+        self.mk("r", {"started": f"started={int(time.time()) - 3600}", "pid": str(fc.pid), "log": LlrTrend.LOG},
+                budget=4000)
+        r = self.rows()[("wt-a", "r")]
+        self.assertEqual((r["target"], r["budget"]), (4000, 4000))
+        self.assertAlmostEqual(r["eta_s"], 3600, delta=60)
+
+    def test_young_match_has_no_trend_and_says_na(self):
+        rdir = self.wts[0] / "bench" / ".work" / "sprt" / "r"
+        fc = self.proc("fastchess", f"file={rdir}/games.pgn")
+        self.mk("r", {"started": f"started={int(time.time()) - 300}", "pid": str(fc.pid),
+                      "log": fc_block(20, 8, 6, 6, [1, 2, 4, 2, 1], "0.1") + fc_block(40, 16, 10, 14, [1, 4, 8, 5, 2], "0.4")})
+        r = self.rows()[("wt-a", "r")]
+        self.assertEqual(r["state"], "running")
+        self.assertIsNone(r["llr_change_10m"])
+        self.assertTrue(sprt.queue_table([r]).splitlines()[1].endswith("n/a"))
+
+    def test_dead_pid_without_finished_is_stalled(self):
+        # What a server restart leaves: started, a pid that is gone, no `finished`.
+        self.mk("s", {"started": "started=100", "pid": "999999999", "log": LlrTrend.LOG})
+        r = self.rows()[("wt-a", "s")]
+        self.assertEqual((r["state"], r["games"]), ("stalled", 2000))
+        self.assertIn("sprt.py resume s", r["note"])
+        self.assertIsNone(r["eta_s"])
+        self.assertIn("stalled (!)", sprt.queue_table([r]))
+
+    def test_a_live_pid_that_is_not_fastchess_is_stalled(self):
+        rdir = self.wts[0] / "bench" / ".work" / "sprt" / "s"
+        other = self.proc("tail", "-f", f"{rdir}/log")  # names the match directory, is not fastchess
+        self.mk("s", {"started": "started=100", "pid": str(other.pid)})
+        self.assertEqual(self.rows()[("wt-a", "s")]["state"], "stalled")
+
+    def test_same_name_alive_in_another_worktree_does_not_save_a_dead_match(self):
+        live = self.wts[1] / "bench" / ".work" / "sprt" / "x"
+        fc = self.proc("fastchess", f"file={live}/games.pgn")
+        self.mk("x", {"started": "started=100", "pid": "999999999"}, wt=0)
+        self.mk("x", {"started": "started=100", "pid": str(fc.pid), "log": LlrTrend.LOG}, wt=1)
+        rows = self.rows()
+        self.assertEqual((rows[("wt-a", "x")]["state"], rows[("wt-b", "x")]["state"]), ("stalled", "running"))
+
+    def test_queued_is_a_waiting_process_and_without_one_it_is_stalled(self):
+        rdir = self.wts[1] / "bench" / ".work" / "sprt" / "q"
+        self.proc("bash", "-c", f"cd {rdir}; flock /l bash -c x")
+        self.mk("q", wt=1)
+        self.mk("q2", wt=1)  # its sibling name must not count as waiting
+        self.mk("lost", wt=0)
+        rows = self.rows()
+        self.assertEqual(rows[("wt-b", "q")]["state"], "queued")
+        self.assertEqual((rows[("wt-b", "q")]["games"], rows[("wt-b", "q")]["eta_s"]), (0, None))
+        self.assertEqual(rows[("wt-b", "q2")]["state"], "stalled")
+        self.assertEqual(rows[("wt-a", "lost")]["state"], "stalled")
+        self.assertIn("nothing is waiting", rows[("wt-a", "lost")]["note"])
+
+    def test_finished_h1_and_h0_keep_their_verdict_and_have_no_eta(self):
+        self.mk("h1", {"started": "started=1000", "finished": "finished=4000 rc=0\n", "log": FC_H1})
+        self.mk("h0", {"started": "started=1000", "finished": "finished=4000 rc=0\n", "log": FC_H0})
+        rows = self.rows()
+        h1 = rows[("wt-a", "h1")]
+        self.assertEqual((h1["state"], h1["verdict"], h1["games"], h1["eta_s"]), ("finished", "H1", 5200, None))
+        self.assertAlmostEqual(h1["games_per_min"], 5200 / 50)  # 3000 s of play
+        self.assertEqual(rows[("wt-a", "h0")]["verdict"], "H0")
+        self.assertEqual(sprt.state_text(h1), "finished H1")
+
+    def test_budget_stop_and_cap_stop_are_finished_and_say_so(self):
+        self.mk("b", {"started": "started=1000", "finished": "finished=4000 rc=0\n", "log": FC_RUNNING},
+                budget=40, rounds=20)
+        self.mk("c", {"started": "started=1000", "finished": "finished=4000 rc=0\n", "log": FC_CAP})
+        rows = self.rows()
+        self.assertEqual((rows[("wt-a", "b")]["verdict"], rows[("wt-a", "b")]["target"]), ("stopped at budget (40 games)", 40))
+        self.assertEqual(sprt.state_text(rows[("wt-a", "b")]), "finished (budget)")
+        self.assertEqual(sprt.state_text(rows[("wt-a", "c")]), "finished (cap)")
+
+    def test_paused_and_cancelled_and_failed(self):
+        self.mk("p", {"log": FC_RUNNING}, paused=1)
+        self.mk("k", {"log": FC_RUNNING}, cancelled=True)
+        self.mk("f", {"started": "started=1", "finished": "finished=9 rc=137\n"})
+        rows = self.rows()
+        self.assertEqual((rows[("wt-a", "p")]["state"], rows[("wt-a", "p")]["games"]), ("paused", 40))
+        self.assertIsNone(rows[("wt-a", "p")]["eta_s"])
+        self.assertEqual(rows[("wt-a", "k")]["state"], "cancelled")
+        self.assertEqual((rows[("wt-a", "f")]["state"], rows[("wt-a", "f")]["verdict"]), ("failed", "match process failed"))
+
+    def test_chess_test_matches_are_counted_not_read(self):
+        self.mk("remote", runner="chess-test", dir="/root/sprt/remote")
+        old = sprt.sh
+        sprt.sh = lambda *a, **k: self.fail("queue must not ssh")
+        try:
+            rows = self.rows()
+        finally:
+            sprt.sh = old
+        self.assertEqual((rows, self.remote), ({}, 1))
+
+    def test_rows_are_ordered_running_queued_paused_stalled_finished_cancelled(self):
+        rdir = self.wts[0] / "bench" / ".work" / "sprt" / "r"
+        fc = self.proc("fastchess", f"file={rdir}/games.pgn")
+        self.proc("bash", "-c", f"cd {self.wts[1] / 'bench' / '.work' / 'sprt' / 'q'}; flock /l x")
+        self.mk("done", {"started": "started=1", "finished": "finished=9 rc=0\n", "log": FC_H1})
+        self.mk("k", cancelled=True)
+        self.mk("s", {"started": "started=1", "pid": "999999999"})
+        self.mk("p", paused=1)
+        self.mk("r", {"started": f"started={int(time.time()) - 100}", "pid": str(fc.pid)})
+        self.mk("q", wt=1)
+        rows, _ = sprt.queue_rows(worktrees=self.wts, procs=sprt.process_cmdlines())
+        self.assertEqual([r["name"] for r in rows], ["r", "q", "p", "s", "done", "k"])
+
+    def test_json_output_has_every_field(self):
+        self.mk("s", {"started": "started=100", "pid": "999999999", "log": LlrTrend.LOG})
+        out = io.StringIO()
+        old = sprt.worktree_dirs
+        sprt.worktree_dirs = lambda: self.wts
+        try:
+            with contextlib.redirect_stdout(out):
+                sprt.queue(argparse.Namespace(json=True))
+        finally:
+            sprt.worktree_dirs = old
+        doc = json.loads(out.getvalue())
+        (row,) = doc["matches"]
+        for key in ("name", "worktree", "dir", "state", "verdict", "games", "target", "elo", "elo_err", "llr",
+                    "llr_bounds", "games_per_min", "eta_s", "llr_10m_ago", "llr_change_10m", "wall_s"):
+            self.assertIn(key, row)
+        self.assertEqual((row["state"], row["worktree"]), ("stalled", str(self.wts[0])))
+        self.assertEqual(doc["chess_test_not_shown"], 0)
+
+
+class WorktreeDirs(unittest.TestCase):
+    def test_finds_sibling_worktrees_that_have_matches(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t).resolve()
+            repo = root / "repo"
+            git = lambda *a, cwd=repo: subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *a], cwd=cwd, check=True,
+                capture_output=True)
+            repo.mkdir()
+            git("init", "-q", "-b", "main")
+            git("commit", "-q", "--allow-empty", "-m", "x")
+            git("worktree", "add", "-q", str(root / "with"), "-b", "w1")
+            git("worktree", "add", "-q", str(root / "without"), "-b", "w2")
+            for d in (repo, root / "with"):
+                (d / "bench" / ".work" / "sprt").mkdir(parents=True)
+            old = sprt.ROOT
+            sprt.ROOT = root / "with"  # asked from a linked worktree, it still sees the main one
+            try:
+                self.assertEqual(sprt.worktree_dirs(), [root / "with", repo])
+            finally:
+                sprt.ROOT = old
+
+
+class ExperimentId(unittest.TestCase):
+    def test_letter_of_a_rerun_is_dropped(self):
+        self.assertEqual(sprt.experiment_id("0085b-lmr-pv-ttcap"), ("0085-lmr-pv-ttcap", None))
+        self.assertEqual(sprt.experiment_id("0085-lmr-pv-ttcap"), ("0085-lmr-pv-ttcap", None))
+
+    def test_names_without_number_slug_have_no_id(self):
+        for bad in ("smoke", "0085", "0085b", "0085bc-x", "x-0085-y", "pipeline-check"):
+            self.assertIsNone(sprt.experiment_id(bad)[0], bad)
+
+
+class Autorecord(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.root = Path(self.t.name).resolve()
+        self.saved = sprt.WORK, sprt.ROOT
+        sprt.WORK, sprt.ROOT = self.root / "bench" / ".work" / "sprt", self.root
+        sprt.WORK.mkdir(parents=True)
+        self.exp = self.root / "research" / "experiments"
+        self.exp.mkdir(parents=True)
+
+    def tearDown(self):
+        sprt.WORK, sprt.ROOT = self.saved
+        self.t.cleanup()
+
+    def mk(self, name, finished=True, log=FC_H1, **meta):
+        rdir = sprt.WORK / name
+        rdir.mkdir()
+        files = {"started": "started=1000", "log": log}
+        if finished:
+            files["finished"] = "finished=4000 rc=0\n"
+        for f, text in files.items():
+            (rdir / f).write_text(text)
+        m = {"name": name, "base": "b1", "cand": f"c-{name}", "elo0": 0, "elo1": 5, "rounds": 8000,
+             "game_cap": 16000, "budget": None, "tc": "10+0.1", "runner": "bawn", "dir": str(rdir),
+             "tool": "fastchess"}
+        m.update(meta)
+        (sprt.WORK / f"{name}.json").write_text(json.dumps(m))
+
+    def experiment(self, id_, **files):
+        (self.exp / id_).mkdir()
+        for f, text in files.items():
+            (self.exp / id_ / f).write_text(text)
+
+    def run_auto(self, dry_run):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sprt.autorecord(argparse.Namespace(dry_run=dry_run))
+        return out.getvalue()
+
+    def snapshot(self):
+        return {str(p.relative_to(self.root)): p.read_text() for p in self.root.rglob("*") if p.is_file()
+                and "bench/.work" not in str(p)}
+
+    def fixtures(self):
+        self.mk("0085b-lmr-pv-ttcap")                      # re-run: id 0085-lmr-pv-ttcap is free
+        self.mk("0086-simple")
+        self.mk("0087-hyp")
+        self.experiment("0087-hyp", **{"hypothesis.md": "written first\n"})
+        self.mk("0088-done")
+        self.experiment("0088-done", **{"result.json": "{}"})
+        self.mk("0089b-rerun")
+        self.experiment("0089-rerun", **{"result.json": "{}"})
+        self.mk("0090b-twin"), self.mk("0090c-twin")
+        self.mk("smoke")
+        self.mk("0091-patch")
+        self.experiment("0091-patch", **{"patch.diff": "keep me\n"})
+        self.mk("0092-nogames", log="")
+        self.mk("0093-queued", finished=False)
+
+    def test_dry_run_lists_what_it_would_do_and_writes_nothing(self):
+        self.fixtures()
+        before = self.snapshot()
+        out = self.run_auto(dry_run=True)
+        self.assertIn("would record 0085b-lmr-pv-ttcap -> 0085-lmr-pv-ttcap: H1, 5200 games", out)
+        self.assertIn("would record 0086-simple -> 0086-simple: H1", out)
+        self.assertIn("would record 0087-hyp -> 0087-hyp: H1", out)  # a hypothesis.md alone is not a record
+        self.assertNotIn("0088-done", out)  # recorded already: nothing to say
+        self.assertIn("skip 0089b-rerun: research/experiments/0089-rerun already exists", out)
+        self.assertIn("skip 0090b-twin: ambiguous: 0090b-twin, 0090c-twin all map to 0090-twin", out)
+        self.assertIn("skip 0090c-twin: ambiguous", out)
+        self.assertIn("skip smoke: its name is not NUMBER[letter]-slug", out)
+        self.assertIn("skip 0091-patch: research/experiments/0091-patch already has patch.diff", out)
+        self.assertIn("skip 0092-nogames: it played no games", out)
+        self.assertNotIn("0093-queued", out)  # not finished
+        self.assertIn("would record 3, skipped 6, already recorded 1", out)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_records_the_same_as_record_and_never_overwrites(self):
+        self.fixtures()
+        before = self.snapshot()
+        out = self.run_auto(dry_run=False)
+        self.assertIn("recorded 3, skipped 6, already recorded 1", out)
+        new = self.exp / "0085-lmr-pv-ttcap"
+        result = json.loads((new / "result.json").read_text())
+        self.assertEqual((result["status"], result["candidate_commit"]), ("accepted", "c-0085b-lmr-pv-ttcap"))
+        for f in sprt.RECORD_FILES:
+            self.assertTrue((new / f).exists(), f)
+        self.assertEqual((self.exp / "0087-hyp" / "hypothesis.md").read_text(), "written first\n")
+        self.assertTrue((self.exp / "0087-hyp" / "result.json").exists())
+        after = self.snapshot()
+        for path, text in before.items():  # every file that existed is as it was
+            self.assertEqual(after[path], text, path)
+        self.assertFalse((self.exp / "0090-twin").exists())
+        self.assertFalse((self.exp / "0092-nogames").exists())
+
+    def test_second_run_finds_nothing_left_to_record(self):
+        self.fixtures()
+        self.run_auto(dry_run=False)
+        before = self.snapshot()
+        out = self.run_auto(dry_run=False)
+        self.assertIn("recorded 0, skipped 6, already recorded 4", out)
+        self.assertNotIn("write hypothesis.md", out)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_rerun_recorded_by_hand_under_its_id_counts_as_recorded(self):
+        self.mk("0085b-x")
+        self.experiment("0085-x", **{"result.json": json.dumps({"baseline_commit": "b1", "candidate_commit": "c-0085b-x"})})
+        out = self.run_auto(dry_run=True)
+        self.assertIn("would record 0, skipped 0, already recorded 1", out)
+
+    def test_record_match_refuses_to_overwrite_when_asked_not_to(self):
+        self.mk("0094-x")
+        self.experiment("0094-x", **{"sprt.json": "keep\n"})
+        with self.assertRaises(SystemExit) as cm:
+            sprt.record_match("0094-x", "0094-x", overwrite=False)
+        self.assertIn("already has sprt.json", str(cm.exception.code))
+        self.assertEqual((self.exp / "0094-x" / "sprt.json").read_text(), "keep\n")
+        self.assertFalse((self.exp / "0094-x" / "result.json").exists())
+        with contextlib.redirect_stdout(io.StringIO()):
+            sprt.record_match("0094-x", "0094-x")  # `record` itself still re-records
+        self.assertTrue((self.exp / "0094-x" / "result.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
