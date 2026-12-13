@@ -10,6 +10,8 @@
 //! 4. Quiet moves ordered by history heuristic
 //! 5. Bad captures (losing exchanges)
 
+use std::mem::MaybeUninit;
+
 use crate::Board;
 use crate::bitboard::Bitboard;
 use crate::board::{Move, MoveType};
@@ -90,7 +92,7 @@ impl ScoredMove {
 /// freely use `&mut` board and tables while iterating.
 pub struct MoveOrderer {
     /// Scored moves (only `..len` entries are valid).
-    moves: [ScoredMove; MAX_MOVES],
+    moves: [MaybeUninit<ScoredMove>; MAX_MOVES],
     /// Number of valid entries in `moves`.
     len: usize,
     /// Current index in the move list.
@@ -122,17 +124,25 @@ impl MoveOrderer {
     ) -> Self {
         debug_assert!(moves.len() <= MAX_MOVES);
         let mut orderer = Self {
-            moves: [ScoredMove::new(Move::NONE, 0); MAX_MOVES],
+            moves: [const { MaybeUninit::uninit() }; MAX_MOVES],
             len: moves.len().min(MAX_MOVES),
             current: 0,
             hash_move,
             killers,
         };
         for (i, mv) in moves.iter().take(MAX_MOVES).enumerate() {
-            orderer.moves[i].mv = *mv;
+            orderer.moves[i].write(ScoredMove::new(*mv, 0));
         }
         orderer.score_moves(board, history, continuations);
         orderer
+    }
+
+    /// The initialized prefix `..len` of the move buffer.
+    #[inline(always)]
+    fn live(moves: &mut [MaybeUninit<ScoredMove>; MAX_MOVES], len: usize) -> &mut [ScoredMove] {
+        // SAFETY: `new` writes every slot below `len` before anything reads them, and
+        // `MaybeUninit<T>` has the same layout as `T`.
+        unsafe { std::slice::from_raw_parts_mut(moves.as_mut_ptr().cast::<ScoredMove>(), len) }
     }
 
     /// Score all moves for ordering.
@@ -143,15 +153,18 @@ impl MoveOrderer {
         continuations: &[&PieceToScores],
     ) {
         let color = board.side_to_move();
+        let killers = self.killers;
+        let hash_move = self.hash_move;
+        let moves = Self::live(&mut self.moves, self.len);
 
-        for i in 0..self.len {
-            let mv = self.moves[i].mv;
+        for sm in moves.iter_mut() {
+            let mv = sm.mv;
 
             // Hash move gets highest priority.
-            if let Some(hash_mv) = &self.hash_move
+            if let Some(hash_mv) = &hash_move
                 && mv == *hash_mv
             {
-                self.moves[i].score = scores::HASH_MOVE;
+                sm.score = scores::HASH_MOVE;
                 continue;
             }
 
@@ -160,21 +173,21 @@ impl MoveOrderer {
             // upper bound (all good captures keep it), so selection order is
             // identical to eager scoring while most SEEs are never run.
             if let Some(captured) = mv.captured {
-                self.moves[i].score =
+                sm.score =
                     scores::GOOD_CAPTURE + mvv_lva_score(mv.piece.piece_type, captured.piece_type);
-                self.moves[i].needs_see = true;
+                sm.needs_see = true;
                 continue;
             }
 
             // Promotions are valuable.
             if let MoveType::Promotion(promo_type) = mv.move_type {
-                self.moves[i].score = scores::GOOD_CAPTURE + SEE_PIECE_VALUES[promo_type as usize];
+                sm.score = scores::GOOD_CAPTURE + SEE_PIECE_VALUES[promo_type as usize];
                 continue;
             }
 
             // Killer moves get priority for quiet moves.
-            if let Some(slot) = killer_slot(&self.killers, &mv) {
-                self.moves[i].score = if slot == 0 {
+            if let Some(slot) = killer_slot(&killers, &mv) {
+                sm.score = if slot == 0 {
                     scores::KILLER_PRIMARY
                 } else {
                     scores::KILLER_SECONDARY
@@ -185,7 +198,7 @@ impl MoveOrderer {
             // Quiet moves use history heuristic.
             let key = PieceTo::of(&mv);
             let cont: i32 = continuations.iter().map(|row| row[key.index()]).sum();
-            self.moves[i].score = scores::QUIET_BASE + history.get(color, &mv) + cont;
+            sm.score = scores::QUIET_BASE + history.get(color, &mv) + cont;
         }
     }
 
@@ -201,24 +214,26 @@ impl MoveOrderer {
             return None;
         }
 
+        let current = self.current;
+        let moves = Self::live(&mut self.moves, self.len);
         loop {
             // Find the best move from current position onwards.
-            let mut best_idx = self.current;
-            let mut best_score = self.moves[self.current].score;
+            let mut best_idx = current;
+            let mut best_score = moves[current].score;
 
-            for i in (self.current + 1)..self.len {
-                if self.moves[i].score > best_score {
-                    best_score = self.moves[i].score;
+            for (i, sm) in moves.iter().enumerate().skip(current + 1) {
+                if sm.score > best_score {
+                    best_score = sm.score;
                     best_idx = i;
                 }
             }
 
             // Resolve a provisional capture score via SEE, then rescan.
-            if self.moves[best_idx].needs_see {
-                let mv = self.moves[best_idx].mv;
+            if moves[best_idx].needs_see {
+                let mv = moves[best_idx].mv;
                 let see_score = see(board, &mv);
-                self.moves[best_idx].needs_see = false;
-                self.moves[best_idx].score = if see_score >= 0 {
+                moves[best_idx].needs_see = false;
+                moves[best_idx].score = if see_score >= 0 {
                     // Good capture: base score + MVV-LVA for ordering among good captures.
                     scores::GOOD_CAPTURE
                         + mvv_lva_score(mv.piece.piece_type, mv.captured.unwrap().piece_type)
@@ -230,8 +245,8 @@ impl MoveOrderer {
             }
 
             // Swap best move to current position.
-            self.moves.swap(self.current, best_idx);
-            let mv = self.moves[self.current].mv;
+            moves.swap(current, best_idx);
+            let mv = moves[current].mv;
             self.current += 1;
 
             return Some(mv);
