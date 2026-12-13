@@ -157,14 +157,14 @@ impl MoveOrderer {
         let hash_move = self.hash_move;
         let moves = Self::live(&mut self.moves, self.len);
 
-        for i in 0..moves.len() {
-            let mv = moves[i].mv;
+        for sm in moves.iter_mut() {
+            let mv = sm.mv;
 
             // Hash move gets highest priority.
             if let Some(hash_mv) = &hash_move
                 && mv == *hash_mv
             {
-                moves[i].score = scores::HASH_MOVE;
+                sm.score = scores::HASH_MOVE;
                 continue;
             }
 
@@ -173,21 +173,21 @@ impl MoveOrderer {
             // upper bound (all good captures keep it), so selection order is
             // identical to eager scoring while most SEEs are never run.
             if let Some(captured) = mv.captured {
-                moves[i].score =
+                sm.score =
                     scores::GOOD_CAPTURE + mvv_lva_score(mv.piece.piece_type, captured.piece_type);
-                moves[i].needs_see = true;
+                sm.needs_see = true;
                 continue;
             }
 
             // Promotions are valuable.
             if let MoveType::Promotion(promo_type) = mv.move_type {
-                moves[i].score = scores::GOOD_CAPTURE + SEE_PIECE_VALUES[promo_type as usize];
+                sm.score = scores::GOOD_CAPTURE + SEE_PIECE_VALUES[promo_type as usize];
                 continue;
             }
 
             // Killer moves get priority for quiet moves.
             if let Some(slot) = killer_slot(&killers, &mv) {
-                moves[i].score = if slot == 0 {
+                sm.score = if slot == 0 {
                     scores::KILLER_PRIMARY
                 } else {
                     scores::KILLER_SECONDARY
@@ -198,7 +198,7 @@ impl MoveOrderer {
             // Quiet moves use history heuristic.
             let key = PieceTo::of(&mv);
             let cont: i32 = continuations.iter().map(|row| row[key.index()]).sum();
-            moves[i].score = scores::QUIET_BASE + history.get(color, &mv) + cont;
+            sm.score = scores::QUIET_BASE + history.get(color, &mv) + cont;
         }
     }
 
@@ -221,9 +221,9 @@ impl MoveOrderer {
             let mut best_idx = current;
             let mut best_score = moves[current].score;
 
-            for i in (current + 1)..moves.len() {
-                if moves[i].score > best_score {
-                    best_score = moves[i].score;
+            for (i, sm) in moves.iter().enumerate().skip(current + 1) {
+                if sm.score > best_score {
+                    best_score = sm.score;
                     best_idx = i;
                 }
             }
