@@ -1,0 +1,44 @@
+{
+  "baseline_commit": "15ff5888ac1adf58323656ac2123169516a109fc",
+  "candidate_commit": "6ab5dd227d7143ab40d7aedeff38a6dde8644fdb",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "pass"
+  },
+  "sprt": {
+    "games": 2884,
+    "wins": 819,
+    "losses": 720,
+    "draws": 1345,
+    "elo": 11.93,
+    "elo_err": 7.82,
+    "llr": 2.96,
+    "verdict": "H1",
+    "penta": [
+      36,
+      337,
+      617,
+      396,
+      56
+    ],
+    "nelo": 19.36,
+    "nelo_err": 12.68,
+    "wall_s": 10093,
+    "machine": "proxmox",
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      0,
+      5
+    ],
+    "game_cap": 16000,
+    "budget": 4000
+  },
+  "status": "accepted",
+  "reason": "H1: +11.9 +- 7.8 Elo in 2884 games, LLR 2.96, played on the Proxmox batch slot"
+}

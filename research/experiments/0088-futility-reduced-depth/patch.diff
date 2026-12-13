@@ -1,0 +1,65 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index d2c81df..62ed4d0 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1156,12 +1156,6 @@ impl SearchEngine {
+         let mut quiets_tried = [Move::NONE; MAX_MOVES];
+         let mut quiets_len = 0usize;
+ 
+-        // Futility pruning conditions
+-        let can_futility_prune = !is_pv
+-            && !in_check
+-            && depth <= tp!(FUTILITY_MAX_DEPTH)
+-            && static_eval + self.futility_margin(depth) <= alpha;
+-
+         // Search moves.
+         loop {
+             let mv = if let Some(hm) = pending_hash.take() {
+@@ -1236,17 +1230,33 @@ impl SearchEngine {
+             // move is never made at all; the same result is reused for late
+             // move pruning and reductions below. It is computed only when one
+             // of those rules could apply to this move.
+-            let futility_prunable = can_futility_prune && move_count > 1 && !is_tactical;
++            //
++            // The margin scales with the depth the move would actually be searched at (the
++            // node depth less its late move reduction), so a heavily reduced quiet move is
++            // pruned on a smaller margin. At reduced depth 0 the margin is 0: prune when
++            // static_eval <= alpha.
++            let lmr_applies = move_count > LMR_FULL_DEPTH_MOVES
++                && depth >= tp!(LMR_MIN_DEPTH)
++                && !is_tactical
++                && !in_check;
++            let lmr_reduction = if lmr_applies {
++                self.late_move_reduction(depth, move_count, &mv, ply) + i32::from(!improving)
++            } else {
++                0
++            };
++            let lmr_depth = (depth - lmr_reduction).max(0);
++            let futility_prunable = !is_pv
++                && !in_check
++                && move_count > 1
++                && !is_tactical
++                && lmr_depth <= tp!(FUTILITY_MAX_DEPTH)
++                && static_eval + self.futility_margin(lmr_depth) <= alpha;
+             let lmp_prunable = !is_pv
+                 && !in_check
+                 && depth <= tp!(LMP_MAX_DEPTH)
+                 && !is_tactical
+                 && move_count > (tp!(LMP_BASE) + depth * depth) as usize
+                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32);
+-            let lmr_applies = move_count > LMR_FULL_DEPTH_MOVES
+-                && depth >= tp!(LMR_MIN_DEPTH)
+-                && !is_tactical
+-                && !in_check;
+             let gives_check =
+                 (futility_prunable || lmp_prunable || lmr_applies).then(|| board.gives_check(&mv));
+             if futility_prunable && gives_check == Some(false) {
+@@ -1270,7 +1280,7 @@ impl SearchEngine {
+ 
+             // Late move reductions (never for moves that give check).
+             let reduction = if lmr_applies && gives_check == Some(false) {
+-                self.late_move_reduction(depth, move_count, &mv, ply) + i32::from(!improving)
++                lmr_reduction
+             } else {
+                 0
+             };
