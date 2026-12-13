@@ -39,6 +39,11 @@ pub mod scores {
     pub const BAD_CAPTURE: i32 = -50_000_000;
 }
 
+/// Divisor that maps capture history (+-16384) to +-64, less than one MVV-LVA victim step
+/// (100): it reorders captures of the same victim but never crosses the MVV order (0062
+/// used 64, +-256, which let history outrank captures of bigger pieces).
+pub const CAPTURE_HISTORY_DIV: i32 = 256;
+
 /// Piece values for SEE (Static Exchange Evaluation).
 /// Using standard centipawn values.
 pub const SEE_PIECE_VALUES: [i32; 6] = [
@@ -173,8 +178,9 @@ impl MoveOrderer {
             // upper bound (all good captures keep it), so selection order is
             // identical to eager scoring while most SEEs are never run.
             if let Some(captured) = mv.captured {
-                sm.score =
-                    scores::GOOD_CAPTURE + mvv_lva_score(mv.piece.piece_type, captured.piece_type);
+                sm.score = scores::GOOD_CAPTURE
+                    + mvv_lva_score(mv.piece.piece_type, captured.piece_type)
+                    + history.get_capture(color, &mv) / CAPTURE_HISTORY_DIV;
                 sm.needs_see = true;
                 continue;
             }
@@ -233,14 +239,11 @@ impl MoveOrderer {
                 let mv = moves[best_idx].mv;
                 let see_score = see(board, &mv);
                 moves[best_idx].needs_see = false;
-                moves[best_idx].score = if see_score >= 0 {
-                    // Good capture: base score + MVV-LVA for ordering among good captures.
-                    scores::GOOD_CAPTURE
-                        + mvv_lva_score(mv.piece.piece_type, mv.captured.unwrap().piece_type)
-                } else {
-                    // Bad capture: negative score.
-                    scores::BAD_CAPTURE + see_score
-                };
+                // Good captures keep the provisional score (MVV-LVA + capture history);
+                // bad captures drop to a negative score.
+                if see_score < 0 {
+                    moves[best_idx].score = scores::BAD_CAPTURE + see_score;
+                }
                 continue;
             }
 
@@ -812,5 +815,75 @@ mod tests {
 
         // Hash move should be first.
         assert_eq!(orderer.next(&board), Some(quiet));
+    }
+
+    /// Drive one capture's history to the top and another's to the bottom.
+    fn skewed_history(up: Move, down: Move) -> HistoryTable {
+        let mut history = HistoryTable::new();
+        for _ in 0..1000 {
+            history.update_captures(Color::White, Some(&up), &[down], 20);
+        }
+        assert!(history.get_capture(Color::White, &up) > 16000);
+        assert!(history.get_capture(Color::White, &down) < -16000);
+        history
+    }
+
+    #[test]
+    fn capture_history_never_overrides_the_victim_order() {
+        // Bc4 can take the pawn on b5 or the queen on d5, both undefended.
+        let board = Board::from_fen("4k3/8/8/1p1q4/2B5/8/8/4K3 w - - 0 1").unwrap();
+        let bxp = make_capture("c4", "b5", PieceType::Bishop, PieceType::Pawn, Color::White);
+        let bxq = make_capture(
+            "c4",
+            "d5",
+            PieceType::Bishop,
+            PieceType::Queen,
+            Color::White,
+        );
+        let history = skewed_history(bxp, bxq);
+        let killers = KillerMoveTable::new();
+
+        let mut orderer = MoveOrderer::new(
+            &board,
+            &[bxp, bxq],
+            None,
+            killers.get_killers(0),
+            &history,
+            &[],
+        );
+        assert_eq!(orderer.next(&board), Some(bxq));
+        assert_eq!(orderer.next(&board), Some(bxp));
+    }
+
+    #[test]
+    fn capture_history_orders_captures_of_the_same_victim() {
+        // Nc3 and Bf3 can both take the undefended pawn on d5; MVV-LVA alone prefers NxP.
+        let board = Board::from_fen("4k3/8/8/3p4/8/2N2B2/8/4K3 w - - 0 1").unwrap();
+        let nxp = make_capture("c3", "d5", PieceType::Knight, PieceType::Pawn, Color::White);
+        let bxp = make_capture("f3", "d5", PieceType::Bishop, PieceType::Pawn, Color::White);
+        let killers = KillerMoveTable::new();
+
+        let empty = HistoryTable::new();
+        let mut orderer = MoveOrderer::new(
+            &board,
+            &[bxp, nxp],
+            None,
+            killers.get_killers(0),
+            &empty,
+            &[],
+        );
+        assert_eq!(orderer.next(&board), Some(nxp));
+
+        let history = skewed_history(bxp, nxp);
+        let mut orderer = MoveOrderer::new(
+            &board,
+            &[nxp, bxp],
+            None,
+            killers.get_killers(0),
+            &history,
+            &[],
+        );
+        assert_eq!(orderer.next(&board), Some(bxp));
+        assert_eq!(orderer.next(&board), Some(nxp));
     }
 }
