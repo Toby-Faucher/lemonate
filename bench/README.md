@@ -148,8 +148,10 @@ bench/sprt.py wait NAME                          # block until it finishes (keep
 bench/sprt.py pause NAME                         # stop it and free the lock, keeping its games
 bench/sprt.py resume NAME [--max-games N]        # queue it again, continuing from those games
 bench/sprt.py cancel NAME                        # stop it for good
+bench/sprt.py queue [--json] [--all]                  # every match on bawn in all worktrees: state, Elo, LLR, games/min, ETA; stalled ones flagged
+bench/sprt.py autorecord [--dry-run]             # record this worktree's finished matches with no experiment yet (0085b-x -> 0085-x if free)
 bench/sprt.py record NAME ID                     # write research/experiments/ID/{result,sprt}.json + patch.diff
-python3 bench/test_sprt.py                       # unit tests (parsers, command line, lock, pause/resume)
+python3 bench/test_sprt.py                       # unit tests (parsers, command line, lock, pause/resume, queue, autorecord)
 ```
 
 **bawn (default runner): fastchess, pentanomial.** [fastchess](https://github.com/Disservin/fastchess)

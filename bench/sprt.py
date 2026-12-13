@@ -23,6 +23,8 @@ with the research gate and the catalog.
     sprt.py record NAME ID [--stopped]                                write research/experiments/ID from a finished match
                                                                       (--stopped: a match ended by hand is recorded as inconclusive;
                                                                       a cancelled match always is)
+    sprt.py queue [--json]                                            every match on bawn, all worktrees: state, Elo, LLR, pace, ETA
+    sprt.py autorecord [--dry-run]                                    record this worktree's finished, unrecorded matches (0085b-x -> 0085-x)
 
 BASE and CAND are git revisions (use commits, not the working tree).
 """
@@ -506,10 +508,11 @@ def parse(log, meta):
     return out
 
 
-def read_meta(name, cancelled=False):
-    """A match's meta, or None. With `cancelled`, a cancelled match's (NAME.cancelled) is found too."""
+def read_meta(name, cancelled=False, work=None):
+    """A match's meta, or None. With `cancelled`, a cancelled match's (NAME.cancelled) is found too.
+    `work` is another worktree's bench/.work/sprt (default: this one's)."""
     for suffix in (".json", ".cancelled") if cancelled else (".json",):
-        mp = WORK / f"{name}{suffix}"
+        mp = (work or WORK) / f"{name}{suffix}"
         if mp.exists():
             meta = json.loads(mp.read_text())
             return dict(meta, _cancelled=True) if suffix == ".cancelled" else meta
@@ -523,12 +526,12 @@ def write_meta(meta):
     tmp.replace(mp)
 
 
-def status_many(names, cancelled=False):
+def status_many(names, cancelled=False, work=None):
     """State and parsed score of several matches, using one ssh round trip. With `cancelled`, cancelled
-    matches are read too, and one that had not finished reads CANCELLED."""
+    matches are read too, and one that had not finished reads CANCELLED. `work` as in read_meta."""
     metas = {}
     for n in names:
-        if (m := read_meta(n, cancelled)) is not None:
+        if (m := read_meta(n, cancelled, work)) is not None:
             metas[n] = m
     script = ""
     local = {n: m for n, m in metas.items() if m.get("runner") == "bawn"}
@@ -667,20 +670,31 @@ def wait(args):
         time.sleep(60)
 
 
+RECORD_FILES = ("result.json", "sprt.json", "patch.diff", "baseline_commit")
+
+
 def record(args):
+    record_match(args.name, args.id, reason=args.reason, stopped=args.stopped)
+
+
+def record_match(name, exp_id, reason=None, stopped=False, overwrite=True):
     """Write a finished match into research/experiments/ID in the format the gate produces,
-    so research/scripts/catalog.sh can include it. hypothesis.md and trace.md are written by hand."""
-    check_name(args.name)
-    meta = read_meta(args.name, cancelled=True)
+    so research/scripts/catalog.sh can include it. hypothesis.md and trace.md are written by hand.
+    With overwrite=False (autorecord) it refuses to touch an ID that already holds any of the files it writes."""
+    check_name(name)
+    meta = read_meta(name, cancelled=True)
     if meta is None:
-        sys.exit(f"no such match: {args.name}")
-    res = status_many([args.name], cancelled=True)[0]
+        sys.exit(f"no such match: {name}")
+    res = status_many([name], cancelled=True)[0]
     # A cancelled match is recorded as it stood, like --stopped; one cancelled after it finished keeps its verdict.
-    stopped = args.stopped or res["state"] == "CANCELLED"
+    stopped = stopped or res["state"] == "CANCELLED"
     if res["state"] != "FINISHED" and not stopped:
-        sys.exit(f"{args.name} has not finished cleanly ({res['state']}); use --stopped to record it as it stands")
+        sys.exit(f"{name} has not finished cleanly ({res['state']}); use --stopped to record it as it stands")
     if not res["games"]:
-        sys.exit(f"{args.name} played no games; nothing to record")
+        sys.exit(f"{name} played no games; nothing to record")
+    out = ROOT / "research" / "experiments" / exp_id
+    if not overwrite and (clash := [f for f in RECORD_FILES if (out / f).exists()]):
+        sys.exit(f"{out.relative_to(ROOT)} already has {', '.join(clash)}; not overwriting")
     verdict = "" if stopped else (res["verdict"] or "")
     if res.get("stopped_at_budget"):
         verdict = ""
@@ -699,7 +713,6 @@ def record(args):
                     bounds=[meta["elo0"], meta["elo1"]], game_cap=game_cap(meta))
         if meta.get("budget"):
             sprt["budget"] = meta["budget"]
-    out = ROOT / "research" / "experiments" / args.id
     out.mkdir(parents=True, exist_ok=True)
     result = {
         "baseline_commit": meta["base"],
@@ -710,7 +723,7 @@ def record(args):
                  "sprt": "pass" if verdict == "H1" else "fail"},
         "sprt": sprt,
         "status": status,
-        "reason": args.reason or (
+        "reason": reason or (
             f"stopped by hand at {res['games']} games with no verdict" if stopped else
             f"stopped at its budget of {meta['budget']} games with no verdict" if res.get("stopped_at_budget") else
             f"SPRT bounds [{meta['elo0']}, {meta['elo1']}] run with bench/sprt.py, not research/scripts/gate.sh"),
@@ -726,7 +739,7 @@ def record(args):
 def ancestors():
     """This process and its parents: a shell whose command line names the match must survive `cancel`."""
     pids, pid = set(), os.getpid()
-    while pid > 1:
+    while pid >= 1:  # pid 1 too: in a container the match's caller can be its init
         pids.add(pid)
         try:
             pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
@@ -914,6 +927,267 @@ def cancel(args):
     print(f"cancelled '{args.name}' ({left} processes left)")
 
 
+def worktree_dirs():
+    """This worktree, then every other worktree of the repository (`git worktree list` names them all, from
+    any of them) that has a bench/.work/sprt."""
+    dirs = [ROOT]
+    r = sh("git", "-C", str(ROOT), "worktree", "list", "--porcelain")
+    for line in r.stdout.splitlines() if r.returncode == 0 else []:
+        if line.startswith("worktree "):
+            p = Path(line[len("worktree "):]).resolve()
+            if p not in dirs:
+                dirs.append(p)
+    return [w for w in dirs if (w / "bench" / ".work" / "sprt").is_dir()]
+
+
+def process_cmdlines():
+    """{pid: command line, NULs as spaces} of every process but this one's ancestors, from one /proc scan."""
+    skip, procs = ancestors(), {}
+    for p in Path("/proc").iterdir():
+        if p.name.isdigit() and int(p.name) not in skip:
+            try:
+                procs[int(p.name)] = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+            except OSError:
+                pass
+    return procs
+
+
+def names_dir(cmdline, d):
+    """Whether a command line names the match directory `d` (and not a sibling whose name starts with it)."""
+    return re.search(re.escape(str(d)) + r"(?![\w.-])", cmdline) is not None
+
+
+def fastchess_alive(d, procs):
+    """The match's `pid` file names a live process whose command line holds fastchess and the match dir."""
+    try:
+        cmd = procs.get(int((Path(d) / "pid").read_text()), "")
+    except (OSError, ValueError):
+        return False
+    return "fastchess" in cmd and names_dir(cmd, d)
+
+
+def pace(games, wall_s, target):
+    """(games per minute so far, seconds left to `target` games at that pace); (None, None) while there is
+    no pace yet (no games, or under a minute of play)."""
+    if not games or not wall_s or wall_s < 60:
+        return None, None
+    gpm = games * 60 / wall_s
+    return gpm, max(0, target - games) / gpm * 60
+
+
+def llr_trend(log, gpm, minutes=10):
+    """(LLR now, LLR about `minutes` of play earlier) from the result blocks of a fastchess log, which has
+    no timestamps: 'earlier' is the last block at or before (games now - pace * minutes). None when the
+    match has not played that long or the log has no such block."""
+    blocks = [(int(g.group(1)) if (g := re.search(r"Games: (\d+)", m.group(0))) else None, m.end())
+              for m in FC_BLOCK.finditer(log)]
+    if not gpm or len(blocks) < 2 or blocks[-1][0] is None:
+        return None
+    want = blocks[-1][0] - gpm * minutes
+    before = [b for b in blocks[:-1] if b[0] is not None and b[0] <= want]
+    if not before:
+        return None
+    now, then = parse_fastchess(log[:blocks[-1][1]])["llr"], parse_fastchess(log[:before[-1][1]])["llr"]
+    return None if now is None or then is None else (now, then)
+
+
+QUEUE_ORDER = ("running", "queued", "paused", "stalled", "failed", "finished", "cancelled")
+
+
+def queue_row(res, meta, wt, procs):
+    """One line of `queue` from status_many's result: its state, corrected by what is really running."""
+    d = Path(meta["dir"])
+    state, note = res["state"].lower(), None
+    if res["state"] == "RUNNING" and not fastchess_alive(d, procs):
+        # status_many also accepts any process that names the match (or its name, in another worktree).
+        state, note = "stalled", "started, but its pid is not a live fastchess for this directory"
+    elif res["state"] == "STOPPED":
+        state, note = "stalled", f"started, its processes are gone (server restart?); `sprt.py resume {res['name']}` there continues it"
+    elif res["state"] == "QUEUED" and not any(names_dir(c, d) for c in procs.values()):
+        state, note = "stalled", "queued, but nothing is waiting on the lock; cancel it and start it again"
+    cap = game_cap(meta)
+    target = meta["budget"] if meta.get("budget") and meta["budget"] < cap else cap
+    gpm, eta = pace(res["games"], res.get("wall_s"), target)
+    trend = None
+    if state == "running":
+        try:
+            log = (d / "log").read_text(errors="replace")
+        except OSError:
+            log = ""
+        trend = llr_trend(log, gpm)
+    else:
+        eta = None
+    return {
+        "name": res["name"], "worktree": str(wt), "dir": str(d),
+        "state": state, "verdict": res.get("verdict") if state in ("finished", "failed") else None, "note": note,
+        "games": res["games"], "target": target, "budget": meta.get("budget"), "game_cap": cap,
+        "elo": res.get("elo"), "elo_err": res.get("err"), "llr": res.get("llr"), "llr_bounds": res.get("llr_bounds"),
+        "games_per_min": gpm, "wall_s": res.get("wall_s"), "eta_s": eta,
+        "llr_10m_ago": trend[1] if trend else None, "llr_change_10m": trend[0] - trend[1] if trend else None,
+        "queued_at": meta.get("queued"),
+    }
+
+
+def queue_rows(worktrees=None, procs=None):
+    """(rows, remote): a row per match of every worktree that plays on bawn, and how many chess-test
+    matches were left out (reading those takes an ssh round trip)."""
+    worktrees = worktree_dirs() if worktrees is None else worktrees
+    procs = process_cmdlines() if procs is None else procs
+    rows, remote = [], 0
+    for wt in worktrees:
+        work = wt / "bench" / ".work" / "sprt"
+        names = sorted({p.stem for p in work.glob("*.json")} | {p.stem for p in work.glob("*.cancelled")})
+        local = []
+        for n in names:
+            try:
+                meta = read_meta(n, cancelled=True, work=work)
+            except (OSError, ValueError):
+                rows.append({"name": n, "worktree": str(wt), "state": "unreadable", "games": 0})
+                continue
+            if meta is None:
+                continue
+            if meta.get("runner") == "bawn":
+                local.append(n)
+            else:
+                remote += 1
+        for res in status_many(local, cancelled=True, work=work):
+            meta = read_meta(res["name"], cancelled=True, work=work)
+            rows.append(queue_row(res, meta, wt, procs))
+    rows.sort(key=lambda r: (QUEUE_ORDER.index(r["state"]) if r["state"] in QUEUE_ORDER else 99,
+                             r.get("queued_at") or 0, r["worktree"], r["name"]))
+    return rows, remote
+
+
+def fmt_dur(s):
+    s = int(round(s))
+    return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m"
+
+
+def state_text(r):
+    v = r.get("verdict")
+    if r["state"] == "stalled":
+        return "stalled (!)"
+    if r["state"] == "finished":
+        short = v if v in ("H1", "H0") else "cap" if "cap reached" in (v or "") else "budget" if "budget" in (v or "") else v
+        return f"finished {short}" if v in ("H1", "H0") else f"finished ({short})"
+    return r["state"]
+
+
+def queue_table(rows):
+    head = ("MATCH", "WORKTREE", "STATE", "GAMES", "ELO", "LLR [bounds]", "G/MIN", "ETA (cap)", "LLR/10MIN")
+    body = []
+    for r in rows:
+        elo = f"{r['elo']:+.1f} +/- {r.get('elo_err') or 0:.1f}" if r.get("elo") is not None else "-"
+        b = r.get("llr_bounds")
+        llr = "-" if r.get("llr") is None else f"{r['llr']:+.2f}" + (f" [{b[0]:.2f},{b[1]:.2f}]" if b else "")
+        ch = r.get("llr_change_10m")
+        body.append((r["name"], Path(r["worktree"]).name, state_text(r), f"{r['games']}/{r.get('target', '?')}", elo, llr,
+                     "-" if r.get("games_per_min") is None else f"{r['games_per_min']:.1f}",
+                     "-" if r.get("eta_s") is None else fmt_dur(r["eta_s"]),
+                     "n/a" if ch is None else f"{ch:+.2f}"))
+    widths = [max(len(row[i]) for row in [head] + body) for i in range(len(head))]
+    return "\n".join("  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip() for row in [head] + body)
+
+
+def queue(args):
+    rows, remote = queue_rows()
+    if not getattr(args, "all", False):
+        # By default only what is live or needs a look; finished and cancelled matches are history.
+        hidden = sum(1 for r in rows if r["state"].startswith(("finished", "cancelled")))
+        rows = [r for r in rows if not r["state"].startswith(("finished", "cancelled"))]
+    else:
+        hidden = 0
+    if args.json:
+        print(json.dumps({"matches": rows, "chess_test_not_shown": remote}, indent=2))
+        return
+    print(queue_table(rows) if rows else "no live matches in any worktree")
+    if hidden:
+        print(f"({hidden} finished or cancelled match(es) hidden; --all shows them)")
+    for r in rows:
+        if r["state"] == "stalled":
+            print(f"! {r['name']} ({Path(r['worktree']).name}): {r['note']}")
+    if remote:
+        print(f"({remote} chess-test match(es) not shown; `sprt.py status` in their worktree lists them)")
+
+
+EXP_ID = re.compile(r"(\d+)[a-z]?-(.+)")
+
+
+def experiment_id(name):
+    """(experiment id, None) for a match named NUMBER[letter]-SLUG ('0085b-lmr' -> '0085-lmr', a re-run's
+    letter dropped), or (None, why not)."""
+    m = EXP_ID.fullmatch(name)
+    if not m:
+        return None, "its name is not NUMBER[letter]-slug"
+    return f"{m.group(1)}-{m.group(2)}", None
+
+
+def recorded_as(exp, meta):
+    """Whether research/experiments/ID already holds this match's result (same base and candidate)."""
+    try:
+        r = json.loads((exp / "result.json").read_text())
+        return r["baseline_commit"] == meta["base"] and r["candidate_commit"] == meta["cand"]
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def autorecord_plan(res, meta, ids):
+    """What autorecord does with one finished match: ("record", id), ("done", None) (it has its experiment
+    already) or ("skip", why)."""
+    name = res["name"]
+    exp_id, why = experiment_id(name)
+    if why:
+        return "skip", why
+    if len(ids[exp_id]) > 1:
+        return "skip", f"ambiguous: {', '.join(ids[exp_id])} all map to {exp_id}"
+    exp = ROOT / "research" / "experiments" / exp_id
+    if recorded_as(exp, meta):
+        return "done", None
+    if exp_id != name and exp.exists():  # a re-run (letter dropped) must get a directory of its own
+        return "skip", f"research/experiments/{exp_id} already exists; record it by hand under another id"
+    if (exp / "result.json").exists():
+        return "done", None
+    if clash := [f for f in RECORD_FILES if (exp / f).exists()]:
+        return "skip", f"research/experiments/{exp_id} already has {', '.join(clash)}"
+    if not res["games"]:
+        return "skip", "it played no games"
+    return "record", exp_id
+
+
+def autorecord(args):
+    """`record` for every finished match of this worktree that has no experiment yet. It never overwrites:
+    a match whose experiment directory holds a result, or that could be recorded under two ids, is skipped."""
+    names = sorted({p.stem for p in WORK.glob("*.json")} | {p.stem for p in WORK.glob("*.cancelled")})
+    ids = {}
+    for n in names:
+        if (i := experiment_id(n)[0]):
+            ids.setdefault(i, []).append(n)
+    recorded = already = skipped = 0
+    for res in status_many(sorted(p.stem for p in WORK.glob("*.json"))):
+        if res["state"] != "FINISHED":
+            continue
+        name = res["name"]
+        action, what = autorecord_plan(res, read_meta(name), ids)
+        if action == "done":
+            already += 1
+        elif action == "skip":
+            skipped += 1
+            print(f"skip {name}: {what}")
+        elif args.dry_run:
+            recorded += 1
+            print(f"would record {name} -> {what}: {res['verdict']}, {res['games']} games")
+        else:
+            try:
+                record_match(name, what, overwrite=False)
+                recorded += 1
+            except SystemExit as e:  # one refusal must not stop the others
+                skipped += 1
+                print(f"skip {name}: {e.code}")
+    print(f"{'would record' if args.dry_run else 'recorded'} {recorded}, skipped {skipped}, already recorded {already}")
+    if recorded and not args.dry_run:
+        print("write hypothesis.md and trace.md by hand, then run research/scripts/catalog.sh")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -953,6 +1227,13 @@ def main():
     s.add_argument("--stopped", action="store_true",
                    help="record a match that was cancelled before it finished, as inconclusive")
     s.set_defaults(fn=record)
+    s = sub.add_parser("queue", help="every match on bawn, across all worktrees")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--all", action="store_true", help="also list finished and cancelled matches")
+    s.set_defaults(fn=queue)
+    s = sub.add_parser("autorecord", help="record this worktree's finished matches that have no experiment yet")
+    s.add_argument("--dry-run", action="store_true", help="only print what would be recorded")
+    s.set_defaults(fn=autorecord)
     args = ap.parse_args()
     args.fn(args)
 
