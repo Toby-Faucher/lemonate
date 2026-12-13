@@ -1393,8 +1393,20 @@ impl SearchEngine {
                 && !is_tactical
                 && move_count > (tp!(LMP_BASE) + depth * depth) as usize
                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32);
-            let gives_check =
-                (futility_prunable || lmp_prunable || lmr_applies).then(|| board.gives_check(&mv));
+            // History pruning: at shallow depth a quiet move whose history says it has kept
+            // failing is skipped (never the first move, never in check).
+            let history_prunable = !is_pv
+                && !in_check
+                && move_count > 1
+                && !is_tactical
+                && depth <= tp!(HIST_PRUNE_MAX_DEPTH)
+                && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
+                && self.quiet_history_score(ply, &mv) < -tp!(HIST_PRUNE_MARGIN) * depth;
+            let gives_check = (futility_prunable || lmp_prunable || lmr_applies || history_prunable)
+                .then(|| board.gives_check(&mv));
+            if history_prunable && gives_check == Some(false) {
+                continue;
+            }
             if futility_prunable && gives_check == Some(false) {
                 // The pruning assumes this move scores at most `static_eval + margin`, not
                 // that it scores nothing: a fail-low node's stored upper bound (and the
