@@ -112,7 +112,7 @@ impl MoveOrderer {
     /// * `hash_move` - Best move from transposition table (if any)
     /// * `killers` - Killer moves for this ply (copied out, no borrow kept)
     /// * `history` - History table reference (only borrowed during scoring)
-    /// * `continuations` - Continuation history rows for the moves one and two plies back,
+    /// * `continuations` - Continuation history rows for the moves one to four plies back,
     ///   added to a quiet move's history score
     pub fn new(
         board: &Board,

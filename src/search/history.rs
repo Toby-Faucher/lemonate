@@ -169,8 +169,9 @@ impl PieceTo {
 /// Scores of every (piece, to) as a reply to one earlier (piece, to).
 pub type PieceToScores = [i32; 12 * 64];
 
-/// Continuation history: how well a quiet move did as a reply to the move one ply earlier, or
-/// as the follow-up to our own move two plies earlier. Indexed by the earlier move's
+/// Continuation history: how well a quiet move did as a reply to the move one ply earlier, as
+/// the follow-up to our own move two plies earlier, or in answer to the moves three and four
+/// plies earlier (one table serves all four distances). Indexed by the earlier move's
 /// [`PieceTo`], then the move's own. Ordering by it finds the natural answer to the last move
 /// (recapture-like quiets, a knight that returns, the push that meets a pawn lever).
 pub struct ContinuationHistory {

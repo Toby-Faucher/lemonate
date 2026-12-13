@@ -141,6 +141,9 @@ pub const PROBCUT_MIN_DEPTH: i32 = 5;
 /// ProbCut: plies removed from the verification search.
 pub const PROBCUT_REDUCTION: i32 = 4;
 
+/// How many earlier plies of the searched line key continuation history (1, 2, 3 and 4 back).
+const CONTINUATION_PLIES: usize = 4;
+
 /// Continuation scores used where there is no earlier move (root, after a null move).
 static NO_CONTINUATION: history::PieceToScores = [0; 12 * 64];
 
@@ -1757,7 +1760,7 @@ impl SearchEngine {
     }
 
     /// The quiet move's combined history score, the one the quiet move orderer sorts by:
-    /// the history table plus the continuation history of the moves one and two plies back.
+    /// the history table plus the continuation history of the moves one to four plies back.
     fn quiet_history_score(&self, ply: u8, mv: &Move) -> i32 {
         let key = PieceTo::of(mv);
         let mut stat = self.history.get(mv.piece.color, mv);
@@ -1797,17 +1800,18 @@ impl SearchEngine {
         // Update history heuristic.
         self.history.update(color, mv, quiets_tried, depth);
 
-        // And the continuation history of the moves one and two plies back.
+        // And the continuation history of the moves one to four plies back.
         for prev in self.continuation_context(ply).into_iter().flatten() {
             self.continuation.update(prev, mv, quiets_tried, depth);
         }
     }
 
-    /// The moves one and two plies before `ply` on the searched line, where there were any.
+    /// The moves one, two, three and four plies before `ply` on the searched line, where there
+    /// were any (a null move leaves a gap). All four index the same continuation table.
     #[inline]
-    fn continuation_context(&self, ply: u8) -> [Option<PieceTo>; 2] {
+    fn continuation_context(&self, ply: u8) -> [Option<PieceTo>; CONTINUATION_PLIES] {
         let back = |n: u8| ply.checked_sub(n).and_then(|p| self.played[p as usize]);
-        [back(1), back(2)]
+        [back(1), back(2), back(3), back(4)]
     }
 
     /// Extract principal variation from the transposition table.
@@ -2691,6 +2695,57 @@ mod tests {
             (a.stats.nodes, a.best_move, a.score),
             (b.stats.nodes, b.best_move, b.score)
         );
+    }
+
+    #[test]
+    fn continuation_context_reaches_four_plies_back() {
+        let board =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1").unwrap();
+        let mut engine = SearchEngine::new();
+        // Only the (piece, to) identities matter, so any legal moves will do.
+        let moves = ["e2e4", "d2d4", "c2c4", "b1c3", "a2a3"].map(|m| find_move(&board, m));
+        // Pretend ply 0..=4 played `moves`; the move at ply 5 has context plies 4, 3, 2, 1.
+        let keys: Vec<PieceTo> = moves.iter().map(PieceTo::of).collect();
+        for (ply, key) in keys.iter().enumerate() {
+            engine.played[ply] = Some(*key);
+        }
+        assert_eq!(
+            engine.continuation_context(5),
+            [Some(keys[4]), Some(keys[3]), Some(keys[2]), Some(keys[1])]
+        );
+        // Near the root the missing plies are simply absent.
+        assert_eq!(
+            engine.continuation_context(2),
+            [Some(keys[1]), Some(keys[0]), None, None]
+        );
+        assert_eq!(engine.continuation_context(0), [None; CONTINUATION_PLIES]);
+    }
+
+    #[test]
+    fn quiet_history_score_and_cutoff_update_use_all_four_plies() {
+        let board =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1").unwrap();
+        let mv = find_move(&board, "g1f3");
+        let mut engine = SearchEngine::new();
+        let ctx = ["e2e4", "d2d4", "c2c4", "b1c3"].map(|m| PieceTo::of(&find_move(&board, m)));
+        // The move at ply 4 follows ctx[3] (1 back), ctx[2] (2 back), ctx[1] (3 back), ctx[0] (4 back).
+        for (i, key) in ctx.iter().enumerate() {
+            engine.played[i] = Some(*key);
+        }
+        assert_eq!(engine.quiet_history_score(4, &mv), 0);
+        let quiets = [mv];
+        engine.update_cutoff_heuristics(&board, &mv, 8, 4, &quiets);
+        let idx = PieceTo::of(&mv).index();
+        let base = engine.history.get(mv.piece.color, &mv);
+        for key in ctx {
+            assert!(
+                engine.continuation.row(key)[idx] > 0,
+                "ply context not updated"
+            );
+        }
+        // Score is the history table plus all four rows.
+        let rows: i32 = ctx.iter().map(|k| engine.continuation.row(*k)[idx]).sum();
+        assert_eq!(engine.quiet_history_score(4, &mv), base + rows);
     }
 
     #[test]
