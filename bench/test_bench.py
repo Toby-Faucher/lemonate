@@ -449,5 +449,237 @@ class LoadGuard(unittest.TestCase):
         self.assertTrue(bench.load_report({"min": 0.2, "median": 1.8, "max": 2.4, "n": 9}, bench.CONFIG["noisy_load"])[1])
 
 
+def proc_stat(**cpus):
+    """A /proc/stat snapshot: cpu<N>=(user, nice, system, idle, iowait, irq, softirq, steal) jiffies, plus the
+    aggregate line the parser must not count."""
+    lines = ["cpu  999999 0 999999 999999 0 0 0 0 0 0"]
+    for name, f in cpus.items():
+        lines.append(name + " " + " ".join(str(v) for v in f) + " 0 0")
+    return "\n".join(lines + ["intr 1 2 3", "ctxt 4"]) + "\n"
+
+
+class EfficiencyGate(unittest.TestCase):
+    """`check --cores efficiency`: measure on the E-cores, wait on and sample only their load."""
+
+    def setUp(self):
+        sysconf = mock.patch.object(bench.os, "sysconf", return_value=100)  # 100 jiffies per second: 10 ms each
+        sysconf.start()
+        self.addCleanup(sysconf.stop)
+
+    def test_busy_time_counts_only_the_asked_cpus_and_only_busy_fields(self):
+        text = proc_stat(cpu0=(500, 0, 500, 0, 0, 0, 0, 0), cpu15=(500, 0, 500, 0, 0, 0, 0, 0),
+                         cpu16=(10, 20, 30, 4000, 5000, 1, 2, 3), cpu17=(1, 0, 0, 7, 8, 0, 0, 0),
+                         cpu18=(0,) * 8, cpu19=(0,) * 8)
+        # cpu16: user+nice+system+irq+softirq+steal = 66 jiffies (idle and iowait are not busy); cpu17: 1.
+        self.assertEqual(bench.proc_stat_cpus_busy_ms([16, 17], text), 670.0)
+        self.assertEqual(bench.proc_stat_cpus_busy_ms([16, 17, 18, 19], text), 670.0)
+        self.assertEqual(bench.proc_stat_cpus_busy_ms([0], text), 10000.0)
+
+    def test_a_missing_cpu_is_an_error_not_a_quiet_machine(self):
+        with self.assertRaisesRegex(ValueError, "cpu19"):
+            bench.proc_stat_cpus_busy_ms([18, 19], proc_stat(cpu18=(1,) * 8))
+
+    def test_busy_over_a_window_from_two_snapshots(self):
+        t = [100.0]
+        snaps = iter([
+            proc_stat(cpu0=(0,) * 8, cpu16=(1000, 0, 0, 5000, 0, 0, 0, 0), cpu17=(0, 0, 0, 5000, 0, 0, 0, 0)),
+            # 5 s later: cpu16 busy 3.0 s, cpu17 busy 0.5 s (idle grows too); the P-core 0 ran flat out
+            # (an SPRT) and must not count.
+            proc_stat(cpu0=(500,) * 8, cpu16=(1300, 0, 0, 5200, 0, 0, 0, 0), cpu17=(50, 0, 0, 5450, 0, 0, 0, 0)),
+        ])
+        busy = lambda cpus: bench.proc_stat_cpus_busy_ms(cpus, next(snaps))  # noqa: E731
+        sleep = lambda s: t.__setitem__(0, t[0] + s)  # noqa: E731
+        got = bench.read_cpus_busy([16, 17], 5.0, busy_ms=busy, sleep=sleep, clock=lambda: t[0])
+        self.assertAlmostEqual(got, 0.7)  # (3.0 + 0.5) busy CPU-seconds in 5 s
+
+    def test_quiet_wait_ignores_the_load_average_and_a_busy_p_core_set(self):
+        t = [0.0]
+        windows = iter([1.4, 0.3])  # E-core busy: a stray build, then quiet
+        out = io.StringIO()
+        with mock.patch.object(bench.os, "getloadavg", side_effect=AssertionError("global load used")), \
+                contextlib.redirect_stdout(out):
+            got = bench.wait_for_quiet(1.0, 600, read_load=lambda: next(windows), sleep=lambda s: t.__setitem__(0, t[0] + s),
+                                       clock=lambda: t[0], label="E-core busy (CPUs 16-19)")
+        self.assertEqual(got, 0.3)
+        self.assertIn("waiting for a quiet machine: E-core busy (CPUs 16-19) 1.40, need < 1.0", out.getvalue())
+
+    def test_monitor_flags_a_stray_build_on_the_e_cores_but_not_our_engines_or_an_sprt(self):
+        def run(stray):
+            t, own, busy = [0.0], [0.0], [0.0]
+            m = bench.LoadMonitor(lambda: own[0], busy_ms=lambda: busy[0], clock=lambda: t[0], count_self=False)
+            m.sample()
+            for _ in range(3):  # 5 s windows: 4 of our engines on the E-cores, plus `stray` CPUs of someone else
+                t[0] += 5
+                own[0] += 4 * 5000
+                busy[0] += (4 + stray) * 5000  # the SPRT's 16 P-core CPUs are not in this figure at all
+                m.sample()
+            return bench.load_report(m.summary(), bench.CONFIG["noisy_load"])[1]
+        self.assertFalse(run(stray=0.0))
+        self.assertFalse(run(stray=1.5))
+        self.assertTrue(run(stray=2.5))
+
+    def test_each_draw_puts_base_and_candidate_on_different_cores_and_uses_both_orders(self):
+        rng = bench.random.Random(7)
+        draws = [bench.draw_cpus(rng) for _ in range(200)]
+        self.assertTrue(all(sorted(d) == [0, 1] for d in draws))
+        self.assertEqual({d for d in draws}, {(0, 1), (1, 0)})
+
+    def test_the_default_draw_is_the_old_single_randrange(self):
+        a, b = bench.random.Random(3), bench.random.Random(3)
+        for _ in range(50):
+            slot_a = a.randrange(2)
+            self.assertEqual(bench.draw_cpus(b), (slot_a, 1 - slot_a))
+
+    def test_slots_must_be_distinct_pairs_and_the_config_is_valid(self):
+        self.assertEqual(bench.efficiency_cores([[16, 17], [18, 19]]), [[16, 17], [18, 19]])
+        for bad in ([], [[16]], [[16, 16]], [[16, 17], [17, 18]], [[16, 17, 18]]):
+            with self.assertRaises(SystemExit):
+                bench.efficiency_cores(bad)
+        eff = {c for slot in bench.efficiency_cores(bench.CONFIG["check_cores_efficiency"]) for c in slot}
+        perf = {c for slot in bench.CONFIG["check_cores"] for c in slot}
+        self.assertEqual(eff, {16, 17, 18, 19})
+        self.assertFalse(eff & perf)
+
+    def test_cores_flag_parses_pairs_or_the_word(self):
+        self.assertEqual(bench.parse_cores("efficiency"), "efficiency")
+        self.assertEqual(bench.parse_cores("0+1,2+3"), [[0, 1], [2, 3]])
+
+    def test_a_stored_pass_is_reused_only_by_the_same_mode(self):
+        def row(cores=None, **kw):
+            r = {"cand_srchash": "c", "base_srchash": "b", "tol_pct": 1.0, "verdict": "PASS", "est_pct": 0.1,
+                 "cand": "x" * 40, **kw}
+            if cores:
+                r["cores"] = cores
+            return r
+        pcore, eff = row(), row("efficiency")
+        self.assertIs(bench.check_reuse([pcore], "c", "b", 1.0, None), pcore)
+        self.assertIsNone(bench.check_reuse([pcore], "c", "b", 1.0, "efficiency"))
+        self.assertIs(bench.check_reuse([eff], "c", "b", 1.0, "efficiency"), eff)
+        self.assertIsNone(bench.check_reuse([eff], "c", "b", 1.0, None))
+        self.assertIs(bench.check_reuse([eff, pcore], "c", "b", 1.0, None), pcore)
+        # The old conditions still hold: tolerance, source pair, PASS, not noisy.
+        self.assertIsNone(bench.check_reuse([row(noisy=True)], "c", "b", 1.0, None))
+        self.assertIsNone(bench.check_reuse([row(verdict="REGRESS")], "c", "b", 1.0, None))
+        self.assertIsNone(bench.check_reuse([pcore], "c", "b", 2.0, None))
+        self.assertIsNone(bench.check_reuse([pcore], "c", "other", 1.0, None))
+
+    def run_check(self, cores, **over):
+        """cmd_check end to end with fake engines (no build, no timing): what it waited on, which CPUs ran
+        which side per position, and the note it would record."""
+        log, waits, notes = [], [], []
+
+        class FakeEngine:
+            def __init__(self, path, cpu):
+                self.name, self.cpu, self.t = Path(path).name, cpu, 0.0
+
+            def handshake(self):
+                return True
+
+            def search(self, *a):
+                return {"nodes": 1}
+
+            def prepare(self, fen):
+                return True
+
+            def go(self, go):
+                log.append((self.name, self.cpu))
+
+            def finish(self, cap):
+                return {"nodes": 1000, "wall_ms": 5.0}
+
+            def cpu_ms(self):
+                self.t += 10.0
+                return self.t
+
+            def close(self):
+                pass
+
+        prep = {"HEAD": {"rev": "HEAD", "commit": "c" * 40, "short": "ccccccc", "srchash": "cand", "dir": None},
+                "base": {"rev": "base", "commit": "b" * 40, "short": "bbbbbbb", "srchash": "base", "dir": None}}
+        args = Namespace(rev="HEAD", base="base", tolerance=None, cores=cores, min_rounds=None, max_rounds=None,
+                         no_record=False, hook=False, max_load=None, noisy_load=None, no_wait=False, wait_timeout=None)
+        for k, v in over.items():
+            setattr(args, k, v)
+        patches = [
+            mock.patch.object(bench, "native_prepare", side_effect=lambda rev: prep[rev]),
+            mock.patch.object(bench, "check_lock"),
+            mock.patch.object(bench, "wait_for_quiet", side_effect=lambda *a, **k: waits.append((a, k)) or 0.0),
+            mock.patch.object(bench, "rust_env", return_value=({}, "rustc 1.99.1")),
+            mock.patch.object(bench, "native_build_sides", return_value=Path("/nonexistent")),
+            mock.patch.object(bench, "load_suite", return_value=[("fen", 3)] * 6),
+            mock.patch.object(bench, "Engine", FakeEngine),
+            mock.patch.object(bench, "write_note", side_effect=lambda c, r: notes.append(r)),
+            mock.patch.object(bench, "previous_check", return_value=None),
+            mock.patch.object(bench, "proc_stat_cpus_busy_ms", return_value=0.0),
+            mock.patch.dict(bench.os.environ, {}, clear=False),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        bench.os.environ.pop("LEMONATE_BENCH_NO_WAIT", None)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = bench.cmd_check(args)
+        return rc, log, waits, notes, out.getvalue()
+
+    def positions(self, log, slots):
+        """The (base cpu, candidate cpu) of each position, per slot: a slot's two `go`s are consecutive."""
+        per_slot = {tuple(s): [] for s in slots}
+        for name, cpu in log:
+            per_slot[next(tuple(s) for s in slots if cpu in s)].append((name, cpu))
+        out = []
+        for s, evs in per_slot.items():
+            self.assertEqual(len(evs) % 2, 0)
+            for (n1, c1), (n2, c2) in zip(evs[::2], evs[1::2]):
+                self.assertEqual({n1, n2}, {"base", "cand"})
+                out.append((s, {n1: c1, n2: c2}))
+        return out
+
+    def test_efficiency_check_runs_base_and_candidate_on_distinct_e_cores_and_records_the_mode(self):
+        rc, log, waits, notes, out = self.run_check(bench.EFFICIENCY)
+        self.assertEqual(rc, 0)
+        slots = bench.CONFIG["check_cores_efficiency"]
+        pos = self.positions(log, slots)
+        self.assertTrue(pos)
+        for slot, side in pos:
+            self.assertNotEqual(side["base"], side["cand"])
+            self.assertEqual(sorted(side.values()), sorted(slot))
+        for slot in slots:  # random: over the run each side sat on both cores of every slot
+            self.assertEqual({s["base"] for sl, s in pos if list(sl) == slot}, set(slot))
+        self.assertEqual({cpu for _, cpu in log}, {16, 17, 18, 19})
+        # The wait is on the E-core busy figure, not the load average.
+        (wa, wk), = waits
+        self.assertEqual(wa[:2], (bench.CONFIG["quiet_load"], bench.CONFIG["quiet_wait_s"]))
+        self.assertIn("E-core", wk["label"])
+        self.assertIn("read_load", wk)
+        (row,) = notes
+        self.assertEqual(row["cores"], "efficiency")
+        self.assertEqual(row["env"]["pinned_cpu"], slots)
+        self.assertEqual(row["pairs"], 16)  # 8 rounds of 2 pairs: as many pairs as the P-core gate's 2 x 8
+        self.assertIn("measuring on the E-cores", out)
+
+    def test_default_check_is_unchanged(self):
+        rc, log, waits, notes, out = self.run_check(None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(waits, [((bench.CONFIG["quiet_load"], bench.CONFIG["quiet_wait_s"]), {})])  # the load average
+        (row,) = notes
+        self.assertNotIn("cores", row)  # no new field: the P-core note is exactly what it was
+        self.assertEqual(row["env"]["pinned_cpu"], bench.CONFIG["check_cores"])
+        self.assertEqual(row["pairs"], 16)  # 2 rounds of 8 pairs
+        self.assertEqual({cpu for _, cpu in log}, set(range(16)))
+        self.assertIn("measuring on 8 cores (0+1 2+3 4+5 6+7 8+9 10+11 12+13 14+15, load ", out)
+        self.assertIn("2-6 rounds of 8 pairs, depth 12", out)
+        for slot, side in self.positions(log, bench.CONFIG["check_cores"]):
+            self.assertEqual(sorted(side.values()), sorted(slot))
+
+    def test_default_wait_text_is_unchanged(self):
+        out = io.StringIO()
+        loads = iter([3.0, 0.9])
+        with contextlib.redirect_stdout(out):
+            bench.wait_for_quiet(1.0, 600, read_load=lambda: next(loads), sleep=lambda s: None, clock=iter([0, 0, 15, 15, 15]).__next__)
+        self.assertEqual(out.getvalue(), "waiting for a quiet machine: 1-min load 3.00, need < 1.0 (up to 600s; --no-wait or "
+                         "LEMONATE_BENCH_NO_WAIT=1 to skip)\n  load 0.90 after 15s\nquiet enough, starting\n")
+
+
 if __name__ == "__main__":
     unittest.main()
