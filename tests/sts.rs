@@ -58,7 +58,7 @@ fn parse(line: &str) -> Position {
     }
 }
 
-/// Engine's best move for each position, in order. One engine process, one fresh game per position.
+/// The engine's best move for each position, in order. One engine process, one fresh game per position.
 fn best_moves(positions: &[Position]) -> Vec<String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_lemonate"))
         .stdin(Stdio::piped())
