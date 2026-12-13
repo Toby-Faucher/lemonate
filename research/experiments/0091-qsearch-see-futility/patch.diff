@@ -1,0 +1,76 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index d2c81df..bcf1f6f 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1579,9 +1579,19 @@ impl SearchEngine {
+                     continue;
+                 }
+ 
+-                // Skip bad captures (SEE negative).
+-                if !is_good_capture(board, &mv) {
+-                    continue;
++                // SEE once per capture, for both tests below. A capture is skipped when it
++                // loses material (SEE < 0) or, unless it promotes, when its SEE gain cannot
++                // lift the stand-pat to alpha (SEE futility). A capture that gives check is
++                // never skipped by either test; gives_check is only evaluated for captures
++                // that would otherwise be skipped, so ordinary nodes stay cheap.
++                let see_value = see(board, &mv);
++                if see_value < 0
++                    || (!matches!(mv.move_type, MoveType::Promotion(_))
++                        && stand_pat + see_value + tp!(QS_DELTA_MARGIN) <= alpha)
++                {
++                    if !board.gives_check(&mv) {
++                        continue;
++                    }
+                 }
+             }
+ 
+@@ -2205,6 +2215,48 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn test_quiescence_searches_losing_capture_that_gives_check() {
++        // Qxd7+ loses the queen for a pawn (SEE < 0) but gives check, and it is the only
++        // capture. Quiescence must still search it; a plain SEE < 0 skip leaves the root as
++        // the only node.
++        let mut board = Board::from_fen("4k3/3p4/8/8/Q7/8/8/4K3 w - - 0 1").unwrap();
++        let mv = board
++            .generate_legal_moves()
++            .into_iter()
++            .find(|m| m.captured.is_some())
++            .unwrap();
++        assert!(see(&board, &mv) < 0 && board.gives_check(&mv));
++        let mut engine = SearchEngine::new();
++        engine.nnue.reset(&board);
++
++        engine.quiescence(&mut board, -INFINITY, INFINITY, 0);
++
++        assert!(engine.stats.qnodes > 1, "the checking capture was skipped");
++    }
++
++    #[test]
++    fn test_quiescence_see_futility_skips_equal_trade_that_cannot_reach_alpha() {
++        // Nxe6 dxe6 is an even trade (SEE = 0) that gives no check. Delta pruning keeps it
++        // (the knight is worth 320) but with alpha 300 above the stand-pat, SEE futility
++        // (stand_pat + 0 + margin <= alpha) must skip it, leaving the root as the only node.
++        let mut board = Board::from_fen("4k3/3p4/4n3/8/3N4/8/8/4K3 w - - 0 1").unwrap();
++        let mv = board
++            .generate_legal_moves()
++            .into_iter()
++            .find(|m| m.captured.is_some())
++            .unwrap();
++        assert!(see(&board, &mv) == 0 && !board.gives_check(&mv));
++        let mut engine = SearchEngine::new();
++        engine.nnue.reset(&board);
++        let raw = engine.static_eval(&board);
++        let alpha = engine.corrected_eval(&board, raw) + 300;
++
++        engine.quiescence(&mut board, alpha, alpha + 1, 0);
++
++        assert_eq!(engine.stats.qnodes, 1, "the futile capture was searched");
++    }
++
+     #[test]
+     fn test_node_limit_respected() {
+         let board = Board::starting_position();
