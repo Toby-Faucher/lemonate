@@ -104,7 +104,7 @@ tunables! {
     HISTORY_MALUS_MUL = 31, 8, 96, 3.0;
     /// History pruning: a quiet move is skipped at shallow depth when its combined history score
     /// is below `-margin * depth`.
-    HIST_PRUNE_MARGIN = 256, 32, 4096, 32.0;
+    HIST_PRUNE_MARGIN = 192, 32, 4096, 32.0;
     /// History pruning: deepest node where it applies.
     HIST_PRUNE_MAX_DEPTH = 3, 1, 6, 0.5;
     /// Quiescence delta pruning: slack added to the captured piece's value.
