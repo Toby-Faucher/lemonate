@@ -293,6 +293,10 @@ pub struct SearchEngine {
     /// back to the last irreversible move. `path_root` is where the search proper starts.
     path: Vec<u64>,
     path_root: usize,
+    /// First path index a repetition may match: the position just after the latest null move
+    /// on the line (0 when there is none). A position before a null move was never really
+    /// followed by the line, so repeating it is no draw.
+    null_floor: usize,
     /// Where completed iterations are reported (UCI `info` stream), if anywhere.
     info_sink: Option<InfoSink>,
     /// `currmove` and aspiration-bound lines are reported only once the search has run this
@@ -329,6 +333,7 @@ impl SearchEngine {
             move_buffers: Vec::new(),
             path: Vec::new(),
             path_root: 0,
+            null_floor: 0,
             info_sink: None,
             info_extras_ms: INFO_EXTRAS_MS,
             eval_stack: [NO_EVAL; PV_SIZE + 2],
@@ -1663,9 +1668,7 @@ impl SearchEngine {
     ) -> Option<i32> {
         // Make null move (just switch side to move). The position we leave joins the
         // path so child distances stay aligned with real plies.
-        let leaving = board.position_hash();
-        board.make_null_move();
-        self.path.push(leaving);
+        let saved_floor = self.make_null(board);
         self.played[ply as usize] = None;
 
         // Search with reduced depth.
@@ -1680,8 +1683,7 @@ impl SearchEngine {
         );
 
         // Unmake null move.
-        self.path.pop();
-        board.unmake_null_move();
+        self.unmake_null(board, saved_floor);
 
         // If null move search still beats beta, we can prune.
         if score >= beta {
@@ -1924,6 +1926,21 @@ impl SearchEngine {
         self.correction.correct(board, raw)
     }
 
+    /// Make a null move on the searched line. Repetitions below it may only match positions
+    /// from the one it reaches on. Returns the previous floor for [`unmake_null`](Self::unmake_null).
+    fn make_null(&mut self, board: &mut Board) -> usize {
+        self.path.push(board.position_hash());
+        board.make_null_move();
+        std::mem::replace(&mut self.null_floor, self.path.len())
+    }
+
+    /// Take back a null move made with [`make_null`](Self::make_null).
+    fn unmake_null(&mut self, board: &mut Board, saved_floor: usize) {
+        self.null_floor = saved_floor;
+        board.unmake_null_move();
+        self.path.pop();
+    }
+
     /// Seed the repetition path with the game history since the last irreversible move.
     fn seed_path(&mut self, board: &Board) {
         let history = board.game_history_hashes();
@@ -1932,6 +1949,7 @@ impl SearchEngine {
         self.path
             .extend_from_slice(&history[history.len() - reach..]);
         self.path_root = self.path.len();
+        self.null_floor = 0;
     }
 
     /// True if the current position repeats an earlier one on the path.
@@ -1941,7 +1959,7 @@ impl SearchEngine {
     /// earlier occurrences, i.e. a genuine threefold.
     fn is_repetition(&self, board: &Board, hash: u64) -> bool {
         let n = self.path.len();
-        let reach = (board.halfmove_clock() as usize).min(n);
+        let reach = (board.halfmove_clock() as usize).min(n.saturating_sub(self.null_floor));
         let mut history_hits = 0;
         // Only positions with the same side to move can repeat: every second ply.
         let mut dist = 2;
@@ -2720,6 +2738,49 @@ mod tests {
             "expected a mate score, got {}",
             r.score
         );
+    }
+
+    /// Make `moves` on `board`, pushing each position left onto the engine's path as the
+    /// search does.
+    fn walk(engine: &mut SearchEngine, board: &mut Board, moves: &[&str]) {
+        for m in moves {
+            engine.path.push(board.position_hash());
+            let mv = find_move(board, m);
+            assert!(board.make_move(mv), "illegal test move {m}");
+        }
+    }
+
+    #[test]
+    fn no_repetition_across_a_null_move() {
+        // White passes; then the black king walks h8-g8-g7-h8 while the rook goes a1-b1-a1.
+        // The board equals the position before the pass, but that position was never followed
+        // by this line: no draw.
+        // Halfmove 10: earlier reversible moves, so the scan reaches back past the pass.
+        let root = Board::from_fen("7k/8/8/8/8/8/8/R3K3 w - - 10 30").unwrap();
+        let mut board = root.clone();
+        let mut engine = SearchEngine::new();
+        engine.seed_path(&board);
+        engine.make_null(&mut board);
+        walk(
+            &mut engine,
+            &mut board,
+            &["h8g8", "a1b1", "g8g7", "b1a1", "g7h8"],
+        );
+        assert_eq!(board.position_hash(), root.position_hash());
+        assert!(
+            !engine.is_repetition(&board, board.position_hash()),
+            "repetition across the null move"
+        );
+
+        // A repetition after the pass still counts: back to the position the pass reached.
+        let mut board = root.clone();
+        let mut engine = SearchEngine::new();
+        engine.seed_path(&board);
+        engine.make_null(&mut board);
+        let after_null = board.position_hash();
+        walk(&mut engine, &mut board, &["h8g8", "a1b1", "g8h8", "b1a1"]);
+        assert_eq!(board.position_hash(), after_null);
+        assert!(engine.is_repetition(&board, after_null));
     }
 
     /// Play a list of UCI moves from the start position with history enabled.
