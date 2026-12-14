@@ -218,7 +218,7 @@ class Pipeline(Fixture):
         self.assertEqual(list(candidate.scratch_root().iterdir()), [])
 
     def test_test_failure_stops_and_still_cleans_up(self):
-        self.test_error = "cargo test --release --lib failed:\nboom"
+        self.test_error = "cargo test --release --lib --bins --tests failed:\nboom"
         self.assertEqual(self.main("0002-x", "feat", "--queue"), 1)
         self.assertIn("boom", self.err.getvalue())
         self.assertEqual(self.kinds(), ["build", "test"])  # no bench, no queue
@@ -274,7 +274,7 @@ class CargoCalls(unittest.TestCase):
         self.assertEqual(binary, self.tmp / "target" / "release" / "lemonate")
         lines = self.log.read_text().splitlines()
         self.assertEqual(lines[0], f"build --release --bin lemonate | {candidate.RUSTFLAGS}")
-        self.assertEqual(lines[1], f"test --release --lib | {candidate.RUSTFLAGS}")
+        self.assertEqual(lines[1], f"test --release --lib --bins --tests | {candidate.RUSTFLAGS}")
         self.assertIn("target-cpu=native", candidate.RUSTFLAGS)
         self.assertIn("+bmi2,+popcnt", candidate.RUSTFLAGS)
 
@@ -282,7 +282,7 @@ class CargoCalls(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FAKE_CARGO_FAIL": "1"}):
             with self.assertRaisesRegex(candidate.Fail, "cargo build --release failed:\nerror: nope"):
                 candidate.cargo_build(self.tmp, self.tmp / "target")
-            with self.assertRaisesRegex(candidate.Fail, "cargo test --release --lib failed:\nerror: nope"):
+            with self.assertRaisesRegex(candidate.Fail, "cargo test --release --lib --bins --tests failed:\nerror: nope"):
                 candidate.cargo_test(self.tmp, self.tmp / "target")
 
 
@@ -387,7 +387,7 @@ class DryRun(Fixture):
         self.assertIn(f"bench/sprt.py start 0002-x {self.rev('origin/main')} {self.rev('feat')} "
                       "--max-games 4000 --threads 4", out)
         self.assertIn("would build feat", out)
-        self.assertIn("would run cargo test --release --lib", out)
+        self.assertIn("would run cargo test --release --lib --bins --tests", out)
         self.assertEqual(self.calls, [])
         self.assertEqual(len(self.worktrees()), 1)
 

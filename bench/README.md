@@ -233,7 +233,7 @@ stages, so run the tests yourself.
 
 `bench/candidate.py 0086-lmr exp/0086-lmr --max-games 4000 [--base origin/main] [--threads N]` takes a clean branch on top of `origin/main`
 through the steps before a queue, and stops at the first failure: the name is NUMBER[letter]-slug with no `research/experiments/ID` yet and the branch
-descends from the base; `cargo build --release` (the flags of `docs/development.md`) and `cargo test --release --lib` in a temporary `git worktree`
+descends from the base; `cargo build --release` (the flags of `docs/development.md`) and `cargo test --release --lib --bins --tests` in a temporary `git worktree`
 (removed afterwards, also on failure); `bench 12` on base and branch, printing both node counts and the difference. Equal nodes: a speed-only change, needs `bench.py check`; different nodes: a tree change, needs an SPRT.
 It then prints the `sprt.py start` command and runs it only with `--queue`, and not when `uptime` shows a 1-minute load above `--max-load` (20) unless `--force`.
 `--dry-run` only checks the branch and prints the plan; `--no-queue` leaves the last step out. `python3 bench/test_candidate.py` runs the tests.
