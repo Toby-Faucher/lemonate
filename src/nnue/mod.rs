@@ -301,7 +301,7 @@ impl Network {
     pub fn output(&self, us: &[i16; HIDDEN], them: &[i16; HIDDEN], bucket: usize) -> i32 {
         let (w_us, w_them) = self.output_weights[bucket].split_at(HIDDEN);
         // Each half fits i32 (|w| <= MAX_OUTPUT_WEIGHT), their sum and the scaling may not: i64.
-        let sum = i64::from(screlu_dot(us, w_us)) + i64::from(screlu_dot(them, w_them));
+        let sum = screlu_dot_pair(us, w_us, them, w_them);
         let cp = (sum / i64::from(QA) + i64::from(self.output_bias[bucket])) * i64::from(SCALE)
             / i64::from(QA * QB);
         cp as i32
@@ -424,18 +424,30 @@ fn apply(
     }
 }
 
-/// `sum(clamp(x, 0, QA)^2 * w)`, as `(c * w) * c` so the first product fits i16 (|w| <= 127).
+/// `screlu_dot(us, w_us) + screlu_dot(them, w_them)` in i64, where
+/// `screlu_dot(x, w) = sum(clamp(x, 0, QA)^2 * w)`, computed as `(c * w) * c` so the first
+/// product fits i16 (|w| <= 127). The two halves' sum can pass i32, hence the i64.
 #[inline]
-fn screlu_dot(x: &[i16; HIDDEN], w: &[i16]) -> i32 {
+fn screlu_dot_pair(us: &[i16; HIDDEN], w_us: &[i16], them: &[i16; HIDDEN], w_them: &[i16]) -> i64 {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
         // SAFETY: compiled only when AVX2 is enabled for the whole build.
-        unsafe { screlu_dot_avx2(x, w) }
+        unsafe { screlu_dot_pair_avx2(us, w_us, them, w_them) }
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
-        screlu_dot_scalar(x, w)
+        screlu_dot_pair_scalar(us, w_us, them, w_them)
     }
+}
+
+#[cfg_attr(all(target_arch = "x86_64", target_feature = "avx2"), allow(dead_code))]
+fn screlu_dot_pair_scalar(
+    us: &[i16; HIDDEN],
+    w_us: &[i16],
+    them: &[i16; HIDDEN],
+    w_them: &[i16],
+) -> i64 {
+    i64::from(screlu_dot_scalar(us, w_us)) + i64::from(screlu_dot_scalar(them, w_them))
 }
 
 #[cfg_attr(all(target_arch = "x86_64", target_feature = "avx2"), allow(dead_code))]
@@ -449,32 +461,54 @@ fn screlu_dot_scalar(x: &[i16; HIDDEN], w: &[i16]) -> i32 {
         .sum()
 }
 
+/// Both perspectives in one pass with an independent vector accumulator each, so the two
+/// dependency chains overlap; the accumulators' lanes are added and reduced horizontally once.
+///
+/// Overflow: a lane of one accumulator holds 32 products of at most `QA * (QA * 127)`, i.e.
+/// under 2^28, so the two accumulators' lane sum is under 2^29 and fits i32 (the same
+/// `|w| <= 127` bound the i16 product relies on). The horizontal reduction, whose total can
+/// pass i32, is done in i64 after the first pairwise add (two lanes, under 2^30).
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[target_feature(enable = "avx2")]
-unsafe fn screlu_dot_avx2(x: &[i16; HIDDEN], w: &[i16]) -> i32 {
+unsafe fn screlu_dot_pair_avx2(
+    us: &[i16; HIDDEN],
+    w_us: &[i16],
+    them: &[i16; HIDDEN],
+    w_them: &[i16],
+) -> i64 {
     use std::arch::x86_64::*;
-    assert!(w.len() == HIDDEN);
+    assert!(w_us.len() == HIDDEN && w_them.len() == HIDDEN);
     let zero = _mm256_setzero_si256();
     let qa = _mm256_set1_epi16(QA as i16);
-    let mut sum = _mm256_setzero_si256();
+    let mut sum_us = _mm256_setzero_si256();
+    let mut sum_them = _mm256_setzero_si256();
     for i in (0..HIDDEN).step_by(16) {
-        // SAFETY: i + 16 <= HIDDEN for both slices (checked above); loads are unaligned.
-        let (v, ww) = unsafe {
+        // SAFETY: i + 16 <= HIDDEN for all four slices (checked above); loads are unaligned.
+        let (v, w, vt, wt) = unsafe {
             (
-                _mm256_loadu_si256(x.as_ptr().add(i).cast()),
-                _mm256_loadu_si256(w.as_ptr().add(i).cast()),
+                _mm256_loadu_si256(us.as_ptr().add(i).cast()),
+                _mm256_loadu_si256(w_us.as_ptr().add(i).cast()),
+                _mm256_loadu_si256(them.as_ptr().add(i).cast()),
+                _mm256_loadu_si256(w_them.as_ptr().add(i).cast()),
             )
         };
         let c = _mm256_min_epi16(_mm256_max_epi16(v, zero), qa);
-        let cw = _mm256_mullo_epi16(c, ww);
-        sum = _mm256_add_epi32(sum, _mm256_madd_epi16(cw, c));
+        let ct = _mm256_min_epi16(_mm256_max_epi16(vt, zero), qa);
+        sum_us = _mm256_add_epi32(sum_us, _mm256_madd_epi16(_mm256_mullo_epi16(c, w), c));
+        sum_them = _mm256_add_epi32(sum_them, _mm256_madd_epi16(_mm256_mullo_epi16(ct, wt), ct));
     }
-    let lo = _mm256_castsi256_si128(sum);
-    let hi = _mm256_extracti128_si256(sum, 1);
-    let s = _mm_add_epi32(lo, hi);
-    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
-    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b10_11_00_01));
-    _mm_cvtsi128_si32(s)
+    let both = _mm256_add_epi32(sum_us, sum_them);
+    let four = _mm_add_epi32(
+        _mm256_castsi256_si128(both),
+        _mm256_extracti128_si256(both, 1),
+    );
+    let four = _mm256_cvtepi32_epi64(four);
+    let two = _mm_add_epi64(
+        _mm256_castsi256_si128(four),
+        _mm256_extracti128_si256(four, 1),
+    );
+    let one = _mm_add_epi64(two, _mm_unpackhi_epi64(two, two));
+    _mm_cvtsi128_si64(one)
 }
 
 /// Accumulators along the line being searched. [`push`](Self::push) only records the move; the
@@ -704,17 +738,92 @@ mod tests {
         }
     }
 
+    /// The pair's sum, the per-half scalar sums and a wide reference written from the
+    /// definition agree, on random vectors (weights over the whole allowed range).
     #[test]
-    fn screlu_dot_matches_scalar() {
-        let mut x = [0i16; HIDDEN];
-        let mut w = [0i16; HIDDEN];
+    fn screlu_dot_pair_matches_scalar_and_wide() {
         let mut s = 12345u32;
-        for i in 0..HIDDEN {
+        let mut next = || {
             s = s.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            x[i] = ((s >> 16) % 700) as i16 - 200;
-            w[i] = ((s >> 8) % 255) as i16 - 127;
+            s >> 8
+        };
+        for round in 0..2000 {
+            let mut x = [[0i16; HIDDEN]; 2];
+            let mut w = [[0i16; HIDDEN]; 2];
+            for h in 0..2 {
+                for i in 0..HIDDEN {
+                    // Mix saturated, negative and in-range activations and extreme weights.
+                    x[h][i] = match next() % 4 {
+                        0 => -300 + (next() % 100) as i16,
+                        1 => QA as i16 + (next() % 300) as i16,
+                        _ => (next() % 256) as i16,
+                    };
+                    w[h][i] = match round % 3 {
+                        0 => (next() % 255) as i16 - 127,
+                        1 => 127,
+                        _ => -127,
+                    };
+                }
+            }
+            let wide: i128 = (0..2)
+                .map(|h| {
+                    (0..HIDDEN)
+                        .map(|i| {
+                            let c = i128::from(x[h][i]).clamp(0, i128::from(QA));
+                            c * c * i128::from(w[h][i])
+                        })
+                        .sum::<i128>()
+                })
+                .sum();
+            let scalar = screlu_dot_pair_scalar(&x[0], &w[0], &x[1], &w[1]);
+            let fast = screlu_dot_pair(&x[0], &w[0], &x[1], &w[1]);
+            assert_eq!(i128::from(scalar), wide, "scalar, round {round}");
+            assert_eq!(i128::from(fast), wide, "dispatched, round {round}");
         }
-        assert_eq!(screlu_dot(&x, &w), screlu_dot_scalar(&x, &w));
+    }
+
+    /// The embedded net on random positions: the output layer through the pair function equals
+    /// the scalar per-half sums, every bucket's row.
+    #[test]
+    fn output_matches_scalar_on_random_positions() {
+        let net = Network::embedded();
+        let mut rng = 0x2545f4914f6cdd1du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut checked = 0;
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        ] {
+            for _ in 0..30 {
+                let mut board = Board::from_fen(fen).unwrap();
+                for _ in 0..80 {
+                    let moves = board.generate_legal_moves();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    board.make_move(moves[(next() as usize) % moves.len()]);
+                    let acc = net.refresh(&board);
+                    let stm = board.side_to_move();
+                    let (us, them) = (&acc.v[stm as usize], &acc.v[stm.opposite() as usize]);
+                    let b = board_bucket(&board);
+                    let (w_us, w_them) = net.output_weights[b].split_at(HIDDEN);
+                    let sum = i64::from(screlu_dot_scalar(us, w_us))
+                        + i64::from(screlu_dot_scalar(them, w_them));
+                    let want = ((sum / i64::from(QA) + i64::from(net.output_bias[b]))
+                        * i64::from(SCALE)
+                        / i64::from(QA * QB)) as i32;
+                    assert_eq!(net.output(us, them, b), want, "{fen}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 1000);
     }
 
     #[test]
