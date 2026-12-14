@@ -164,6 +164,22 @@ impl Board {
     /// position (stand pat) from stalemate (no legal moves at all). `buf` is scratch and is
     /// left empty.
     pub fn has_legal_quiet(&mut self, buf: &mut Vec<Move>) -> bool {
+        self.has_legal_where(buf, |mv| !mv.is_tactical())
+    }
+
+    /// True if any legal move exists: the same early-exit scan as
+    /// [`has_legal_quiet`](Self::has_legal_quiet), stopping at the first legal move of any
+    /// kind. Used by quiescence to rule out stalemate before standing pat with king and pawns.
+    /// `buf` is scratch and is left empty.
+    pub fn has_legal_move(&mut self, buf: &mut Vec<Move>) -> bool {
+        self.has_legal_where(buf, |_| true)
+    }
+
+    /// The early-exit scan behind [`has_legal_quiet`](Self::has_legal_quiet) and
+    /// [`has_legal_move`](Self::has_legal_move): true at the first legal move that `wanted`
+    /// accepts.
+    #[inline(always)]
+    fn has_legal_where(&mut self, buf: &mut Vec<Move>, wanted: impl Fn(&Move) -> bool) -> bool {
         let ctx = self.legality_context();
         let color_idx = self.side_to_move as usize;
         let friendly = self.color_bitboard[color_idx];
@@ -181,7 +197,7 @@ impl Board {
                 self.generate_piece_moves(piece_type, from, friendly, enemy, buf);
                 for r in 0..buf.len() {
                     let mv = buf[r];
-                    if !mv.is_tactical() && self.is_legal_with(mv, ctx) {
+                    if wanted(&mv) && self.is_legal_with(mv, ctx) {
                         buf.clear();
                         return true;
                     }
@@ -1750,6 +1766,12 @@ mod tests {
                 board.has_legal_quiet(&mut scratch),
                 reference.iter().any(|m| !m.is_tactical()),
                 "quiet probe differs in {}",
+                fen
+            );
+            assert_eq!(
+                board.has_legal_move(&mut scratch),
+                !reference.is_empty(),
+                "legal-move probe differs in {}",
                 fen
             );
         }
