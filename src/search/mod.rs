@@ -580,7 +580,7 @@ impl SearchEngine {
             };
 
             // Check if search was stopped.
-            if self.should_stop() && depth > 1 {
+            if self.should_stop_now() && depth > 1 {
                 break;
             }
 
@@ -704,7 +704,7 @@ impl SearchEngine {
                     (score, self.pv_first_move())
                 }
             };
-            if self.should_stop() {
+            if self.should_stop_now() {
                 stopped = true;
                 break;
             }
@@ -762,7 +762,7 @@ impl SearchEngine {
             let score = self.negamax(board, depth as i32, alpha, beta, 0, None);
 
             // Check for time out.
-            if self.should_stop() {
+            if self.should_stop_now() {
                 let best_move = match self.pv_first_move() {
                     Some(mv) => Some(mv),
                     None => self.get_hash_move(board),
@@ -1328,8 +1328,13 @@ impl SearchEngine {
             self.path.pop();
             self.unmake(board, mv, undo);
 
-            // Check for time out.
-            if self.should_stop() {
+            // Check for time out; a root move is a boundary worth a fresh look at the clock.
+            let timed_out = if ply == 0 {
+                self.should_stop_now()
+            } else {
+                self.should_stop()
+            };
+            if timed_out {
                 return best_score;
             }
 
@@ -1927,9 +1932,15 @@ impl SearchEngine {
         }
     }
 
-    /// Check if we should stop searching.
+    /// Check if we should stop searching. The game clock is read only every so many nodes.
     fn should_stop(&self) -> bool {
         self.time_manager.should_stop()
+    }
+
+    /// [`should_stop`](Self::should_stop) with a fresh clock read, for the boundaries of the
+    /// root search.
+    fn should_stop_now(&self) -> bool {
+        self.time_manager.should_stop_now()
     }
 
     /// Get the hash move from the transposition table.
@@ -2042,6 +2053,34 @@ mod tests {
         assert!(result.best_move.is_some());
         assert!(result.depth >= 3);
         assert!(result.stats.nodes > 0);
+    }
+
+    #[test]
+    fn a_five_millisecond_movetime_search_stops_within_a_small_overrun() {
+        // The clock is read every so many nodes, not on every node: a tiny budget must still
+        // end the search on time (the clock is read on every check once it is nearly spent).
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r1b2rk1/2q1bppp/p2p1n2/np2p3/3NP3/1BN1BP2/PPP3PP/R2Q1RK1 w - - 0 12",
+        ];
+        let mut engine = SearchEngine::new();
+        // Warm up lazily built tables, so their one-time cost is not counted.
+        engine.search(&Board::starting_position(), SearchLimits::depth(1));
+        let budget = std::time::Duration::from_millis(5);
+        let overrun = std::time::Duration::from_millis(50);
+        for fen in fens {
+            let board = Board::from_fen(fen).unwrap();
+            engine.new_game();
+            let started = std::time::Instant::now();
+            let result = engine.search(&board, SearchLimits::movetime(5));
+            let took = started.elapsed();
+            assert!(result.best_move.is_some(), "{fen}");
+            assert!(
+                took < budget + overrun,
+                "{fen}: a 5 ms search took {took:?}"
+            );
+        }
     }
 
     #[test]
