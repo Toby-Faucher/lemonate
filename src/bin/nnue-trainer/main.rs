@@ -388,8 +388,8 @@ fn load_val_file(path: &std::path::Path, train_dirs: &[PathBuf]) -> Result<ValFi
 fn board_key(cb: &ChessBoard) -> u64 {
     let b = cb.to_bytes();
     let mut h = 0x9E37_79B9_7F4A_7C15u64;
-    for w in b[..24].chunks_exact(8) {
-        h ^= u64::from_le_bytes(w.try_into().unwrap());
+    for w in b[..24].as_chunks::<8>().0 {
+        h ^= u64::from_le_bytes(*w);
         // splitmix64 finaliser
         h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -451,10 +451,15 @@ fn sha256_hex(data: &[u8]) -> String {
     }
     tail.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
     let whole = &data[..data.len() - data.len() % 64];
-    for block in whole.chunks_exact(64).chain(tail.chunks_exact(64)) {
+    for block in whole
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .chain(tail.as_chunks::<64>().0)
+    {
         let mut w = [0u32; 64];
-        for (i, c) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(c.try_into().unwrap());
+        for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*c);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
