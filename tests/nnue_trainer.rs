@@ -328,3 +328,230 @@ fn damaged_data_is_a_clear_error() {
     assert!(!out.exists(), "no net is written from bad data");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The `val` and `val_result` figures of the last epoch line of a trainer log, as printed.
+fn last_val(log: &str) -> (String, String) {
+    let line = log
+        .lines()
+        .rfind(|l| l.starts_with("epoch"))
+        .unwrap_or_else(|| panic!("no epoch line in:\n{log}"));
+    let after = |key: &str| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let at = words.iter().position(|w| *w == key).unwrap();
+        words[at + 1].to_string()
+    };
+    (after("val"), after("val_result"))
+}
+
+/// The hex after "sha256 " in the trainer's validation-file line.
+fn logged_sha(log: &str) -> String {
+    let line = log
+        .lines()
+        .find(|l| l.starts_with("validation file"))
+        .unwrap_or_else(|| panic!("no validation file line in:\n{log}"));
+    line.rsplit("sha256 ").next().unwrap().to_string()
+}
+
+/// `--val FILE` validates on that file instead of a split: nothing is held out of the training
+/// data, the file's sha256 is logged, both losses are reported, and the same net (same seed and
+/// data) gets the same two figures on a second run.
+#[test]
+fn val_file_is_a_fixed_held_out_set_with_a_reproducible_loss() {
+    let dir = scratch("valfile");
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/trainer-tiny");
+    // The first 200 positions of the tiny data stand in for a file made elsewhere.
+    let val = dir.join("val.bin");
+    std::fs::write(&val, &tiny_bytes()[..200 * 32]).unwrap();
+    let args = ["--val", val.to_str().unwrap(), "--seed", "3"];
+
+    let (code, log) = run_on(&data, &dir.join("a.nnue"), &args);
+    assert_eq!(code, Some(0), "{log}");
+    assert!(
+        log.contains("loaded 1733 positions (1733 train, 200 validation from the --val file)"),
+        "{log}"
+    );
+    assert_eq!(
+        logged_sha(&log),
+        "bb10f77febcb4a1da8d5a67a4e55843186cbd3aa247b263048ee13dc6ae42dc2"
+    );
+    assert!(
+        log.contains("200 of 1733 training positions are also a board of the --val file"),
+        "{log}"
+    );
+    let (blend, result) = last_val(&log);
+    assert!(
+        blend.parse::<f64>().unwrap() > 0.0 && result.parse::<f64>().unwrap() > 0.0,
+        "{blend} {result}"
+    );
+    assert_ne!(blend, result, "the two targets differ, so do the losses");
+
+    // Same net on a second run: the same bytes and the same two validation losses.
+    let (code, log2) = run_on(&data, &dir.join("b.nnue"), &args);
+    assert_eq!(code, Some(0), "{log2}");
+    assert_eq!(last_val(&log2), (blend, result));
+    assert_eq!(logged_sha(&log2), logged_sha(&log));
+    assert_eq!(
+        std::fs::read(dir.join("a.nnue")).unwrap(),
+        std::fs::read(dir.join("b.nnue")).unwrap()
+    );
+
+    // A different file has a different sha and (here) a different loss.
+    let other = dir.join("other.bin");
+    std::fs::write(&other, &tiny_bytes()[400 * 32..600 * 32]).unwrap();
+    let (code, log3) = run_on(
+        &data,
+        &dir.join("c.nnue"),
+        &["--val", other.to_str().unwrap(), "--seed", "3"],
+    );
+    assert_eq!(code, Some(0), "{log3}");
+    assert_ne!(logged_sha(&log3), logged_sha(&log));
+    assert_ne!(last_val(&log3).0, last_val(&log).0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The validation file is built by the documented command: `datagen --seed 9999`. Its games are
+/// not the training data's, and the trainer takes it.
+#[test]
+fn val_file_from_a_datagen_seed_is_accepted() {
+    let dir = scratch("valdatagen");
+    let games = dir.join("games");
+    let output = Command::new(env!("CARGO_BIN_EXE_datagen"))
+        .args([
+            "--games",
+            "4",
+            "--nodes",
+            "400",
+            "--seed",
+            "9999",
+            "--threads",
+            "1",
+        ])
+        .args(["--out", games.to_str().unwrap()])
+        .output()
+        .expect("run datagen");
+    assert!(output.status.success());
+    let mut bytes = Vec::new();
+    let mut chunks: Vec<_> = std::fs::read_dir(&games)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "bin"))
+        .collect();
+    chunks.sort();
+    for c in chunks {
+        bytes.extend(std::fs::read(c).unwrap());
+    }
+    let val = dir.join("val.bin");
+    std::fs::write(&val, &bytes).unwrap();
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/trainer-tiny");
+    let (code, log) = run_on(
+        &data,
+        &dir.join("n.nnue"),
+        &["--val", val.to_str().unwrap()],
+    );
+    assert_eq!(code, Some(0), "{log}");
+    let n = bytes.len() / 32;
+    assert!(
+        log.contains(&format!("(1733 train, {n} validation from the --val file)")),
+        "{log}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A val file that is missing, truncated, empty, corrupt, one of the training files, or given
+/// together with `--validation` is refused with a message naming the problem.
+#[test]
+fn bad_val_files_are_refused() {
+    let dir = scratch("badval");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("x.bin"), tiny_bytes()).unwrap();
+    let out = dir.join("n.nnue");
+    let run = |val: &Path, extra: &[&str]| {
+        let mut args = vec!["--val", val.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        run_on(&data, &out, &args)
+    };
+    let check = |(code, log): (Option<i32>, String), want: &str| {
+        assert_eq!(code, Some(2), "{log}");
+        assert!(!log.contains("panicked"), "{log}");
+        assert!(log.contains(want), "{want:?} missing from:\n{log}");
+    };
+    check(run(&dir.join("nope.bin"), &[]), "--val");
+    check(run(&dir.join("nope.bin"), &[]), "nope.bin");
+    let good = tiny_bytes();
+    let v = dir.join("v.bin");
+    std::fs::write(&v, &good[..good.len() - 5]).unwrap();
+    check(run(&v, &[]), "not a whole number");
+    std::fs::write(&v, b"").unwrap();
+    check(run(&v, &[]), "holds no positions");
+    let mut bad = good.clone();
+    bad[26] = 9;
+    std::fs::write(&v, &bad).unwrap();
+    check(run(&v, &[]), "v.bin: record 0");
+    check(
+        run(&data.join("x.bin"), &[]),
+        "is one of the training files",
+    );
+    std::fs::write(&v, &good[..320]).unwrap();
+    check(
+        run(&v, &["--validation", "0.1"]),
+        "cannot be combined with --validation",
+    );
+    assert!(!out.exists(), "no net is written");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--dedupe` keeps the first copy of each board and says how many it dropped; without it the
+/// run is the default one. The tiny data has 1733 positions of 1677 distinct boards.
+#[test]
+fn dedupe_drops_repeated_boards_and_is_off_by_default() {
+    let dir = scratch("dedupe");
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/trainer-tiny");
+    let bytes = tiny_bytes();
+    let boards: std::collections::HashSet<&[u8]> = bytes.chunks(32).map(|r| &r[..24]).collect();
+    assert_eq!((bytes.len() / 32, boards.len()), (1733, 1677));
+
+    let (code, log) = run_on(&data, &dir.join("a.nnue"), &["--validation", "0"]);
+    assert_eq!(code, Some(0), "{log}");
+    assert!(!log.contains("dedupe:"), "{log}");
+    assert!(log.contains("1733 train, 0 validation"), "{log}");
+
+    let (code, log) = run_on(
+        &data,
+        &dir.join("b.nnue"),
+        &["--validation", "0", "--dedupe"],
+    );
+    assert_eq!(code, Some(0), "{log}");
+    assert!(
+        log.contains("dedupe: removed 56 of 1733 positions (3.23%) that repeat an earlier board"),
+        "{log}"
+    );
+    assert!(log.contains("1677 train, 0 validation"), "{log}");
+
+    // --stats reports the deduplicated counts too.
+    let output = Command::new(env!("CARGO_BIN_EXE_nnue-trainer"))
+        .args(["--data", data.to_str().unwrap(), "--stats", "--dedupe"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("dedupe: removed 56 of 1733"));
+
+    // With a val file, its boards are dropped from the training data as well: the first 200
+    // positions hold 200 or fewer distinct boards, all of which leave the 1677.
+    let val = dir.join("val.bin");
+    std::fs::write(&val, &bytes[..200 * 32]).unwrap();
+    let held: std::collections::HashSet<&[u8]> =
+        bytes[..200 * 32].chunks(32).map(|r| &r[..24]).collect();
+    let (code, log) = run_on(
+        &data,
+        &dir.join("c.nnue"),
+        &["--val", val.to_str().unwrap(), "--dedupe"],
+    );
+    assert_eq!(code, Some(0), "{log}");
+    let want = format!(
+        "{} train, 200 validation from the --val file",
+        1677 - held.len()
+    );
+    assert!(log.contains(&want), "{want:?} missing from:\n{log}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

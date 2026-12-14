@@ -168,6 +168,39 @@ same recipe without the flag before it is used for a net.
   across different `P`. Adam's step size does not depend on the gradient's scale, so the learning
   rate needs no rescaling.
 
+**Comparable validation and duplicate boards (2026-12-14).** Without `--val` the trainer holds out
+whole games of its own data (`--validation`), so the val loss of two nets trained on different
+data is not comparable. Both options below are off by default; a default run is bit-identical to
+the trainer without them (the `tests/nnue_trainer.rs` hashes pin it).
+
+- `--val FILE`: validate on one fixed `.bin` file instead of a split. Nothing is held out of the
+  training data, and the file must not be one of the `--data` files. The log gives the file's
+  SHA-256 and says how many training positions are also a board of the file (a handful at most;
+  `--dedupe` removes them). It cannot be combined with `--validation`. Every epoch line reports
+  two losses on the validation set: `val`, against the blended target the net is trained on
+  (so it moves with `--wdl`), and `val_result`, against the game result alone, which is the same
+  quantity for every net. The sums run over fixed blocks, so the same weights print the same
+  figures for any `--threads`.
+- `--dedupe`: about 4% of positions repeat an earlier board exactly. The trainer hashes the 24
+  board bytes (occupancy and piece nibbles, not score, result or game id; pieces are side-to-move
+  relative, so a board and its colour mirror with the other side to move count as one), keeps the
+  first copy, and prints how many it dropped and their share. The hash is 64-bit: about 3 false
+  matches in 10,000 runs at 100M positions. With `--val`, boards of the val file are dropped from
+  the training data too. `--stats --dedupe` shows the bucket counts after the drop.
+
+Make a val file from a seed that no training batch used (batch 1 is seed 1, the pool 1001-1004 and
+2001-2004) with the helper, or by hand:
+
+```bash
+cargo build --release --bin datagen
+research/nnue/make-val.sh ~/data/lemonate-nnue/val-9999.bin           # 7000 games, about 1M positions, seed 9999
+# by hand: datagen --out DIR --games 7000 --seed 9999 ; cat DIR/chunk-*.bin > val-9999.bin
+nnue-trainer --data DIR --out net.nnue --val ~/data/lemonate-nnue/val-9999.bin
+```
+
+Use the same file, and the same search nodes as the training data, for every net being compared,
+and compare `val_result`.
+
 **Inference** (`src/nnue/mod.rs`): the net is embedded with `include_bytes!` from
 `nets/lemonate-1.nnue` (394,754 bytes while it is a headerless v1 net; a unit test checks that it loads). The search keeps a
 stack of accumulators (`NnueStack`): making a move only records it, and evaluating brings the

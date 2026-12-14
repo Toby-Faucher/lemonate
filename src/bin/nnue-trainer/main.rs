@@ -18,12 +18,18 @@
 //! - `--avg-last N`: export the average of the float weights after each of the last N epochs.
 //! - `--init-sparse`: first-layer init scaled for the at most 32 active inputs of 768.
 //! - `--loss-power P`: minimise `|sigmoid(out) - target|^P` instead of the squared error.
+//! - `--val FILE`: validate on a fixed held-out `.bin` file instead of a split of the training
+//!   data, so the validation loss of different nets is comparable.
+//! - `--dedupe`: keep only the first copy of each board.
+//!
+//! Every run logs the validation loss against the blended target (`val`, the quantity trained
+//! on) and against the game result alone (`val_result`).
 
 use lemonate::nnue::data::{ChessBoard, RECORD_SIZE};
 use lemonate::nnue::{
     BUCKETS, HIDDEN, INPUTS, MAX_OUTPUT_WEIGHT, NetHeader, QA, QB, SCALE, bucket,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -60,6 +66,10 @@ struct Config {
     init_sparse: bool,
     /// Exponent of the error in the loss; 2 is the squared error.
     loss_power: f32,
+    /// A fixed validation file (never trained on) used instead of the split of the data.
+    val_file: Option<PathBuf>,
+    /// Drop every board that repeats an earlier one.
+    dedupe: bool,
 }
 
 impl Default for Config {
@@ -81,13 +91,16 @@ impl Default for Config {
             avg_last: 0,
             init_sparse: false,
             loss_power: 2.0,
+            val_file: None,
+            dedupe: false,
         }
     }
 }
 
 const USAGE: &str = "usage: nnue-trainer --data DIR [--data DIR ...] --out FILE [--epochs 40] \
 [--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N] \
-[--init FILE.f32 [--replicate-output]] [--avg-last N] [--init-sparse] [--loss-power 2.0]
+[--init FILE.f32 [--replicate-output]] [--avg-last N] [--init-sparse] [--loss-power 2.0] \
+[--val FILE.bin] [--dedupe]
        nnue-trainer --data DIR [--data DIR ...] --stats [--limit N]";
 
 fn parse_args() -> Result<Config, String> {
@@ -96,6 +109,7 @@ fn parse_args() -> Result<Config, String> {
 
 fn parse_from(args: &[String]) -> Result<Config, String> {
     let mut cfg = Config::default();
+    let mut validation_given = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -109,6 +123,10 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             }
             "--init-sparse" => {
                 cfg.init_sparse = true;
+                continue;
+            }
+            "--dedupe" => {
+                cfg.dedupe = true;
                 continue;
             }
             _ => {}
@@ -127,7 +145,11 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             "--lr" => cfg.lr = v.parse().map_err(|_| bad.clone())?,
             "--wdl" => cfg.wdl = v.parse().map_err(|_| bad.clone())?,
             "--seed" => cfg.seed = v.parse().map_err(|_| bad.clone())?,
-            "--validation" => cfg.validation = v.parse().map_err(|_| bad.clone())?,
+            "--validation" => {
+                cfg.validation = v.parse().map_err(|_| bad.clone())?;
+                validation_given = true;
+            }
+            "--val" => cfg.val_file = Some(PathBuf::from(v)),
             "--limit" => cfg.limit = v.parse().map_err(|_| bad.clone())?,
             "--init" => cfg.init = Some(PathBuf::from(v)),
             "--avg-last" => cfg.avg_last = v.parse().map_err(|_| bad.clone())?,
@@ -166,6 +188,12 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
     }
     if !cfg.stats && cfg.out.as_os_str().is_empty() {
         return Err("--out is required (or --stats)".into());
+    }
+    if cfg.val_file.is_some() && validation_given {
+        return Err(
+            "--val replaces the validation split, so it cannot be combined with --validation"
+                .into(),
+        );
     }
     if cfg.replicate_output && cfg.init.is_none() {
         return Err("--replicate-output needs --init".into());
@@ -235,10 +263,9 @@ struct Loaded {
     files: Vec<u32>,
 }
 
-/// Reads the `.bin` files of `dirs` in name order, stopping once `limit` positions are in. A
-/// missing directory, a directory without data, a file that is not a whole number of records
-/// (a truncated copy) and a record that is not a position are all errors naming the file.
-fn load_dirs(dirs: &[PathBuf], limit: usize) -> Result<Loaded, String> {
+/// The `.bin` files under `dirs`, sorted by path. A missing directory and a directory without
+/// data are errors.
+fn bin_files(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for dir in dirs {
         let entries =
@@ -257,27 +284,48 @@ fn load_dirs(dirs: &[PathBuf], limit: usize) -> Result<Loaded, String> {
         }
     }
     files.sort();
+    Ok(files)
+}
+
+/// Appends the records of one file's `bytes` to `out`, all tagged with `index` as their file.
+/// A length that is not a whole number of records (a truncated copy) and a record that is not a
+/// position are errors naming the file.
+fn parse_records(
+    f: &std::path::Path,
+    bytes: &[u8],
+    index: u32,
+    out: &mut Loaded,
+) -> Result<(), String> {
+    let (records, rest) = bytes.as_chunks::<RECORD_SIZE>();
+    if !rest.is_empty() {
+        return Err(format!(
+            "{} is {} bytes, not a whole number of {RECORD_SIZE}-byte records (truncated?)",
+            f.display(),
+            bytes.len()
+        ));
+    }
+    for (i, rec) in records.iter().enumerate() {
+        let cb = ChessBoard::from_bytes(rec);
+        cb.validate()
+            .map_err(|e| format!("{}: record {i}: {e}", f.display()))?;
+        out.boards.push(cb);
+        out.files.push(index);
+    }
+    Ok(())
+}
+
+/// Reads the `.bin` files of `dirs` in name order, stopping once `limit` positions are in. A
+/// missing directory, a directory without data, a file that is not a whole number of records
+/// (a truncated copy) and a record that is not a position are all errors naming the file.
+fn load_dirs(dirs: &[PathBuf], limit: usize) -> Result<Loaded, String> {
+    let files = bin_files(dirs)?;
     let mut out = Loaded {
         boards: Vec::new(),
         files: Vec::new(),
     };
     for (index, f) in files.iter().enumerate() {
         let bytes = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
-        let (records, rest) = bytes.as_chunks::<RECORD_SIZE>();
-        if !rest.is_empty() {
-            return Err(format!(
-                "{} is {} bytes, not a whole number of {RECORD_SIZE}-byte records (truncated?)",
-                f.display(),
-                bytes.len()
-            ));
-        }
-        for (i, rec) in records.iter().enumerate() {
-            let cb = ChessBoard::from_bytes(rec);
-            cb.validate()
-                .map_err(|e| format!("{}: record {i}: {e}", f.display()))?;
-            out.boards.push(cb);
-            out.files.push(index as u32);
-        }
+        parse_records(f, &bytes, index as u32, &mut out)?;
         if out.boards.len() >= limit {
             out.boards.truncate(limit);
             out.files.truncate(limit);
@@ -294,6 +342,161 @@ fn load_dirs(dirs: &[PathBuf], limit: usize) -> Result<Loaded, String> {
         ));
     }
     Ok(out)
+}
+
+/// A fixed validation file: its positions and the SHA-256 of its bytes (lower-case hex).
+struct ValFile {
+    boards: Vec<ChessBoard>,
+    sha256: String,
+}
+
+/// Reads the held-out validation file `path`, a single `.bin` file of records. It must not be one
+/// of the training files (`train_dirs`' own `.bin` files): the point of the file is that no
+/// training batch has seen it.
+fn load_val_file(path: &std::path::Path, train_dirs: &[PathBuf]) -> Result<ValFile, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("--val {}: {e}", path.display()))?;
+    let canon = path
+        .canonicalize()
+        .map_err(|e| format!("--val {}: {e}", path.display()))?;
+    for f in bin_files(train_dirs)? {
+        if f.canonicalize().is_ok_and(|c| c == canon) {
+            return Err(format!(
+                "--val {} is one of the training files; the validation file must be held out",
+                path.display()
+            ));
+        }
+    }
+    let mut loaded = Loaded {
+        boards: Vec::new(),
+        files: Vec::new(),
+    };
+    parse_records(path, &bytes, 0, &mut loaded)?;
+    if loaded.boards.is_empty() {
+        return Err(format!("--val {} holds no positions", path.display()));
+    }
+    Ok(ValFile {
+        boards: loaded.boards,
+        sha256: sha256_hex(&bytes),
+    })
+}
+
+/// The identity of a board for `--dedupe` and the `--val` overlap count: a 64-bit hash of the
+/// 24 board bytes (occupancy and piece nibbles), not the score, result or game id. Pieces are
+/// side-to-move relative, so a position and its colour mirror with the other side to move are
+/// the same board to the net, and the same key. With 100M positions the chance of one false
+/// match is about 3 in 10,000.
+fn board_key(cb: &ChessBoard) -> u64 {
+    let b = cb.to_bytes();
+    let mut h = 0x9E37_79B9_7F4A_7C15u64;
+    for w in b[..24].as_chunks::<8>().0 {
+        h ^= u64::from_le_bytes(*w);
+        // splitmix64 finaliser
+        h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+    }
+    h
+}
+
+/// Removes every board that repeats an earlier one (the first copy stays, order is kept) and
+/// returns how many went. With `exclude`, boards whose key is in it go as well, first copy or not
+/// (the positions of the validation file, which training must not see).
+fn dedupe(data: &mut Loaded, exclude: &HashSet<u64>) -> usize {
+    let before = data.boards.len();
+    let mut seen: HashSet<u64> = HashSet::with_capacity(before);
+    let keep: Vec<bool> = data
+        .boards
+        .iter()
+        .map(|b| {
+            let k = board_key(b);
+            !exclude.contains(&k) && seen.insert(k)
+        })
+        .collect();
+    let mut i = 0;
+    data.boards.retain(|_| {
+        i += 1;
+        keep[i - 1]
+    });
+    i = 0;
+    data.files.retain(|_| {
+        i += 1;
+        keep[i - 1]
+    });
+    before - data.boards.len()
+}
+
+/// SHA-256 of `data` as lower-case hex (FIPS 180-4), for the `--val` file's identity in the log.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    // Message, a 1 bit, zeros, then the bit length as a big-endian u64, in whole 64-byte blocks.
+    let mut tail = data[data.len() - data.len() % 64..].to_vec();
+    tail.push(0x80);
+    while tail.len() % 64 != 56 {
+        tail.push(0);
+    }
+    tail.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    let whole = &data[..data.len() - data.len() % 64];
+    for block in whole
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .chain(tail.as_chunks::<64>().0)
+    {
+        let mut w = [0u32; 64];
+        for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*c);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7]
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v = [
+                t1.wrapping_add(t2),
+                v[0],
+                v[1],
+                v[2],
+                v[3].wrapping_add(t1),
+                v[4],
+                v[5],
+                v[6],
+            ];
+        }
+        for (a, b) in h.iter_mut().zip(v) {
+            *a = a.wrapping_add(b);
+        }
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
 }
 
 /// Splits off a validation set made of whole games, so no game has positions on both sides.
@@ -546,10 +749,49 @@ fn backward(p: &[f32], s: &Sample, g: &mut [f32], acc: &mut [f32; 2 * H], power:
     loss
 }
 
+#[cfg(test)]
 fn loss_only(p: &[f32], s: &Sample, power: f32) -> f32 {
     let mut acc = [0f32; 2 * H];
     let e = sigmoid(forward(p, s, &mut acc)) - s.target;
     power_loss(e, power).0
+}
+
+/// Mean loss over `val` against the blended target (`wdl` as in training) and against the game
+/// result alone (`result / 2`), both `|error|^power`; NaN for an empty set. The sums run over
+/// fixed blocks of positions that are added in order, so the figures do not depend on `threads`
+/// and the same weights always give the same bits.
+fn val_losses(p: &[f32], val: &[ChessBoard], wdl: f32, power: f32, threads: usize) -> (f64, f64) {
+    const BLOCK: usize = 4096;
+    if val.is_empty() {
+        return (f64::NAN, f64::NAN);
+    }
+    let block_sum = |blk: &[ChessBoard]| {
+        let mut acc = [0f32; 2 * H];
+        let (mut blend, mut result) = (0f64, 0f64);
+        for b in blk {
+            let s = decode(b, wdl);
+            let pred = sigmoid(forward(p, &s, &mut acc));
+            blend += f64::from(power_loss(pred - s.target, power).0);
+            result += f64::from(power_loss(pred - f32::from(b.result) / 2.0, power).0);
+        }
+        (blend, result)
+    };
+    let blocks: Vec<&[ChessBoard]> = val.chunks(BLOCK).collect();
+    let per = blocks.len().div_ceil(threads.max(1));
+    let sums: Vec<(f64, f64)> = std::thread::scope(|s| {
+        let handles: Vec<_> = blocks
+            .chunks(per)
+            .map(|group| s.spawn(|| group.iter().map(|b| block_sum(b)).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    let (blend, result) = sums
+        .iter()
+        .fold((0.0, 0.0), |(a, b), (x, y)| (a + x, b + y));
+    (blend / val.len() as f64, result / val.len() as f64)
 }
 
 /// Running mean of weight vectors, summed in f64 so rounding does not depend on the count.
@@ -708,25 +950,84 @@ fn main() {
     };
     let t0 = Instant::now();
     let mut rng = Rng(cfg.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let data = load_dirs(&cfg.data, cfg.limit).unwrap_or_else(|e| {
+    let mut data = load_dirs(&cfg.data, cfg.limit).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });
+    let val_file = cfg.val_file.as_ref().map(|path| {
+        load_val_file(path, &cfg.data).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        })
+    });
+    // The val file's boards, and how many training positions repeat one of them.
+    let val_keys: HashSet<u64> = val_file
+        .iter()
+        .flat_map(|v| v.boards.iter().map(board_key))
+        .collect();
+    if cfg.dedupe {
+        let before = data.boards.len();
+        let removed = dedupe(&mut data, &val_keys);
+        eprintln!(
+            "dedupe: removed {removed} of {before} positions ({:.2}%) that repeat an earlier board{}; {} kept",
+            100.0 * removed as f64 / before as f64,
+            if val_file.is_some() {
+                " or a board of the --val file"
+            } else {
+                ""
+            },
+            data.boards.len()
+        );
+        if data.boards.is_empty() {
+            eprintln!("the data holds no positions after --dedupe");
+            std::process::exit(2);
+        }
+    } else if val_file.is_some() {
+        let overlap = data
+            .boards
+            .iter()
+            .filter(|b| val_keys.contains(&board_key(b)))
+            .count();
+        eprintln!(
+            "{overlap} of {} training positions are also a board of the --val file (--dedupe removes them)",
+            data.boards.len()
+        );
+    }
     print_bucket_stats(&bucket_counts(&data.boards));
     if cfg.stats {
         return;
     }
     let total = data.boards.len();
-    let (val, train, val_games) = split_by_game(data, cfg.validation, &mut rng);
+    let (val, train) = match val_file {
+        Some(v) => {
+            eprintln!(
+                "validation file {}: {} positions, sha256 {}",
+                cfg.val_file.as_ref().unwrap().display(),
+                v.boards.len(),
+                v.sha256
+            );
+            eprintln!(
+                "loaded {total} positions ({total} train, {} validation from the --val file) in {:.1} s; hidden {H}, {BUCKETS} buckets, {} threads",
+                v.boards.len(),
+                t0.elapsed().as_secs_f64(),
+                cfg.threads
+            );
+            (v.boards, data.boards)
+        }
+        None => {
+            let (val, train, val_games) = split_by_game(data, cfg.validation, &mut rng);
+            eprintln!(
+                "loaded {total} positions ({} train, {} validation from {val_games} whole game(s)) in {:.1} s; hidden {H}, {BUCKETS} buckets, {} threads",
+                train.len(),
+                val.len(),
+                t0.elapsed().as_secs_f64(),
+                cfg.threads
+            );
+            (val, train)
+        }
+    };
     let (val, train) = (&val[..], &train[..]);
-    eprintln!(
-        "loaded {total} positions ({} train, {} validation from {val_games} whole game(s)) in {:.1} s; hidden {H}, {BUCKETS} buckets, {} threads",
-        train.len(),
-        val.len(),
-        t0.elapsed().as_secs_f64(),
-        cfg.threads
-    );
-    if val.is_empty() && cfg.validation > 0.0 {
+    if val.is_empty() && cfg.validation > 0.0 && cfg.val_file.is_none() {
         eprintln!(
             "warning: no validation set: the data has too few games (files without game ids count as one game each)"
         );
@@ -828,20 +1129,10 @@ fn run_training(
             total.iter_mut().for_each(|t| *t *= scale);
             adam.step(&mut p, &total, lr);
         }
-        let val_loss = |w: &[f32]| {
-            if val.is_empty() {
-                f64::NAN
-            } else {
-                val.iter()
-                    .map(|b| f64::from(loss_only(w, &decode(b, wdl), power)))
-                    .sum::<f64>()
-                    / val.len() as f64
-            }
-        };
-        let val_now = val_loss(&p);
+        let (val_now, val_result) = val_losses(&p, val, wdl, power, cfg.threads);
         let secs = te.elapsed().as_secs_f64();
         eprintln!(
-            "epoch {:>3}/{} lr {lr:.6} train {:.6} val {val_now:.6} {secs:.1} s ({:.0} pos/s)",
+            "epoch {:>3}/{} lr {lr:.6} train {:.6} val {val_now:.6} val_result {val_result:.6} {secs:.1} s ({:.0} pos/s)",
             epoch + 1,
             cfg.epochs,
             train_loss / train.len() as f64,
@@ -850,10 +1141,10 @@ fn run_training(
         if cfg.avg_last > 0 && epoch + cfg.avg_last >= cfg.epochs {
             avg.add(&p);
             export = avg.mean();
+            let (v, vr) = val_losses(&export, val, wdl, power, cfg.threads);
             eprintln!(
-                "          mean of the last {} epoch(s): val {:.6}",
-                avg.n,
-                val_loss(&export)
+                "          mean of the last {} epoch(s): val {v:.6} val_result {vr:.6}",
+                avg.n
             );
         } else {
             export.copy_from_slice(&p);
@@ -1585,5 +1876,114 @@ mod tests {
         let l = load_dirs(std::slice::from_ref(&dir), usize::MAX).unwrap();
         assert_eq!(l.files, vec![0, 0, 0, 1]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sha256_matches_the_standard_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 56 bytes: the padding spills into a second block.
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Exactly one block of data, then a block of padding alone.
+        assert_eq!(
+            sha256_hex(&[b'a'; 64]),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 1_000_000]),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    fn loaded(boards: Vec<ChessBoard>) -> Loaded {
+        let files = (0..boards.len() as u32).map(|i| i / 7).collect();
+        Loaded { boards, files }
+    }
+
+    /// `--dedupe` keeps the first copy of each board (with its own score and file), in order,
+    /// and counts what went; the score, result and game id do not make a board different.
+    #[test]
+    fn dedupe_keeps_the_first_copy_of_each_board() {
+        let base = tiny_data(); // 80 positions of 5 boards, each 16 times
+        let mut data = loaded(base.clone());
+        let removed = dedupe(&mut data, &HashSet::new());
+        assert_eq!(removed, 75);
+        assert_eq!(data.boards, base[..5].to_vec());
+        assert_eq!(data.files, vec![0; 5]);
+        // A second pass finds nothing.
+        assert_eq!(dedupe(&mut data, &HashSet::new()), 0);
+        // Differences in score, result and game id are not differences in the board.
+        let mut twin = base[0];
+        twin.score += 1;
+        twin.result = (twin.result + 1) % 3;
+        twin.set_game_id(99);
+        assert_eq!(board_key(&twin), board_key(&base[0]));
+        let mut one = loaded(vec![base[0], twin]);
+        assert_eq!(dedupe(&mut one, &HashSet::new()), 1);
+        assert_eq!(one.boards, vec![base[0]]);
+        // A different board is kept.
+        let mut two = loaded(vec![base[0], base[1]]);
+        assert_eq!(dedupe(&mut two, &HashSet::new()), 0);
+        // The val file's boards go too, even a first copy.
+        let exclude: HashSet<u64> = [board_key(&base[1])].into();
+        let mut three = loaded(base[..5].to_vec());
+        assert_eq!(dedupe(&mut three, &exclude), 1);
+        assert_eq!(three.boards.len(), 4);
+        assert!(!three.boards.contains(&base[1]));
+    }
+
+    /// The same weights give the same two validation losses, whatever the thread count; the
+    /// result-only loss is the blended one when the target is the result alone.
+    #[test]
+    fn validation_losses_are_reproducible() {
+        let mut rng = Rng(5);
+        let p = init(&mut rng, false);
+        let mut val = Vec::new();
+        for _ in 0..30 {
+            val.extend(tiny_data()); // 2400 positions, so several threads each get blocks
+        }
+        let first = val_losses(&p, &val, 0.25, 2.0, 1);
+        assert_eq!(first, val_losses(&p, &val, 0.25, 2.0, 1));
+        for threads in [2, 3, 7, 64] {
+            assert_eq!(first, val_losses(&p, &val, 0.25, 2.0, threads), "{threads}");
+        }
+        assert!(
+            first.0 > 0.0 && first.1 > 0.0 && first.0 != first.1,
+            "{first:?}"
+        );
+        let pure = val_losses(&p, &val, 1.0, 2.0, 2);
+        assert_eq!(pure.0, pure.1, "wdl 1 blends nothing but the result");
+        // The blended figure is the mean of the per-position loss the trainer minimises.
+        let by_hand = val
+            .iter()
+            .map(|b| f64::from(loss_only(&p, &decode(b, 0.25), 2.0)))
+            .sum::<f64>()
+            / val.len() as f64;
+        assert!((first.0 - by_hand).abs() < 1e-9, "{} vs {by_hand}", first.0);
+        let none = val_losses(&p, &[], 0.25, 2.0, 2);
+        assert!(none.0.is_nan() && none.1.is_nan());
+    }
+
+    #[test]
+    fn val_and_dedupe_flags_are_parsed_and_checked() {
+        let cfg = parse(&["--val", "v.bin", "--dedupe"]).unwrap();
+        assert_eq!(cfg.val_file, Some(PathBuf::from("v.bin")));
+        assert!(cfg.dedupe);
+        let cfg = parse(&[]).unwrap();
+        assert_eq!((cfg.val_file, cfg.dedupe), (None, false));
+        assert_eq!(
+            parse(&["--val", "v.bin", "--validation", "0.02"]).unwrap_err(),
+            "--val replaces the validation split, so it cannot be combined with --validation"
+        );
+        assert_eq!(parse(&["--val"]).unwrap_err(), "--val needs a value");
     }
 }
