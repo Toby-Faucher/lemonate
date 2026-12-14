@@ -52,10 +52,11 @@ pub use time_manager::{
 pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTable};
 
 use crate::Board;
+use crate::bitboard::{ADJACENT_FILES, Bitboard, FILES};
 use crate::board::BoardState;
 use crate::board::{Move, MoveType};
 use crate::nnue::NnueStack;
-use crate::types::PieceType;
+use crate::types::{Color, PieceType};
 use correction::CorrectionHistory;
 use fixed_list::FixedList;
 use params::tp;
@@ -129,6 +130,28 @@ const INFO_EXTRAS_MS: u128 = 3000;
 /// was not the first one tried at its node (`move_count` > 1, counted from 1). Saturates.
 fn next_discrepancies(parent: u8, move_count: usize) -> u8 {
     parent.saturating_add(u8::from(move_count > 1))
+}
+
+/// A quiet pawn push to the 6th or 7th rank (counted from the mover's side) by a passed pawn:
+/// no enemy pawn on its file or the adjacent files stands ahead of it.
+///
+/// Such pushes decide races but look like any other quiet move to the pruning rules, so
+/// futility pruning and late move pruning leave them alone.
+fn is_advanced_passer_push(board: &Board, mv: &Move) -> bool {
+    if mv.piece.piece_type != PieceType::Pawn {
+        return false;
+    }
+    let us = mv.piece.color;
+    let (to_rank, ahead) = match us {
+        Color::White => (mv.to.rank(), !0u64 << (8 * (mv.from.rank() as u32 + 1))),
+        Color::Black => (7 - mv.to.rank(), (1u64 << (8 * mv.from.rank() as u32)) - 1),
+    };
+    if !(5..=6).contains(&to_rank) {
+        return false;
+    }
+    let file = mv.from.file() as usize;
+    let front = Bitboard((FILES[file] | ADJACENT_FILES[file]).0 & ahead);
+    (board.piece_bitboard(us.opposite(), PieceType::Pawn) & front).is_empty()
 }
 
 /// LMR table entry in 1/1024 ply (`d` <= 128, `m` <= 255).
@@ -1300,13 +1323,15 @@ impl SearchEngine {
                 && move_count > 1
                 && !is_tactical
                 && lmr_depth <= tp!(FUTILITY_MAX_DEPTH)
-                && static_eval + self.futility_margin(lmr_depth) <= alpha;
+                && static_eval + self.futility_margin(lmr_depth) <= alpha
+                && !is_advanced_passer_push(board, &mv);
             let lmp_prunable = !is_pv
                 && !in_check
                 && depth <= tp!(LMP_MAX_DEPTH)
                 && !is_tactical
                 && move_count > (tp!(LMP_BASE) + depth * depth) as usize
-                && best_score > -(MATE_SCORE - MAX_DEPTH as i32);
+                && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
+                && !is_advanced_passer_push(board, &mv);
             let gives_check =
                 (futility_prunable || lmp_prunable || lmr_applies).then(|| board.gives_check(&mv));
             if futility_prunable && gives_check == Some(false) {
@@ -3067,5 +3092,36 @@ mod tests {
                 .all(|(r, t)| r >= t && r < depth)
         );
         assert!(reductions(&bad).into_iter().any(|(r, t)| r > t));
+    }
+
+    #[test]
+    fn advanced_passer_pushes_are_passed_pawns_reaching_the_6th_or_7th_rank() {
+        let passed = Board::from_fen("4k3/8/8/4P3/8/8/8/4K3 w - - 0 1").unwrap();
+        assert!(is_advanced_passer_push(
+            &passed,
+            &find_move(&passed, "e5e6")
+        ));
+        assert!(!is_advanced_passer_push(
+            &passed,
+            &find_move(&passed, "e1d2")
+        ));
+        // An enemy pawn on an adjacent file ahead of the pawn: not passed.
+        let guarded = Board::from_fen("4k3/3p4/8/4P3/8/8/8/4K3 w - - 0 1").unwrap();
+        assert!(!is_advanced_passer_push(
+            &guarded,
+            &find_move(&guarded, "e5e6")
+        ));
+        // An enemy pawn beside or behind it does not stop it being passed.
+        let behind = Board::from_fen("4k3/8/8/3pP3/3p4/8/8/4K3 w - - 0 1").unwrap();
+        assert!(is_advanced_passer_push(
+            &behind,
+            &find_move(&behind, "e5e6")
+        ));
+        // Only the push onto the 6th or 7th rank counts.
+        let early = Board::from_fen("4k3/8/8/8/4P3/8/8/4K3 w - - 0 1").unwrap();
+        assert!(!is_advanced_passer_push(&early, &find_move(&early, "e4e5")));
+        // Black counts ranks from its own side: e3-e2 is a push to its 7th.
+        let black = Board::from_fen("4k3/8/8/8/8/4p3/8/K7 b - - 0 1").unwrap();
+        assert!(is_advanced_passer_push(&black, &find_move(&black, "e3e2")));
     }
 }
