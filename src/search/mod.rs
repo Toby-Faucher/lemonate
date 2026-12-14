@@ -42,7 +42,7 @@ pub use history::{ContinuationHistory, HistoryTable, PieceTo};
 pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{
     MAX_MOVES, MoveOrderer, ScoredMove, ScoredMoves, is_good_capture, order_captures_into, see,
-    take_best,
+    see_quiet, take_best,
 };
 pub use smp::{MAX_THREADS, parallel_search};
 pub use time_manager::{
@@ -939,7 +939,7 @@ impl SearchEngine {
 
         // Leaf node - use quiescence search.
         if depth <= 0 {
-            return self.quiescence(board, alpha, beta, ply);
+            return self.quiescence(board, alpha, beta, ply, 0);
         }
 
         // Enforce node limit exactly (the periodic check below can
@@ -1512,10 +1512,18 @@ impl SearchEngine {
     /// * `alpha` - Lower bound
     /// * `beta` - Upper bound
     /// * `ply` - Distance from root
+    /// * `qs_depth` - Quiescence plies searched so far: 0 for the node `negamax` hands over
     ///
     /// # Returns
     /// The score after all tactical sequences resolve.
-    fn quiescence(&mut self, board: &mut Board, mut alpha: i32, beta: i32, ply: u8) -> i32 {
+    fn quiescence(
+        &mut self,
+        board: &mut Board,
+        mut alpha: i32,
+        beta: i32,
+        ply: u8,
+        qs_depth: u8,
+    ) -> i32 {
         // Enforce node limit exactly, before counting this node.
         if self.time_manager.limit_reached() {
             return 0;
@@ -1650,10 +1658,7 @@ impl SearchEngine {
             }
 
             // Make the move (unchecked: from this position's legal set).
-            let undo = self.make(board, mv);
-            self.tt_prefetch(board.position_hash());
-            let score = -self.quiescence(board, -beta, -alpha, ply + 1);
-            self.unmake(board, mv, undo);
+            let score = self.qs_child(board, mv, alpha, beta, ply, qs_depth);
 
             // An interrupted child returned 0, not a score: neither use nor store it.
             if self.aborted() {
@@ -1669,6 +1674,31 @@ impl SearchEngine {
             }
         }
 
+        // At the first quiescence ply, out of check, the quiet moves that give check are
+        // searched after the captures: a check the opponent must answer can win material or
+        // mate that no capture shows. Their SEE must not lose the checking piece, and the
+        // replies (checks included) are searched as ordinary quiescence nodes.
+        if qs_depth == 0 && !in_check {
+            board.generate_legal_moves_into(&mut self.move_buffers[ply as usize]);
+            for i in 0..self.move_buffers[ply as usize].len() {
+                let mv = self.move_buffers[ply as usize][i];
+                if mv.is_tactical() || !board.gives_check(&mv) || see_quiet(board, &mv) < 0 {
+                    continue;
+                }
+                let score = self.qs_child(board, mv, alpha, beta, ply, qs_depth);
+                if self.aborted() {
+                    return 0;
+                }
+                if score >= beta {
+                    self.tt_store_qs(hash, beta, EntryType::LowerBound, tt_eval);
+                    return beta;
+                }
+                if score > alpha {
+                    alpha = score;
+                }
+            }
+        }
+
         let entry_type = if alpha > original_alpha {
             EntryType::Exact
         } else {
@@ -1676,6 +1706,24 @@ impl SearchEngine {
         };
         self.tt_store_qs(hash, alpha, entry_type, tt_eval);
         alpha
+    }
+
+    /// Make `mv` and search the position it leads to in quiescence, from the parent's point of
+    /// view. The move comes from this position's legal set, so it is made unchecked.
+    fn qs_child(
+        &mut self,
+        board: &mut Board,
+        mv: Move,
+        alpha: i32,
+        beta: i32,
+        ply: u8,
+        qs_depth: u8,
+    ) -> i32 {
+        let undo = self.make(board, mv);
+        self.tt_prefetch(board.position_hash());
+        let score = -self.quiescence(board, -beta, -alpha, ply + 1, qs_depth.saturating_add(1));
+        self.unmake(board, mv, undo);
+        score
     }
 
     /// Null move pruning.
@@ -2341,7 +2389,7 @@ mod tests {
         let mut engine = SearchEngine::new();
         engine.nnue.reset(&board);
 
-        let score = engine.quiescence(&mut board, -INFINITY, INFINITY, 0);
+        let score = engine.quiescence(&mut board, -INFINITY, INFINITY, 0, 0);
 
         assert!(engine.stats.qnodes > 1, "quiescence searched no promotion");
         assert!(
@@ -2361,7 +2409,7 @@ mod tests {
         engine.time_manager = TimeManager::new(&SearchLimits::infinite().with_nodes(1));
         engine.time_manager.start();
 
-        engine.quiescence(&mut board, -INFINITY, INFINITY, 1);
+        engine.quiescence(&mut board, -INFINITY, INFINITY, 1, 0);
 
         let entry = engine.tt_probe(board.position_hash(), &board);
         assert!(
@@ -3067,5 +3115,19 @@ mod tests {
                 .all(|(r, t)| r >= t && r < depth)
         );
         assert!(reductions(&bad).into_iter().any(|(r, t)| r > t));
+    }
+
+    #[test]
+    fn quiescence_searches_quiet_checks_only_at_its_first_ply() {
+        // Ra8 is a quiet check and mate; no capture exists.
+        let fen = "6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1";
+        let run = |qs_depth: u8| {
+            let mut board = Board::from_fen(fen).unwrap();
+            let mut engine = SearchEngine::new();
+            engine.nnue.reset(&board);
+            engine.quiescence(&mut board, -INFINITY, INFINITY, 0, qs_depth)
+        };
+        assert_eq!(run(0), MATE_SCORE - 1);
+        assert!(!is_mate_score(run(1)));
     }
 }
