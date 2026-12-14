@@ -206,8 +206,10 @@ def load_average():
     return float(m.group(1).replace(",", "."))
 
 
-def sprt_command(args):
-    cmd = ["bench/sprt.py", "start", args.name, args.base, args.branch]
+def sprt_command(args, base, cand):
+    """The start command, naming the commits that were checked (full SHAs), not the refs: a branch or
+    origin/main that moves during the build must not change what the match tests."""
+    cmd = ["bench/sprt.py", "start", args.name, base, cand]
     if args.max_games:
         cmd += ["--max-games", str(args.max_games)]
     if args.threads:
@@ -247,7 +249,7 @@ def run(args):
     check_clean()
     print(f"ok: {args.name} (research/experiments/{exp_id} is free), {args.branch} {cand[:9]} on "
           f"{args.base} {base[:9]}, tree clean")
-    cmd = sprt_command(args)
+    cmd = sprt_command(args, base, cand)
     if args.dry_run:
         print("dry run, nothing built:")
         print(f"[2/5] would build {args.branch} with RUSTFLAGS='{RUSTFLAGS}'")

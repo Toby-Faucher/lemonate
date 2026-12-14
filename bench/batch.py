@@ -10,6 +10,8 @@ changes (nps) belong on bawn's performance cores.
 
 Everything here is a small function with its subprocess calls in `run`, so tests can replace it.
 """
+import contextlib
+import fcntl
 import hashlib
 import os
 import re
@@ -34,6 +36,32 @@ def run(*cmd, **kw):
     return subprocess.run(cmd, **kw)
 
 
+@contextlib.contextmanager
+def build_lock(work, name):
+    """Held for the whole of a build that uses a shared cargo target directory (`name` names it), up to the
+    copy of its binary: otherwise a second `start` in the same worktree can clean or rebuild the target
+    between the first one's build and its copy, and the first would keep the other revision's executable."""
+    path = Path(work) / f"build-{name}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"waiting for another {name} build in this worktree to finish ...", flush=True)
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def content_name(path, prefix, suffix=""):
+    """`prefix-HASH10suffix`: a binary's name on a remote host carries its content hash, so a name never
+    stands for two different executables and one a running match uses is never overwritten."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return f"{prefix}-{h.hexdigest()[:10]}{suffix}"
+
+
 def build_static(commit, rust_env, checkout, work, rustflags):
     """Static musl release build of `commit`, cached per commit and flags under work/bin-musl. Returns the path."""
     env, rustc = rust_env()
@@ -43,6 +71,13 @@ def build_static(commit, rust_env, checkout, work, rustflags):
     out = out_dir / f"lemonate-{commit[:12]}-{tag}-musl"
     if out.exists():
         return out
+    with build_lock(work, "musl"):
+        if out.exists():  # built by the start that held the lock before us
+            return out
+        return _build_static(commit, env, checkout, work, rustflags, out)
+
+
+def _build_static(commit, env, checkout, work, rustflags, out):
     src = checkout(commit)
     target = Path(work) / "target-musl"
     log = Path(work) / f"build-musl-{commit[:12]}.log"

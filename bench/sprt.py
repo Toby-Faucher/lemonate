@@ -135,6 +135,15 @@ def build_native(commit):
     out = out_dir / f"lemonate-{commit[:12]}-{tag}"
     if out.exists():
         return out
+    # One build at a time per worktree: they share target-native, and a second start would clean or
+    # rebuild it between this one's cargo build and its copy.
+    with batch.build_lock(WORK, "native"):
+        if out.exists():  # built by the start that held the lock before us
+            return out
+        return _build_native(commit, env, out)
+
+
+def _build_native(commit, env, out):
     src = checkout(commit)
     target = WORK / "target-native"
     log = WORK / f"build-{commit[:12]}.log"
@@ -164,6 +173,13 @@ def build(commit):
     out = out_dir / name
     if out.exists():
         return out
+    with batch.build_lock(RUNNER, "podman"):  # the container's target volume is shared by every worktree
+        if out.exists():
+            return out
+        return _build_podman(commit, name, out_dir, out)
+
+
+def _build_podman(commit, name, out_dir, out):
     src = checkout(commit)
     script = (
         "set -e; T='taskset -c 0-11'; $T cargo clean -p lemonate --release 2>&1 || true; "
@@ -186,7 +202,9 @@ def build(commit):
 
 
 def ship(binary):
-    remote = f"/root/engines/{binary.name}"
+    # Named by content as well as by commit: a binary of the same commit built with another toolchain or flags
+    # must not be taken for the one already there.
+    remote = f"/root/engines/{batch.content_name(binary, binary.name)}"
     have = sh("ssh", HOST, f"test -x {remote} && echo yes")
     if "yes" not in have.stdout:
         r = sh("ssh", HOST, "mkdir -p /root/engines")
@@ -327,8 +345,8 @@ def start_batch(name, meta, base, cand, elo0, elo1, rounds, tc):
     c_bin = batch.build_static(cand, rust_env, checkout, WORK, RUSTFLAGS)
     fastchess = batch.ensure_static_fastchess(BENCH, RUNNER)
     batch.push(fastchess, "fastchess-static")
-    b_name = batch.push(b_bin, f"lemonate-{base[:12]}-musl")
-    c_name = batch.push(c_bin, f"lemonate-{cand[:12]}-musl")
+    b_name = batch.push(b_bin, batch.content_name(b_bin, f"lemonate-{base[:12]}", "-musl"))
+    c_name = batch.push(c_bin, batch.content_name(c_bin, f"lemonate-{cand[:12]}", "-musl"))
     book = batch.push_book(ensure_book(), RUNNER)
     cmd = batch.remote_cmd(c_name, b_name, book, rounds, elo0, elo1, s["alpha"], s["beta"], FC["model"], tc)
     rdir = WORK / name

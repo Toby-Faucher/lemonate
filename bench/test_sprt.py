@@ -9,9 +9,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sprt
@@ -228,6 +230,114 @@ class ProcessIdentity(unittest.TestCase):
         self.assertTrue(sprt.wait_gone(sprt.dir_pattern(a), 5))
         self.assertEqual(pids, [pa])
         self.assertEqual(sprt.match_pids(sprt.dir_pattern(b)), [pb])
+
+
+FAKE_CARGO = r"""#!/bin/sh
+# `cargo clean` does nothing; `cargo build` takes a while, writes the engine of the checked-out revision into
+# the shared target dir and lingers before it returns, as a real build does while it links and reports.
+[ "$1" = clean ] && exit 0
+while [ $# -gt 0 ]; do [ "$1" = --target-dir ] && t="$2"; shift; done
+sleep 0.3
+mkdir -p "$t/release"
+printf '#!/bin/sh\necho uciok\necho built-from-%s\n' "$(cat rev)" > "$t/release/lemonate"
+chmod +x "$t/release/lemonate"
+sleep 0.3
+"""
+
+
+class BuildRace(unittest.TestCase):
+    """Two starts in one worktree build different revisions into the same cargo target dir."""
+
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        root = Path(self.t.name)
+        bindir = root / "bin"
+        bindir.mkdir()
+        (bindir / "cargo").write_text(FAKE_CARGO)
+        (bindir / "cargo").chmod(0o755)
+        self.work = root / "work"
+        self.work.mkdir()
+
+        def checkout(commit):
+            src = self.work / "src" / commit[:12]
+            src.mkdir(parents=True, exist_ok=True)
+            (src / "rev").write_text(commit[:12])
+            return src
+        env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}")
+        patches = [mock.patch.object(sprt, "WORK", self.work), mock.patch.object(sprt, "checkout", checkout),
+                   mock.patch.object(sprt, "rust_env", lambda: (env, "rustc 1.0")),
+                   mock.patch.object(sprt.batch, "TARGET", "x86_64-unknown-linux-musl")]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self.t.cleanup)
+
+    def run_two(self, build):
+        out = {}
+        threads = [threading.Thread(target=lambda c=c: out.__setitem__(c, build(c))) for c in ("a" * 40, "b" * 40)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        return out
+
+    def test_concurrent_native_builds_keep_their_own_executable(self):
+        out = self.run_two(sprt.build_native)
+        for commit, path in out.items():
+            self.assertIn(f"built-from-{commit[:12]}", Path(path).read_text())
+
+    def test_without_the_lock_the_race_is_real(self):
+        # guards the test above: with the lock disabled, one of the two copies the other's executable
+        with mock.patch.object(sprt.batch, "build_lock", lambda *a: contextlib.nullcontext()):
+            out = self.run_two(sprt.build_native)
+        wrong = [c for c, p in out.items() if f"built-from-{c[:12]}" not in Path(p).read_text()]
+        self.assertTrue(wrong)
+
+    def test_concurrent_musl_builds_keep_their_own_executable(self):
+        build = lambda c: sprt.batch.build_static(c, sprt.rust_env, sprt.checkout, self.work, sprt.RUSTFLAGS)
+        out = self.run_two(build)
+        for commit, path in out.items():
+            self.assertIn(f"built-from-{commit[:12]}", Path(path).read_text())
+
+    def test_the_second_start_of_one_revision_reuses_the_first_build(self):
+        calls = []
+        real = sprt._build_native
+        with mock.patch.object(sprt, "_build_native", lambda *a: (calls.append(1), real(*a))[1]):
+            a = threading.Thread(target=sprt.build_native, args=("c" * 40,))
+            a.start()
+            sprt.build_native("c" * 40)
+            a.join()
+        self.assertEqual(len(calls), 1)
+
+
+class RemoteNames(unittest.TestCase):
+    def test_binary_names_carry_their_content(self):
+        with tempfile.TemporaryDirectory() as t:
+            a, b = Path(t) / "a", Path(t) / "b"
+            a.write_bytes(b"one")
+            b.write_bytes(b"two")
+            self.assertEqual(sprt.batch.content_name(a, "lemonate-abc", "-musl"),
+                             sprt.batch.content_name(a, "lemonate-abc", "-musl"))
+            self.assertNotEqual(sprt.batch.content_name(a, "lemonate-abc", "-musl"),
+                                sprt.batch.content_name(b, "lemonate-abc", "-musl"))
+            self.assertRegex(sprt.batch.content_name(a, "lemonate-abc", "-musl"), r"^lemonate-abc-[0-9a-f]{10}-musl$")
+
+    def test_ship_names_the_remote_file_by_content_and_ships_a_changed_binary(self):
+        with tempfile.TemporaryDirectory() as t:
+            binary = Path(t) / "lemonate-abc"
+            seen = []
+
+            def fake_sh(*cmd, **kw):
+                seen.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")  # nothing there yet
+            with mock.patch.object(sprt, "sh", fake_sh):
+                binary.write_bytes(b"one")
+                first = sprt.ship(binary)
+                binary.write_bytes(b"two")  # same commit name, rebuilt differently
+                second = sprt.ship(binary)
+        self.assertNotEqual(first, second)
+        self.assertTrue(first.startswith("/root/engines/lemonate-abc-"))
+        self.assertTrue(any("scp" in c for c in seen))
 
 
 class FastchessCommand(unittest.TestCase):
