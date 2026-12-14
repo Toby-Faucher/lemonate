@@ -156,6 +156,22 @@ const SCORE_DROP_CP: i32 = 30;
 /// Soft limit multiplier when the score dropped by at least `SCORE_DROP_CP`.
 const SCORE_DROP_SCALE: f64 = 1.4;
 
+/// Best-move effort (share of the iteration's root nodes spent under the best move) is turned
+/// into a soft limit multiplier of `EFFORT_OFFSET - share`, clamped to the two bounds below:
+/// a dominant move (share 0.9+) shrinks the limit to 0.6, an even split (0.5) leaves it alone,
+/// and work spread over many moves (0.3 and below) buys up to 20% more.
+const EFFORT_OFFSET: f64 = 1.5;
+
+/// Smallest soft limit multiplier from the best-move effort.
+const EFFORT_MIN_SCALE: f64 = 0.6;
+
+/// Largest soft limit multiplier from the best-move effort.
+const EFFORT_MAX_SCALE: f64 = 1.2;
+
+/// A dominant best move only shortens the search while the score drops by less than this
+/// (centipawns) versus the previous iteration.
+const EFFORT_MAX_DROP_CP: i32 = 10;
+
 /// Minimum time to allocate (1 millisecond).
 const MIN_TIME_MS: u64 = 1;
 
@@ -780,17 +796,43 @@ impl TimeManager {
         self.soft_limit = Duration::from_millis(new_soft_ms.max(MIN_TIME_MS));
     }
 
+    /// Soft limit multiplier from the best move's share of the iteration's root nodes.
+    ///
+    /// A dominant best move (high `share`) that has been stable for `STABLE_ITERATIONS` and
+    /// whose score is not dropping lets the search stop earlier; a low share buys a little
+    /// more time. `dynamic_scale` applies it only when the best move did not just change.
+    fn effort_scale(share: f64, stable_iters: u32, score_drop: i32) -> f64 {
+        let scale = (EFFORT_OFFSET - share).clamp(EFFORT_MIN_SCALE, EFFORT_MAX_SCALE);
+        let may_shrink = stable_iters >= STABLE_ITERATIONS && score_drop < EFFORT_MAX_DROP_CP;
+        if scale < 1.0 && !may_shrink {
+            1.0
+        } else {
+            scale
+        }
+    }
+
     /// Multiplier for the soft limit from the last iteration's behaviour.
     ///
     /// `stable_iters` counts consecutive iterations (including the last) with the same
     /// best move; `changed` is true when the last iteration switched best move;
-    /// `score_drop` is previous score minus current score in centipawns.
-    fn dynamic_scale(stable_iters: u32, changed: bool, score_drop: i32) -> f64 {
+    /// `score_drop` is previous score minus current score in centipawns; `effort` is the
+    /// best move's share of the iteration's root nodes, when known.
+    fn dynamic_scale(
+        stable_iters: u32,
+        changed: bool,
+        score_drop: i32,
+        effort: Option<f64>,
+    ) -> f64 {
         let mut scale = 1.0;
         if changed {
             scale *= CHANGED_SCALE;
-        } else if stable_iters >= STABLE_ITERATIONS {
-            scale *= STABLE_SCALE;
+        } else {
+            if stable_iters >= STABLE_ITERATIONS {
+                scale *= STABLE_SCALE;
+            }
+            if let Some(share) = effort {
+                scale *= Self::effort_scale(share, stable_iters, score_drop);
+            }
         }
         if score_drop >= SCORE_DROP_CP {
             scale *= SCORE_DROP_SCALE;
@@ -801,13 +843,20 @@ impl TimeManager {
     /// Rescale the soft limit after a finished iteration (game-clock searches only).
     ///
     /// Always derived from the base soft limit and never above the hard limit, so
-    /// repeated calls do not compound.
-    pub fn adjust_after_iteration(&mut self, stable_iters: u32, changed: bool, score_drop: i32) {
+    /// repeated calls do not compound. `effort` is the best move's share of the iteration's
+    /// root nodes (`None` for helpers and shallow iterations).
+    pub fn adjust_after_iteration(
+        &mut self,
+        stable_iters: u32,
+        changed: bool,
+        score_drop: i32,
+        effort: Option<f64>,
+    ) {
         if !self.dynamic_soft {
             return;
         }
 
-        let scale = Self::dynamic_scale(stable_iters, changed, score_drop);
+        let scale = Self::dynamic_scale(stable_iters, changed, score_drop, effort);
         let scaled = self.base_soft_limit.mul_f64(scale);
         self.soft_limit = scaled
             .min(self.hard_limit)
@@ -1227,19 +1276,19 @@ mod tests {
         let base_soft = base.soft_limit();
 
         let mut stable = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        stable.adjust_after_iteration(4, false, 0);
+        stable.adjust_after_iteration(4, false, 0, None);
         assert!(stable.soft_limit() < base_soft);
 
         let mut few = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        few.adjust_after_iteration(3, false, 0);
+        few.adjust_after_iteration(3, false, 0, None);
         assert_eq!(few.soft_limit(), base_soft);
 
         let mut changed = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        changed.adjust_after_iteration(1, true, 0);
+        changed.adjust_after_iteration(1, true, 0, None);
         assert!(changed.soft_limit() > base_soft);
 
         let mut dropped = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        dropped.adjust_after_iteration(2, false, SCORE_DROP_CP);
+        dropped.adjust_after_iteration(2, false, SCORE_DROP_CP, None);
         assert!(dropped.soft_limit() > base_soft);
     }
 
@@ -1248,13 +1297,13 @@ mod tests {
         let mut tm = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
         let base_soft = tm.soft_limit();
         tm.hard_limit = base_soft + Duration::from_millis(1);
-        tm.adjust_after_iteration(1, true, 100);
+        tm.adjust_after_iteration(1, true, 100, None);
         assert_eq!(tm.soft_limit(), tm.hard_limit());
 
         let mut tm = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        tm.adjust_after_iteration(1, true, 0);
+        tm.adjust_after_iteration(1, true, 0, None);
         let once = tm.soft_limit();
-        tm.adjust_after_iteration(1, true, 0);
+        tm.adjust_after_iteration(1, true, 0, None);
         assert_eq!(tm.soft_limit(), once);
     }
 
@@ -1268,9 +1317,9 @@ mod tests {
         ] {
             let mut tm = TimeManager::new(&limits);
             let soft = tm.soft_limit();
-            tm.adjust_after_iteration(1, true, 100);
+            tm.adjust_after_iteration(1, true, 100, None);
             assert_eq!(tm.soft_limit(), soft);
-            tm.adjust_after_iteration(10, false, 0);
+            tm.adjust_after_iteration(10, false, 0, None);
             assert_eq!(tm.soft_limit(), soft);
         }
     }
@@ -1367,5 +1416,88 @@ mod tests {
     fn no_overhead_changes_nothing() {
         let tm = TimeManager::new(&SearchLimits::movetime(100));
         assert_eq!(tm.hard_limit, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn effort_scale_follows_the_share_within_its_bounds() {
+        let stable = |share| TimeManager::effort_scale(share, STABLE_ITERATIONS, 0);
+        assert!((stable(1.0) - EFFORT_MIN_SCALE).abs() < 1e-12);
+        assert!((stable(0.9) - EFFORT_MIN_SCALE).abs() < 1e-12);
+        assert!((stable(0.8) - 0.7).abs() < 1e-12);
+        assert!((stable(0.5) - 1.0).abs() < 1e-12);
+        assert!((stable(0.4) - 1.1).abs() < 1e-12);
+        assert!((stable(0.3) - EFFORT_MAX_SCALE).abs() < 1e-12);
+        assert!((stable(0.0) - EFFORT_MAX_SCALE).abs() < 1e-12);
+        // Monotone: a bigger share never buys more time.
+        let mut previous = f64::MAX;
+        for i in 0..=20 {
+            let scale = stable(i as f64 / 20.0);
+            assert!(scale <= previous);
+            previous = scale;
+        }
+    }
+
+    #[test]
+    fn a_dominant_move_shortens_the_search_only_when_stable_and_not_dropping() {
+        // Unstable best move: no shrink.
+        assert_eq!(
+            TimeManager::effort_scale(0.95, STABLE_ITERATIONS - 1, 0),
+            1.0
+        );
+        // Score dropping: no shrink.
+        assert_eq!(
+            TimeManager::effort_scale(0.95, STABLE_ITERATIONS, EFFORT_MAX_DROP_CP),
+            1.0
+        );
+        // A small drop is still fine.
+        assert_eq!(
+            TimeManager::effort_scale(0.95, STABLE_ITERATIONS, EFFORT_MAX_DROP_CP - 1),
+            EFFORT_MIN_SCALE
+        );
+        // A low share buys time whatever the stability.
+        assert_eq!(TimeManager::effort_scale(0.2, 1, 0), EFFORT_MAX_SCALE);
+    }
+
+    #[test]
+    fn effort_adjusts_the_soft_limit_of_a_game_clock_search() {
+        let fresh = || TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
+        let base = fresh().soft_limit();
+
+        let mut dominant = fresh();
+        dominant.adjust_after_iteration(STABLE_ITERATIONS, false, 0, Some(0.95));
+        let mut stable_only = fresh();
+        stable_only.adjust_after_iteration(STABLE_ITERATIONS, false, 0, None);
+        assert!(dominant.soft_limit() < stable_only.soft_limit());
+        assert!(stable_only.soft_limit() < base);
+
+        let mut spread = fresh();
+        spread.adjust_after_iteration(2, false, 0, Some(0.2));
+        assert!(spread.soft_limit() > base);
+
+        // A best move that just changed ignores the effort.
+        let mut changed = fresh();
+        changed.adjust_after_iteration(1, true, 0, Some(0.2));
+        let mut changed_plain = fresh();
+        changed_plain.adjust_after_iteration(1, true, 0, None);
+        assert_eq!(changed.soft_limit(), changed_plain.soft_limit());
+
+        // Repeated calls derive from the base limit and do not compound.
+        dominant.adjust_after_iteration(STABLE_ITERATIONS, false, 0, Some(0.95));
+        let mut once = fresh();
+        once.adjust_after_iteration(STABLE_ITERATIONS, false, 0, Some(0.95));
+        assert_eq!(dominant.soft_limit(), once.soft_limit());
+
+        // Unknown effort (helpers, shallow iterations) changes nothing.
+        let mut unknown = fresh();
+        unknown.adjust_after_iteration(2, false, 0, None);
+        assert_eq!(unknown.soft_limit(), base);
+    }
+
+    #[test]
+    fn effort_ignores_non_clock_searches() {
+        let mut tm = TimeManager::new(&SearchLimits::movetime(1000));
+        let soft = tm.soft_limit();
+        tm.adjust_after_iteration(10, false, 0, Some(0.99));
+        assert_eq!(tm.soft_limit(), soft);
     }
 }
