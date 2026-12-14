@@ -90,6 +90,9 @@ class Fixture(unittest.TestCase):
     def kinds(self):
         return [c[0] for c in self.calls]
 
+    def rev(self, ref):
+        return self.git("rev-parse", ref).strip()
+
     def worktrees(self):
         return [l for l in self.git("worktree", "list").splitlines() if l.strip()]
 
@@ -286,19 +289,38 @@ class CargoCalls(unittest.TestCase):
 class Queue(Fixture):
     def test_default_prints_the_command_and_queues_nothing(self):
         self.assertEqual(self.main("0002-x", "feat", "--max-games", "4000", "--threads", "2"), 0)
-        self.assertIn("  bench/sprt.py start 0002-x origin/main feat --max-games 4000 --threads 2\n",
-                      self.out.getvalue())
+        self.assertIn(f"  bench/sprt.py start 0002-x {self.rev('origin/main')} {self.rev('feat')} "
+                      "--max-games 4000 --threads 2\n", self.out.getvalue())
         self.assertIn("not queued", self.out.getvalue())
         self.assertNotIn("queue", self.kinds())
 
     def test_command_without_options(self):
         self.assertEqual(self.main("0002b-x", "feat", "--base", "main"), 0)
-        self.assertIn("  bench/sprt.py start 0002b-x main feat\n", self.out.getvalue())
+        self.assertIn(f"  bench/sprt.py start 0002b-x {self.rev('main')} {self.rev('feat')}\n", self.out.getvalue())
 
     def test_queue_runs_the_printed_command(self):
         self.assertEqual(self.main("0002-x", "feat", "--queue", "--max-games", "4000"), 0)
         self.assertEqual(self.calls[-1],
-                         ("queue", ["bench/sprt.py", "start", "0002-x", "origin/main", "feat", "--max-games", "4000"]))
+                         ("queue", ["bench/sprt.py", "start", "0002-x", self.rev("origin/main"), self.rev("feat"),
+                                    "--max-games", "4000"]))
+
+    def test_queue_uses_the_commits_that_were_checked_when_a_ref_moves(self):
+        checked = {"base": self.rev("origin/main"), "cand": self.rev("feat")}
+        moved = []
+
+        def move_refs(worktree, target):  # the build takes minutes: someone pushes meanwhile
+            if not moved:
+                self.git("update-ref", "refs/heads/feat", self.rev("speed"))
+                self.git("update-ref", "refs/remotes/origin/main", self.rev("feat"))
+                moved.append(1)
+            return self.fake_build(worktree, target)
+        with mock.patch.object(candidate, "cargo_build", move_refs):
+            self.assertEqual(self.main("0002-x", "feat", "--queue"), 0, self.err.getvalue())
+        self.assertTrue(moved)
+        cmd = self.calls[-1][1]
+        self.assertEqual((cmd[3], cmd[4]), (checked["base"], checked["cand"]))
+        self.assertNotEqual(checked["cand"], self.rev("feat"))
+        self.assertEqual([len(c) for c in cmd[3:5]], [40, 40])
 
     def test_load_above_max_refuses(self):
         self.load = 25.5
@@ -362,7 +384,8 @@ class DryRun(Fixture):
             self.assertEqual(self.main("0002-x", "feat", "--dry-run", "--max-games", "4000", "--threads", "4"), 0,
                              self.err.getvalue())
         out = self.out.getvalue()
-        self.assertIn("bench/sprt.py start 0002-x origin/main feat --max-games 4000 --threads 4", out)
+        self.assertIn(f"bench/sprt.py start 0002-x {self.rev('origin/main')} {self.rev('feat')} "
+                      "--max-games 4000 --threads 4", out)
         self.assertIn("would build feat", out)
         self.assertIn("would run cargo test --release --lib", out)
         self.assertEqual(self.calls, [])
