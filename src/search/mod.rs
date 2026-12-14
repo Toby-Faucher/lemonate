@@ -1741,7 +1741,10 @@ impl SearchEngine {
                     Some(mv),
                     Some(static_eval),
                 );
-                return Some(score);
+                // ProbCut's premise is that the full search scores no more than the margin
+                // below the reduced one, so the node is vouched for only down to
+                // `score - margin` (still >= beta), not up to the reduced score itself.
+                return Some(score - tp!(PROBCUT_MARGIN));
             }
         }
         None
@@ -2399,6 +2402,35 @@ mod tests {
             (r.depth, r.score, r.stats.total_nodes())
         };
         assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn probcut_returns_its_score_less_the_margin() {
+        // White wins a free queen (Nxc5) and keeps a knight and pawn: the reduced capture
+        // search beats `beta + margin` with room to spare. ProbCut assumes the full search is
+        // at most the margin below the reduced one, so it may claim `score - margin` (still
+        // >= beta), while the TT keeps the reduced search's own lower bound.
+        let board = Board::from_fen("4k3/8/8/2q5/4N3/8/4P3/4K3 w - - 0 1").unwrap();
+        let mut engine = SearchEngine::new();
+        engine.time_manager = TimeManager::new(&SearchLimits::depth(5));
+        engine.time_manager.start();
+        engine.nnue.reset(&board);
+        engine.move_buffers.resize_with(1, Vec::new);
+        let mut b = board.clone();
+        assert!(engine.generate_moves(&mut b, 0).is_none());
+        let beta = -300;
+
+        let returned = engine
+            .probcut(&mut b, PROBCUT_MIN_DEPTH, beta, 0, beta)
+            .expect("winning a queen must cut");
+
+        let entry = engine
+            .tt_probe(board.position_hash(), &board)
+            .expect("ProbCut stores its result");
+        assert_eq!(entry.entry_type, EntryType::LowerBound);
+        assert!(entry.score >= beta + tp!(PROBCUT_MARGIN));
+        assert_eq!(returned, entry.score - tp!(PROBCUT_MARGIN));
+        assert!(returned >= beta, "returned {returned}, below beta {beta}");
     }
 
     #[test]
