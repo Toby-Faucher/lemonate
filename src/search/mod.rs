@@ -1589,8 +1589,10 @@ impl SearchEngine {
 
         if !in_check {
             if stand_pat >= beta {
-                self.tt_store_qs(hash, beta, EntryType::LowerBound, tt_eval);
-                return beta;
+                // Fail soft: keep how far the eval beats beta. The bound is stronger than
+                // `beta`, so a revisit with a higher beta can still cut.
+                self.tt_store_qs(hash, stand_pat, EntryType::LowerBound, tt_eval);
+                return stand_pat;
             }
             if stand_pat > alpha {
                 alpha = stand_pat;
@@ -1679,8 +1681,9 @@ impl SearchEngine {
             }
 
             if score >= beta {
-                self.tt_store_qs(hash, beta, EntryType::LowerBound, tt_eval);
-                return beta;
+                // Fail soft, as at stand pat: store and return the capture's own score.
+                self.tt_store_qs(hash, score, EntryType::LowerBound, tt_eval);
+                return score;
             }
             if score > alpha {
                 alpha = score;
