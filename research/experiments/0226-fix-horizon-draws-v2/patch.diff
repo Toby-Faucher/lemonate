@@ -1,0 +1,282 @@
+diff --git a/src/board/moves.rs b/src/board/moves.rs
+index aea4b64..cea2d2c 100644
+--- a/src/board/moves.rs
++++ b/src/board/moves.rs
+@@ -164,6 +164,22 @@ impl Board {
+     /// position (stand pat) from stalemate (no legal moves at all). `buf` is scratch and is
+     /// left empty.
+     pub fn has_legal_quiet(&mut self, buf: &mut Vec<Move>) -> bool {
++        self.has_legal_where(buf, |mv| !mv.is_tactical())
++    }
++
++    /// True if any legal move exists: the same early-exit scan as
++    /// [`has_legal_quiet`](Self::has_legal_quiet), stopping at the first legal move of any
++    /// kind. Used by quiescence to rule out stalemate before standing pat with king and pawns.
++    /// `buf` is scratch and is left empty.
++    pub fn has_legal_move(&mut self, buf: &mut Vec<Move>) -> bool {
++        self.has_legal_where(buf, |_| true)
++    }
++
++    /// The early-exit scan behind [`has_legal_quiet`](Self::has_legal_quiet) and
++    /// [`has_legal_move`](Self::has_legal_move): true at the first legal move that `wanted`
++    /// accepts.
++    #[inline(always)]
++    fn has_legal_where(&mut self, buf: &mut Vec<Move>, wanted: impl Fn(&Move) -> bool) -> bool {
+         let ctx = self.legality_context();
+         let color_idx = self.side_to_move as usize;
+         let friendly = self.color_bitboard[color_idx];
+@@ -181,7 +197,7 @@ impl Board {
+                 self.generate_piece_moves(piece_type, from, friendly, enemy, buf);
+                 for r in 0..buf.len() {
+                     let mv = buf[r];
+-                    if !mv.is_tactical() && self.is_legal_with(mv, ctx) {
++                    if wanted(&mv) && self.is_legal_with(mv, ctx) {
+                         buf.clear();
+                         return true;
+                     }
+@@ -1752,6 +1768,12 @@ mod tests {
+                 "quiet probe differs in {}",
+                 fen
+             );
++            assert_eq!(
++                board.has_legal_move(&mut scratch),
++                !reference.is_empty(),
++                "legal-move probe differs in {}",
++                fen
++            );
+         }
+     }
+ }
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index a5df7c0..5d30022 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -950,22 +950,11 @@ impl SearchEngine {
+         // Draws by rule. Checked before the TT probe so a stale stored score cannot
+         // hide them. Never at the root: the engine must still pick a move there.
+         if ply > 0 {
+-            if self.is_repetition(board, hash) || board.is_insufficient_material() {
++            if board.is_insufficient_material() {
+                 return 0;
+             }
+-            if board.halfmove_clock() >= 100 {
+-                // Checkmate on the move that completes the count takes precedence over
+-                // the 50-move draw.
+-                if self.move_buffers.len() <= ply as usize {
+-                    self.move_buffers.resize_with(ply as usize + 1, Vec::new);
+-                }
+-                let buf = &mut self.move_buffers[ply as usize];
+-                board.generate_legal_moves_into(buf);
+-                return if buf.is_empty() && board.is_in_check() {
+-                    -MATE_SCORE + ply as i32
+-                } else {
+-                    0
+-                };
++            if let Some(score) = self.rule_draw(board, hash, ply) {
++                return score;
+             }
+         }
+ 
+@@ -1514,8 +1503,20 @@ impl SearchEngine {
+             return 0;
+         }
+ 
+-        // The same position is reached by many capture orders; reuse earlier results.
++        // Draws by rule, as in the main search: the move that reached this node (the main
++        // search's last move at the horizon, or a quiet check evasion) can complete a repetition
++        // or the 50-move count. Before the TT probe, like there. A repeat needs 4 reversible
++        // plies, and every capture or pawn move resets the clock, so most quiescence nodes skip
++        // this. Dead material needs no check here: the evaluation scores it 0.
+         let hash = board.position_hash();
++        if ply > 0
++            && board.halfmove_clock() >= 4
++            && let Some(score) = self.rule_draw(board, hash, ply)
++        {
++            return score;
++        }
++
++        // The same position is reached by many capture orders; reuse earlier results.
+         let original_alpha = alpha;
+         let tt_entry = self.tt_probe(hash, board);
+         if let Some(entry) = tt_entry
+@@ -1545,6 +1546,18 @@ impl SearchEngine {
+ 
+         if !in_check {
+             if stand_pat >= beta {
++                // Standing pat assumes the side to move has a move. With only king and pawns it
++                // can be stalemated on a winning eval (blocked pawns, boxed-in king), and the
++                // check is cheap there; with a piece left, stalemate is too rare to pay a move
++                // generation at every cutoff. (One mask test: this runs at every cutoff.)
++                let side = board.side_to_move();
++                let pieces = board.piece_bitboard(side, PieceType::Knight)
++                    | board.piece_bitboard(side, PieceType::Bishop)
++                    | board.piece_bitboard(side, PieceType::Rook)
++                    | board.piece_bitboard(side, PieceType::Queen);
++                if pieces.is_empty() && !self.has_legal_move(board, ply) {
++                    return 0;
++                }
+                 self.tt_store_qs(hash, beta, EntryType::LowerBound, tt_eval);
+                 return beta;
+             }
+@@ -1626,7 +1639,17 @@ impl SearchEngine {
+             // Make the move (unchecked: from this position's legal set).
+             let undo = self.make(board, mv);
+             self.tt_prefetch(board.position_hash());
++            // The position we leave joins the path only when the child can see it. After a
++            // capture or pawn move the child's clock is 0, so neither it nor anything below it
++            // scans back past it; the moves after it push their own entries.
++            let reversible = board.halfmove_clock() != 0;
++            if reversible {
++                self.path.push(hash);
++            }
+             let score = -self.quiescence(board, -beta, -alpha, ply + 1);
++            if reversible {
++                self.path.pop();
++            }
+             self.unmake(board, mv, undo);
+ 
+             // An interrupted child returned 0, not a score: neither use nor store it.
+@@ -1952,6 +1975,40 @@ impl SearchEngine {
+         self.null_floor = 0;
+     }
+ 
++    /// The score of `board` (with key `hash`, at `ply` > 0) if a repetition or the 50-move
++    /// count draws it, where checkmate on the move that completes the count takes precedence
++    /// over the draw. `None` if the game goes on.
++    #[inline(always)]
++    fn rule_draw(&mut self, board: &mut Board, hash: u64, ply: u8) -> Option<i32> {
++        if self.is_repetition(board, hash) {
++            return Some(0);
++        }
++        if board.halfmove_clock() < 100 {
++            return None;
++        }
++        Some(self.fifty_move_score(board, ply))
++    }
++
++    /// The score when the 50-move count is complete: mate if the side to move is checkmated,
++    /// else a draw. Rare, so kept out of line.
++    #[cold]
++    #[inline(never)]
++    fn fifty_move_score(&mut self, board: &mut Board, ply: u8) -> i32 {
++        if !self.has_legal_move(board, ply) && board.is_in_check() {
++            -MATE_SCORE + ply as i32
++        } else {
++            0
++        }
++    }
++
++    /// True if the side to move has a legal move (uses this ply's move buffer).
++    fn has_legal_move(&mut self, board: &mut Board, ply: u8) -> bool {
++        if self.move_buffers.len() <= ply as usize {
++            self.move_buffers.resize_with(ply as usize + 1, Vec::new);
++        }
++        board.has_legal_move(&mut self.move_buffers[ply as usize])
++    }
++
+     /// True if the current position repeats an earlier one on the path.
+     ///
+     /// A single repetition inside the search tree counts as a draw (the side that repeated
+@@ -1961,8 +2018,10 @@ impl SearchEngine {
+         let n = self.path.len();
+         let reach = (board.halfmove_clock() as usize).min(n.saturating_sub(self.null_floor));
+         let mut history_hits = 0;
+-        // Only positions with the same side to move can repeat: every second ply.
+-        let mut dist = 2;
++        // Only positions with the same side to move can repeat: every second ply. Not 2 plies
++        // back: the opponent's move in between cannot undo ours (nor a null move's), so the
++        // nearest possible repeat is 4 plies back.
++        let mut dist = 4;
+         while dist <= reach {
+             let idx = n - dist;
+             if self.path[idx] == hash {
+@@ -2783,6 +2842,89 @@ mod tests {
+         assert!(engine.is_repetition(&board, after_null));
+     }
+ 
++    #[test]
++    fn fifty_move_draw_at_the_horizon() {
++        // Qc1 completes the 50-move count and is not mate: a draw at depth 1 as at depth 2.
++        let board = Board::from_fen("7k/8/8/8/8/8/8/1Q2K3 w - - 99 1").unwrap();
++        let qc1 = find_move(&board, "b1c1");
++        for depth in 1..=2 {
++            let r = SearchEngine::new().search(
++                &board,
++                SearchLimits::depth(depth).with_root_moves(vec![qc1]),
++            );
++            assert_eq!(r.score, 0, "depth {depth} scored Qc1 {}", r.score);
++        }
++        // Mate on the 100th half-move is still mate when it lands on the horizon.
++        let r = best("7k/8/6K1/8/8/8/6Q1/8 w - - 99 80", 1);
++        assert!(is_mate_score(r.score), "depth 1 scored {}", r.score);
++    }
++
++    #[test]
++    fn threefold_repetition_at_the_horizon() {
++        // White, a queen up, shuffles; Kg8-h8 now repeats the start position a third time.
++        let mut board = Board::from_fen("7k/8/8/8/8/8/8/1Q2K3 w - - 0 1").unwrap();
++        board.enable_history();
++        for m in ["b1c1", "h8g8", "c1b1", "g8h8", "b1c1", "h8g8", "c1b1"] {
++            let mv = find_move(&board, m);
++            assert!(board.make_move(mv), "illegal test move {m}");
++        }
++        let kh8 = find_move(&board, "g8h8");
++        let r =
++            SearchEngine::new().search(&board, SearchLimits::depth(1).with_root_moves(vec![kh8]));
++        assert_eq!(
++            r.score, 0,
++            "the threefold at the horizon scored {}",
++            r.score
++        );
++    }
++
++    #[test]
++    fn repetition_inside_quiescence_is_a_draw() {
++        // Quiescence is entered right after a move that repeats a position on the searched
++        // path: that is a draw, not the static eval.
++        let mut board = Board::from_fen("7k/8/8/8/8/8/8/1Q2K3 b - - 4 3").unwrap();
++        let mut engine = SearchEngine::new();
++        engine.nnue.reset(&board);
++        engine.time_manager = TimeManager::new(&SearchLimits::infinite());
++        engine.time_manager.start();
++        engine.seed_path(&board);
++        engine.path.push(board.position_hash());
++        let mv = find_move(&board, "h8g8");
++        engine.make(&mut board, mv);
++        engine.path.push(board.position_hash());
++        let back = find_move(&board, "b1c1");
++        engine.make(&mut board, back);
++        engine.path.push(board.position_hash());
++        let mv = find_move(&board, "g8h8");
++        engine.make(&mut board, mv);
++        engine.path.push(board.position_hash());
++        let mv = find_move(&board, "c1b1");
++        engine.make(&mut board, mv);
++        // Black to move in the position the path started from, 4 plies later.
++        let score = engine.quiescence(&mut board, -INFINITY, INFINITY, 4);
++        assert_eq!(score, 0, "repeated position scored {score}");
++    }
++
++    #[test]
++    fn quiescence_does_not_stand_pat_in_stalemate() {
++        // White is stalemated (king boxed in, every pawn blocked) on an eval far above beta.
++        let mut board =
++            Board::from_fen("K7/P1k5/2p1p1p1/1pPpP1P1/1P1P2P1/8/8/8 w - - 0 1").unwrap();
++        assert!(board.generate_legal_moves().is_empty() && !board.is_in_check());
++        let mut engine = SearchEngine::new();
++        engine.nnue.reset(&board);
++        engine.time_manager = TimeManager::new(&SearchLimits::infinite());
++        engine.time_manager.start();
++        assert!(
++            engine.static_eval(&board) > 1,
++            "test needs an eval above beta"
++        );
++
++        let score = engine.quiescence(&mut board, 0, 1, 1);
++
++        assert_eq!(score, 0, "stalemate scored {score}");
++    }
++
+     /// Play a list of UCI moves from the start position with history enabled.
+     fn play(moves: &[&str]) -> Board {
+         let mut board = Board::starting_position();
