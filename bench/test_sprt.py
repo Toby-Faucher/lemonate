@@ -91,6 +91,145 @@ class ParseFastchess(unittest.TestCase):
         self.assertIsNone(r["verdict"])
 
 
+NEAR = [60, 193, 320, 227, 111]  # logistic [0, 5] LLR 2.941764: short of ln(19) = 2.944439, though it prints as 2.94
+OVER = [60, 193, 320, 227, 112]  # LLR 2.9826
+
+
+def near_block(penta, printed, w=0):
+    return fc_block(2 * sum(penta), w, 0, 0, penta, printed)
+
+
+class ExactVerdict(unittest.TestCase):
+    """The LLR fastchess prints has two decimals; the verdict must come from the full-precision one."""
+
+    def test_printed_2_94_that_is_really_2_9418_is_not_h1(self):
+        r = sprt.parse(near_block(NEAR, "2.94"), META)
+        self.assertAlmostEqual(r["llr"], 2.941764, places=5)
+        self.assertIsNone(r["verdict"])
+        self.assertFalse(r.get("llr_ambiguous"))
+
+    def test_full_precision_over_the_bound_is_h1(self):
+        r = sprt.parse(near_block(OVER, "2.98"), META)
+        self.assertEqual(r["verdict"], "H1")
+
+    def test_bounds_are_unrounded_and_follow_the_match_not_the_config(self):
+        r = sprt.parse(near_block(NEAR, "2.94"), META)
+        self.assertAlmostEqual(r["llr_bounds_exact"][1], 2.944439, places=5)
+        self.assertEqual(r["llr_bounds"], [-2.94, 2.94])  # what is shown stays as it was
+        # a match launched with alpha = beta = 0.01 has bounds +-4.595 whatever research/config.toml says now
+        r = sprt.parse(near_block(OVER, "2.98"), dict(META, alpha=0.01, beta=0.01))
+        self.assertIsNone(r["verdict"])
+        self.assertAlmostEqual(r["llr_bounds_exact"][1], 4.595119, places=5)
+
+    def test_printed_value_only_is_ambiguous_at_a_bound_and_decided_beyond_it(self):
+        # counts that do not reproduce the printed LLR (so it is all there is): 2.94 may be either side
+        r = sprt.parse(near_block([1, 4, 8, 5, 2], "2.94"), META)
+        self.assertEqual((r["verdict"], r["llr_ambiguous"]), (None, True))
+        self.assertEqual(sprt.parse(near_block([1, 4, 8, 5, 2], "2.95"), META)["verdict"], "H1")
+        self.assertEqual(sprt.parse(near_block([1, 4, 8, 5, 2], "-2.95"), META)["verdict"], "H0")
+        self.assertEqual(sprt.parse(near_block([1, 4, 8, 5, 2], "-2.94"), META)["llr_ambiguous"], True)
+        self.assertEqual(sprt.parse(near_block([1, 4, 8, 5, 2], "2.93"), META)["llr_ambiguous"], False)
+
+    def test_finished_match_with_an_ambiguous_llr_says_so(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            (d / "started").write_text("started=1\n")
+            (d / "finished").write_text("finished=9 rc=0\n")
+            (d / "log").write_text(near_block([1, 4, 8, 5, 2], "2.94"))
+            (d / "m.json").write_text(json.dumps(dict(META, name="m", dir=t, runner="bawn")))
+            old, sprt.WORK = sprt.WORK, d
+            try:
+                r = sprt.status_many(["m"])[0]
+            finally:
+                sprt.WORK = old
+        self.assertEqual(r["verdict"], "inconclusive (LLR within rounding of a bound)")
+
+    def test_config_result_uses_full_precision_and_unrounded_bounds(self):
+        def result(penta, **meta):
+            st = {"wins": 0, "losses": 0, "draws": 2 * sum(penta), "penta_LL": penta[0], "penta_LD": penta[1],
+                  "penta_WL": penta[2], "penta_DD": 0, "penta_WD": penta[3], "penta_WW": penta[4]}
+            with tempfile.TemporaryDirectory() as t:
+                (Path(t) / "config.json").write_text(json.dumps({"stats": {"new vs old": st}}))
+                return sprt.config_result(t, dict(META, **meta))
+        near = result(NEAR)
+        self.assertIsNone(near["verdict"])  # 2.941764 rounds to 2.94 >= 2.94, which used to read H1
+        self.assertEqual(near["llr_bounds"], [-2.94, 2.94])
+        self.assertEqual(result(OVER)["verdict"], "H1")
+        self.assertIsNone(result(OVER, alpha=0.01, beta=0.01)["verdict"])
+
+    def test_saved_score_with_the_same_games_beats_an_ambiguous_log(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            penta = NEAR
+            st = {"wins": 0, "losses": 0, "draws": 2 * sum(penta), "penta_LL": penta[0], "penta_LD": penta[1],
+                  "penta_WL": penta[2], "penta_DD": 0, "penta_WD": penta[3], "penta_WW": penta[4]}
+            (d / "config.json").write_text(json.dumps({"stats": {"new vs old": st}}))
+            (d / "started").write_text("started=1\n")
+            (d / "finished").write_text("finished=9 rc=0\n")
+            # the log's block has other counts for the same number of games and prints 2.94
+            (d / "log").write_text(fc_block(2 * sum(penta), 0, 0, 0, [1, 4, 8, 5, 2], "2.94"))
+            (d / "m.json").write_text(json.dumps(dict(META, name="m", dir=t, runner="bawn")))
+            old, sprt.WORK = sprt.WORK, d
+            try:
+                r = sprt.status_many(["m"])[0]
+            finally:
+                sprt.WORK = old
+        self.assertEqual(r["penta"], NEAR)
+        self.assertEqual(r["verdict"], "inconclusive (game cap reached)")
+
+
+class ProcessIdentity(unittest.TestCase):
+    """pause/cancel/status find a match's processes by its whole directory, not by `sprt/NAME`."""
+
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.root = Path(self.t.name)
+        self.procs = []
+
+    def tearDown(self):
+        for p in self.procs:
+            p.kill()
+            p.wait()
+        self.t.cleanup()
+
+    def spawn(self, d):
+        d.mkdir(parents=True)
+        p = subprocess.Popen(["bash", "-c", "sleep 30; true", str(d)])
+        self.procs.append(p)
+        return p.pid
+
+    def test_same_name_in_two_worktrees_is_two_matches(self):
+        a = self.root / "wt-a" / "bench" / ".work" / "sprt" / "m"
+        b = self.root / "wt-b" / "bench" / ".work" / "sprt" / "m"
+        pa, pb = self.spawn(a), self.spawn(b)
+        time.sleep(0.2)
+        self.assertEqual(sprt.match_pids(sprt.dir_pattern(a)), [pa])
+        self.assertEqual(sprt.match_pids(sprt.dir_pattern(b)), [pb])
+        (a / "pid").write_text(str(pa))
+        self.assertTrue(sprt.match_alive(a, "m"))
+        self.procs[0].kill()
+        self.procs[0].wait()
+        self.assertFalse(sprt.match_alive(a, "m"))  # the other worktree's `m` does not keep it alive
+        self.assertTrue(sprt.match_alive(b, "m"))
+
+    def test_siblings_and_regex_dots_do_not_match(self):
+        base = self.root / "sprt"
+        m, longer, dotted, other = base / "a.b", base / "a.b-2", base / "a.bc", base / "aXb"
+        pids = {d.name: self.spawn(d) for d in (m, longer, dotted, other)}
+        time.sleep(0.2)
+        self.assertEqual(sprt.match_pids(sprt.dir_pattern(m)), [pids["a.b"]])
+
+    def test_pause_signals_only_its_own_worktrees_match(self):
+        a, b = (self.root / w / "bench" / ".work" / "sprt" / "m" for w in ("wt-a", "wt-b"))
+        pa, pb = self.spawn(a), self.spawn(b)
+        time.sleep(0.2)
+        pids = sprt.match_pids(sprt.dir_pattern(a))
+        sprt.kill_all(sprt.dir_pattern(a))
+        self.assertTrue(sprt.wait_gone(sprt.dir_pattern(a), 5))
+        self.assertEqual(pids, [pa])
+        self.assertEqual(sprt.match_pids(sprt.dir_pattern(b)), [pb])
+
+
 class FastchessCommand(unittest.TestCase):
     def setUp(self):
         self.cmd = sprt.fastchess_cmd("/fc", "/cand", "/base", "/book.epd", "/out/games.pgn", 8000, 0, 5, "4+0.04")
@@ -178,7 +317,8 @@ class LocalState(unittest.TestCase):
             for name, text in files.items():
                 (d / name).write_text(text)
             # A live process whose command line names the match directory, like the match's shell.
-            proc = subprocess.Popen(["bash", "-c", "sleep 30", t]) if alive else None
+            # (`; true` keeps bash from exec'ing the sleep, which would drop the directory from the command line)
+            proc = subprocess.Popen(["bash", "-c", "sleep 30; true", t]) if alive else None
             if proc:
                 (d / "pid").write_text(str(proc.pid))
             old = sprt.WORK
