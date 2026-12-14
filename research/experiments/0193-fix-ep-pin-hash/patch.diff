@@ -1,0 +1,157 @@
+diff --git a/src/board/fen.rs b/src/board/fen.rs
+index 6e989c8..c7912be 100644
+--- a/src/board/fen.rs
++++ b/src/board/fen.rs
+@@ -84,8 +84,9 @@ impl Board {
+                 );
+             // Like make_move, keep the square only when a pawn of the side to move can capture
+             // onto it, so the hash matches the same position reached by moves.
+-            let capturable =
+-                valid && board.pawn_beside(Square::from_index(behind), board.side_to_move);
++            let capturable = valid
++                && board.pawn_beside(Square::from_index(behind), board.side_to_move)
++                && board.en_passant_is_legal();
+             if !capturable {
+                 board.en_passant_square = None;
+             }
+@@ -361,6 +362,15 @@ mod tests {
+         assert_ne!(with_ep.position_hash, without_ep.position_hash);
+     }
+ 
++    #[test]
++    fn en_passant_square_with_only_an_illegal_capture_is_dropped() {
++        // exd6 would expose b2 to the h8 bishop.
++        let with_ep = Board::from_fen("4k2b/8/8/3pP3/8/8/1K6/8 w - d6 0 2").unwrap();
++        let without_ep = Board::from_fen("4k2b/8/8/3pP3/8/8/1K6/8 w - - 0 2").unwrap();
++        assert_eq!(with_ep.en_passant_square(), None);
++        assert_eq!(with_ep.position_hash, without_ep.position_hash);
++    }
++
+     #[test]
+     fn en_passant_square_nobody_can_capture_is_dropped() {
+         // After 1.e4 no black pawn stands beside e4: e3 is not part of the position.
+diff --git a/src/board/make_move.rs b/src/board/make_move.rs
+index b99c25e..2e5a0e8 100644
+--- a/src/board/make_move.rs
++++ b/src/board/make_move.rs
+@@ -163,6 +163,15 @@ impl Board {
+         // Switch side to move and update hash
+         self.side_to_move = color.opposite();
+         self.position_hash ^= zobrist_side_to_move_hash();
++
++        // The square set by a double push stays (and stays hashed) only if the capture is
++        // legal, so the position hashes as when reached without the double push.
++        if let Some(ep) = self.en_passant_square
++            && !self.en_passant_is_legal()
++        {
++            self.en_passant_square = None;
++            self.position_hash ^= zobrist_en_passant_hash(Some(ep.file()));
++        }
+     }
+ 
+     /// Reverse a move, restoring piece positions (internal use only)
+@@ -338,8 +347,9 @@ impl Board {
+                     mv.from.rank() - 1
+                 };
+                 // Only record (and hash) the square when an enemy pawn can actually capture
+-                // there. Otherwise the same position reached without the double push would get
+-                // a different hash: transpositions miss the TT and repetitions go unseen.
++                // there (and legally: checked once the move is complete). Otherwise the same
++                // position reached without the double push would get a different hash:
++                // transpositions miss the TT and repetitions go unseen.
+                 if self.pawn_beside(mv.to, mv.piece.color.opposite()) {
+                     self.en_passant_square = Some(Square::from_coords(mv.from.file(), ep_rank));
+                     self.position_hash ^= zobrist_en_passant_hash(Some(mv.from.file()));
+@@ -531,6 +541,35 @@ mod tests {
+         assert_ne!(board.position_hash(), no_ep.unwrap().position_hash());
+     }
+ 
++    #[test]
++    fn en_passant_that_exposes_the_king_is_not_hashed() {
++        // e5 is pinned to b2 by h8, and after ...c5 a capture b5xc6 would open the fifth rank
++        // between a5 and h5: neither en passant capture is legal, so each position hashes as
++        // when reached without the double push.
++        for (before, push, without) in [
++            (
++                "4k2b/3p4/8/4P3/8/8/1K6/8 b - - 0 1",
++                "d7d5",
++                "4k2b/8/8/3pP3/8/8/1K6/8 w - - 0 2",
++            ),
++            (
++                "7k/2p5/8/KP5r/8/8/8/8 b - - 0 1",
++                "c7c5",
++                "7k/8/8/KPp4r/8/8/8/8 w - - 0 2",
++            ),
++        ] {
++            let board = play(before, &[push]);
++            let without = Board::from_fen(without).unwrap();
++            assert_eq!(board.en_passant_square(), None, "{before} {push}");
++            assert_eq!(
++                board.position_hash(),
++                without.position_hash(),
++                "{before} {push}"
++            );
++            assert_eq!(board.position_hash(), board.hash_from_scratch());
++        }
++    }
++
+     #[test]
+     fn test_unmake_empty_history() {
+         let mut board = Board::new();
+diff --git a/src/board/moves.rs b/src/board/moves.rs
+index aea4b64..db83120 100644
+--- a/src/board/moves.rs
++++ b/src/board/moves.rs
+@@ -438,6 +438,52 @@ impl Board {
+         self.is_legal_with(mv, ctx)
+     }
+ 
++    /// True if the side to move has a legal en passant capture. A pawn beside the double-pushed
++    /// one is not enough: the capture may expose its king (a pinned pawn, or both pawns leaving
++    /// the king's rank).
++    pub(crate) fn en_passant_is_legal(&mut self) -> bool {
++        let Some(ep) = self.en_passant_square else {
++            return false;
++        };
++        let us = self.side_to_move;
++        // The double-pushed pawn stands behind the square, on the capturers' rank.
++        let rank = if us == Color::White {
++            ep.rank() - 1
++        } else {
++            ep.rank() + 1
++        };
++        let pawn = Piece {
++            piece_type: PieceType::Pawn,
++            color: us,
++        };
++        let captured = Piece {
++            piece_type: PieceType::Pawn,
++            color: us.opposite(),
++        };
++        let files = [
++            ep.file().checked_sub(1),
++            (ep.file() < 7).then(|| ep.file() + 1),
++        ];
++        for from in files
++            .into_iter()
++            .flatten()
++            .map(|f| Square::from_coords(f, rank))
++        {
++            if self.piece_at(from) == Some(pawn)
++                && self.is_legal_move_fast(Move {
++                    from,
++                    to: ep,
++                    move_type: MoveType::EnPassant,
++                    piece: pawn,
++                    captured: Some(captured),
++                })
++            {
++                return true;
++            }
++        }
++        false
++    }
++
+     /// Legality test via do/undo on `self` (no clone). Must agree exactly
+     /// with [`Board::is_legal_move`].
+     fn is_legal_move_fast(&mut self, mv: Move) -> bool {

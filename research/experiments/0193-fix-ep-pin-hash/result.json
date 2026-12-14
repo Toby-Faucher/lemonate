@@ -1,0 +1,44 @@
+{
+  "baseline_commit": "c8519acda67619eced293aa6a078c142410f72c3",
+  "candidate_commit": "410bf6417777c7166ef09575195ff18e079e31af",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "fail"
+  },
+  "sprt": {
+    "games": 2000,
+    "wins": 555,
+    "losses": 550,
+    "draws": 895,
+    "elo": 0.87,
+    "elo_err": 8.68,
+    "llr": 0.3815851414393829,
+    "verdict": "inconclusive",
+    "penta": [
+      24,
+      224,
+      501,
+      225,
+      26
+    ],
+    "nelo": 1.52,
+    "nelo_err": 15.23,
+    "wall_s": 6879,
+    "machine": "proxmox",
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      -3.0,
+      1.0
+    ],
+    "game_cap": 16000,
+    "budget": 2000
+  },
+  "status": "inconclusive",
+  "reason": "non-regression [-3, 1] on the Proxmox batch slot: +0.9 +- 8.7 Elo at the 2000-game budget, LLR +0.38; no verdict"
+}
