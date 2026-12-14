@@ -53,7 +53,8 @@ git config core.hooksPath bench/hooks   # run it on every push (once per clone)
 `check` answers one question: is this commit slower than its base? It exits 0 for PASS and 3 for
 REGRESS, and the pre-push hook (`hooks/pre-push`) blocks a push only on 3. A commit whose engine
 source matches the base passes without measuring, and a PASS for the same pair of sources is
-reused, so re-pushing a rebased or reworded commit costs nothing. Typical run on bawn: 6 s to
+reused (only the latest comparable run counts: a newer REGRESS, or a noisy run, of the same pair beats an older PASS, and
+the suite, flags and cores must match), so re-pushing a rebased or reworded commit costs nothing. Typical run on bawn: 6 s to
 build each side (cached by source hash), 10-40 s to measure. The source hash covers everything
 compiled into the binary: `src/`, the embedded NNUE net in `nets/`, and the Cargo and toolchain
 files (`BINARY_PATHS` in `bench.py`). Until November 2026 it left out `nets/`, so a commit that
