@@ -178,6 +178,7 @@ After that, the net scores its own self-play data.
 | net 5 (0058) | 54.2M: 30.0M by net 4, 24.2M by net 3 | 25 | 880 / 10589 | **+105.1 ± 24.2, H1 in 538 games** |
 | net 6 (0061) | 69.9M: 30.3M by net 5, 39.6M by net 4 | 25 | 895 / 10682 | **+42.6 ± 16.0, H1 in 976 games** |
 | net 7 (0068) | 97.6M: 60.9M by net 6, 36.8M by net 5 | 25 | 886 / 10705 | **+37.8 ± 15.1, H1 in 1108 games** |
+| net 8 (0099) | 120.9M: 60.8M by net 6 (net 7's set), 60.1M by main with net 7 (5800e2e) | 25 | not run | **+13.6 ± 8.5, H1 in 3114 games** |
 
 More data from the same teacher did nothing (net 2a); data scored by the first net did a lot
 (net 3). The net learns its teacher's judgement, so each net should score the data for the next.
@@ -206,3 +207,10 @@ Net 7 doubled the new data per generation (60.9M instead of about 30M) and gaine
 net 6's +42.6 rather than continuing the drop, and it shrank the tree again (-12% nodes to depth).
 Its STS score was lower than main's, which had gained from search changes, yet it won in games.
 Main with net 7 (c619c4c) rated 2338 ± 43 against Stockfish 15.1, within error of net 6's 2323 ± 43.
+
+Net 8 reused net 7's net-6-scored 60.9M and added 60.1M new positions made by main with net 7 at 5000
+nodes (a stronger engine than the one that scored net 7's data), 120.9M in all, same architecture and
+recipe. It was trained on 16 P-core threads in 2600 s (about 1.1-1.6M positions/s) and gained +13.6 ± 8.5
+in 3114 games: smaller again (+43, +38, +14), as the trend predicted. Data generation ran at 8.3M
+positions/hour on bawn's 16 P-core threads, 2.4M/hour on its 4 E-cores and 4.8M/hour on the Proxmox batch slot's 8 threads
+(static musl build, chunks pulled to bawn with sha256 checks and deleted from the host as they finished).
