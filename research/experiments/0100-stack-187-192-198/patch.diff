@@ -1,0 +1,507 @@
+diff --git a/src/bin/datagen/main.rs b/src/bin/datagen/main.rs
+index 833d3c1..651b8e8 100644
+--- a/src/bin/datagen/main.rs
++++ b/src/bin/datagen/main.rs
+@@ -32,9 +32,6 @@ struct Config {
+     /// Chunk indices this run produces, half-open (default: all of them).
+     chunk_range: Option<(u64, u64)>,
+     random_plies: u32,
+-    /// A side resigns after `resign_plies` plies in a row scored at or beyond `resign_score`.
+-    resign_score: i32,
+-    resign_plies: u32,
+     hash_mb: usize,
+ }
+ 
+@@ -50,7 +47,7 @@ impl Config {
+ }
+ 
+ const USAGE: &str = "usage: datagen --out DIR --games N [--threads 4] [--nodes 5000] [--soft-nodes N] [--seed 1] \
+-[--chunk 200] [--chunks FIRST..END] [--random-plies 8] [--resign-score 2000] [--resign-plies 4] [--hash 16]";
++[--chunk 200] [--chunks FIRST..END] [--random-plies 8] [--hash 16]";
+ 
+ fn parse_args() -> Result<Config, String> {
+     let mut cfg = Config {
+@@ -63,8 +60,6 @@ fn parse_args() -> Result<Config, String> {
+         chunk: 200,
+         chunk_range: None,
+         random_plies: 8,
+-        resign_score: RESIGN_SCORE,
+-        resign_plies: RESIGN_PLIES,
+         hash_mb: 16,
+     };
+     let args: Vec<String> = std::env::args().skip(1).collect();
+@@ -93,25 +88,12 @@ fn parse_args() -> Result<Config, String> {
+                 cfg.chunk_range = Some((parse(a)?, parse(b)?));
+             }
+             "--random-plies" => cfg.random_plies = num()? as u32,
+-            "--resign-score" => {
+-                cfg.resign_score =
+-                    i32::try_from(num()?).map_err(|_| format!("{flag}: too large: {value}"))?
+-            }
+-            "--resign-plies" => cfg.resign_plies = num()? as u32,
+             "--hash" => cfg.hash_mb = num()? as usize,
+             _ => return Err(format!("unknown flag {flag}")),
+         }
+     }
+-    if cfg.out.as_os_str().is_empty()
+-        || cfg.games == 0
+-        || cfg.threads == 0
+-        || cfg.chunk == 0
+-        || cfg.resign_plies == 0
+-    {
+-        return Err(
+-            "--out and --games are required; --threads, --chunk and --resign-plies must be > 0"
+-                .into(),
+-        );
++    if cfg.out.as_os_str().is_empty() || cfg.games == 0 || cfg.threads == 0 || cfg.chunk == 0 {
++        return Err("--out and --games are required; --threads and --chunk must be > 0".into());
+     }
+     Ok(cfg)
+ }
+@@ -137,8 +119,7 @@ impl Rng {
+     }
+ }
+ 
+-/// Adjudication defaults (`--resign-score`, `--resign-plies`): a side is lost after this many
+-/// plies in a row at or beyond the margin.
++/// Adjudication: a side is lost after this many plies in a row at or beyond the margin.
+ const RESIGN_SCORE: i32 = 2000;
+ const RESIGN_PLIES: u32 = 4;
+ /// A game is drawn after this ply once the score has stayed inside the margin this long.
+@@ -264,12 +245,12 @@ fn play_game(cfg: &Config, engine: &mut SearchEngine, game: u64, out: &mut Vec<u
+         }
+ 
+         // Adjudication on the search score.
+-        white_wins_streak = if white_score >= cfg.resign_score {
++        white_wins_streak = if white_score >= RESIGN_SCORE {
+             white_wins_streak + 1
+         } else {
+             0
+         };
+-        black_wins_streak = if white_score <= -cfg.resign_score {
++        black_wins_streak = if white_score <= -RESIGN_SCORE {
+             black_wins_streak + 1
+         } else {
+             0
+@@ -279,11 +260,11 @@ fn play_game(cfg: &Config, engine: &mut SearchEngine, game: u64, out: &mut Vec<u
+         } else {
+             0
+         };
+-        if white_wins_streak >= cfg.resign_plies {
++        if white_wins_streak >= RESIGN_PLIES {
+             stats.end = End::Resign;
+             break 2;
+         }
+-        if black_wins_streak >= cfg.resign_plies {
++        if black_wins_streak >= RESIGN_PLIES {
+             stats.end = End::Resign;
+             break 0;
+         }
+@@ -346,7 +327,6 @@ fn main() {
+     let depth_sum = AtomicU64::new(0);
+     let node_sum = AtomicU64::new(0);
+     let ends: [AtomicU64; 6] = Default::default();
+-    let end_plies: [AtomicU64; 6] = Default::default();
+     let start = Instant::now();
+     eprintln!(
+         "datagen: chunks {first_chunk}..{chunks} of {all_chunks} ({} games, {} per chunk), {} nodes{}, {} threads, seed {}, into {}",
+@@ -384,7 +364,6 @@ fn main() {
+                         depth_sum.fetch_add(st.depth_sum, Ordering::Relaxed);
+                         node_sum.fetch_add(st.node_sum, Ordering::Relaxed);
+                         ends[st.end as usize].fetch_add(1, Ordering::Relaxed);
+-                        end_plies[st.end as usize].fetch_add(st.plies, Ordering::Relaxed);
+                         games_played.fetch_add(1, Ordering::Relaxed);
+                     }
+                     let tmp = path.with_extension("tmp");
+@@ -414,11 +393,8 @@ fn main() {
+     );
+     let ends: Vec<String> = END_NAMES
+         .iter()
+-        .zip(ends.iter().zip(&end_plies))
+-        .map(|(n, (c, p))| {
+-            let (c, p) = (c.load(Ordering::Relaxed), p.load(Ordering::Relaxed));
+-            format!("{n} {c} ({:.0} plies each)", p as f64 / c.max(1) as f64)
+-        })
++        .zip(&ends)
++        .map(|(n, c)| format!("{n} {}", c.load(Ordering::Relaxed)))
+         .collect();
+     eprintln!("endings: {}", ends.join(", "));
+     let n = searches.load(Ordering::Relaxed).max(1) as f64;
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 2d35b4e..619e5ed 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -290,6 +290,10 @@ pub struct SearchEngine {
+     /// back to the last irreversible move. `path_root` is where the search proper starts.
+     path: Vec<u64>,
+     path_root: usize,
++    /// First path index a repetition may match: the position just after the latest null move
++    /// on the line (0 when there is none). A position before a null move was never really
++    /// followed by the line, so repeating it is no draw.
++    null_floor: usize,
+     /// Where completed iterations are reported (UCI `info` stream), if anywhere.
+     info_sink: Option<InfoSink>,
+     /// `currmove` and aspiration-bound lines are reported only once the search has run this
+@@ -326,6 +330,7 @@ impl SearchEngine {
+             move_buffers: Vec::new(),
+             path: Vec::new(),
+             path_root: 0,
++            null_floor: 0,
+             info_sink: None,
+             info_extras_ms: INFO_EXTRAS_MS,
+             eval_stack: [NO_EVAL; PV_SIZE + 2],
+@@ -576,8 +581,10 @@ impl SearchEngine {
+                 (score, best_move)
+             };
+ 
+-            // Check if search was stopped.
+-            if self.should_stop() && depth > 1 {
++            // Check if search was stopped. An interrupted iteration is dropped, except a first
++            // one that finished at least one root move: its score and move are real, and the
++            // search has nothing better. One that finished none has no score (-INFINITY).
++            if self.should_stop() && (depth > 1 || self.pv_first_move().is_none()) {
+                 break;
+             }
+ 
+@@ -629,7 +636,13 @@ impl SearchEngine {
+         // the game is over and the score from the search stands.
+         if result.best_move.is_none() {
+             let hash_move = self.get_hash_move(&board);
+-            let legal = board.generate_legal_moves();
++            let mut legal = board.generate_legal_moves();
++            // Within `searchmoves`, if any of them is legal (as the search itself does).
++            if let Some(r) = &self.root_moves
++                && legal.iter().any(|m| r.iter().any(|rm| is_same_move(rm, m)))
++            {
++                legal.retain(|m| r.iter().any(|rm| is_same_move(rm, m)));
++            }
+             let fallback = hash_move
+                 .filter(|m| legal.contains(m))
+                 .or_else(|| legal.first().copied());
+@@ -658,10 +671,13 @@ impl SearchEngine {
+         let previous = std::mem::take(&mut self.prev_lines);
+         let base = self.root_moves.clone();
+         let mut candidates = board.generate_legal_moves();
+-        if let Some(r) = &base
+-            && candidates
++        let restricted = base.as_ref().is_some_and(|r| {
++            candidates
+                 .iter()
+                 .any(|mv| r.iter().any(|rm| is_same_move(rm, mv)))
++        });
++        if let Some(r) = &base
++            && restricted
+         {
+             candidates.retain(|mv| r.iter().any(|rm| is_same_move(rm, mv)));
+         }
+@@ -732,10 +748,16 @@ impl SearchEngine {
+                 }
+             }
+         }
+-        // The root entry now holds the last line's move; put line 1 back for the next iteration.
++        // Put line 1's move back in the root entry for the next iteration. Under `searchmoves`
++        // its score is only a lower bound of the position.
+         if let Some(mv) = best.best_move {
+             let hash = board.position_hash();
+-            self.tt_store(hash, best.score, depth, EntryType::Exact, Some(mv), None);
++            let bound = if restricted {
++                EntryType::LowerBound
++            } else {
++                EntryType::Exact
++            };
++            self.tt_store(hash, best.score, depth, bound, Some(mv), None);
+         }
+         self.prev_lines = lines.clone();
+         lines
+@@ -1412,12 +1434,25 @@ impl SearchEngine {
+             EntryType::Exact
+         };
+ 
+-        if excluded.is_none() {
++        // A root searched over a subset of its moves (`searchmoves`, MultiPV lines 2..) only
++        // knows a lower bound of the position, the best of the subset: an exact score is stored
++        // as that bound, and an upper bound (which says nothing of the moves left out) is
++        // neither stored nor learned from.
++        let entry_type = match entry_type {
++            _ if !restriction_active => Some(entry_type),
++            EntryType::Exact => Some(EntryType::LowerBound),
++            _ => None,
++        };
++
++        if excluded.is_none()
++            && let Some(entry_type) = entry_type
++        {
+             // Learn from a result whose bound points the right way: an exact score, or an
+             // upper bound below the eval. Not when a capture was best (the eval of a position
+             // with a capture pending says little about its pawn structure).
+             let quiet_best = best_move.is_none_or(|m| !self.is_tactical(&m));
+-            let consistent = entry_type == EntryType::Exact || best_score < static_eval;
++            let consistent = entry_type == EntryType::Exact
++                || (entry_type == EntryType::UpperBound && best_score < static_eval);
+             if !in_check && quiet_best && consistent && best_score > -INFINITY {
+                 self.correction.update(board, depth, best_score, raw_eval);
+             }
+@@ -1467,8 +1502,10 @@ impl SearchEngine {
+             return self.static_eval(board);
+         }
+ 
+-        // Check for time limit periodically.
++        // Check for time limit periodically. The stop is made sticky so the parents can see it
++        // with the cheap `aborted` check instead of reading the clock after every capture.
+         if self.stats.qnodes & 2047 == 0 && self.should_stop() {
++            self.time_manager.stop();
+             return 0;
+         }
+ 
+@@ -1601,6 +1638,11 @@ impl SearchEngine {
+             let score = -self.quiescence(board, -beta, -alpha, ply + 1);
+             self.unmake(board, mv, undo);
+ 
++            // An interrupted child returned 0, not a score: neither use nor store it.
++            if self.aborted() {
++                return 0;
++            }
++
+             if score >= beta {
+                 self.tt_store_qs(hash, beta, EntryType::LowerBound, tt_eval);
+                 return beta;
+@@ -1635,9 +1677,7 @@ impl SearchEngine {
+     ) -> Option<i32> {
+         // Make null move (just switch side to move). The position we leave joins the
+         // path so child distances stay aligned with real plies.
+-        let leaving = board.position_hash();
+-        board.make_null_move();
+-        self.path.push(leaving);
++        let saved_floor = self.make_null(board);
+         self.played[ply as usize] = None;
+ 
+         // Search with reduced depth.
+@@ -1652,8 +1692,7 @@ impl SearchEngine {
+         );
+ 
+         // Unmake null move.
+-        self.path.pop();
+-        board.unmake_null_move();
++        self.unmake_null(board, saved_floor);
+ 
+         // If null move search still beats beta, we can prune.
+         if score >= beta {
+@@ -1896,6 +1935,21 @@ impl SearchEngine {
+         self.correction.correct(board, raw)
+     }
+ 
++    /// Make a null move on the searched line. Repetitions below it may only match positions
++    /// from the one it reaches on. Returns the previous floor for [`unmake_null`](Self::unmake_null).
++    fn make_null(&mut self, board: &mut Board) -> usize {
++        self.path.push(board.position_hash());
++        board.make_null_move();
++        std::mem::replace(&mut self.null_floor, self.path.len())
++    }
++
++    /// Take back a null move made with [`make_null`](Self::make_null).
++    fn unmake_null(&mut self, board: &mut Board, saved_floor: usize) {
++        self.null_floor = saved_floor;
++        board.unmake_null_move();
++        self.path.pop();
++    }
++
+     /// Seed the repetition path with the game history since the last irreversible move.
+     fn seed_path(&mut self, board: &Board) {
+         let history = board.game_history_hashes();
+@@ -1904,6 +1958,7 @@ impl SearchEngine {
+         self.path
+             .extend_from_slice(&history[history.len() - reach..]);
+         self.path_root = self.path.len();
++        self.null_floor = 0;
+     }
+ 
+     /// True if the current position repeats an earlier one on the path.
+@@ -1913,7 +1968,7 @@ impl SearchEngine {
+     /// earlier occurrences, i.e. a genuine threefold.
+     fn is_repetition(&self, board: &Board, hash: u64) -> bool {
+         let n = self.path.len();
+-        let reach = (board.halfmove_clock() as usize).min(n);
++        let reach = (board.halfmove_clock() as usize).min(n.saturating_sub(self.null_floor));
+         let mut history_hits = 0;
+         // Only positions with the same side to move can repeat: every second ply.
+         let mut dist = 2;
+@@ -1947,6 +2002,13 @@ impl SearchEngine {
+         self.time_manager.should_stop()
+     }
+ 
++    /// True once quiescence has given up: the node limit is spent, or its periodic check saw
++    /// a stop (which it makes sticky). No clock read, so it is cheap enough for every capture.
++    #[inline]
++    fn aborted(&self) -> bool {
++        self.time_manager.is_stopped() || self.time_manager.limit_reached()
++    }
++
+     /// Get the hash move from the transposition table.
+     fn get_hash_move(&self, board: &Board) -> Option<Move> {
+         self.tt_probe(board.position_hash(), board)
+@@ -2215,6 +2277,27 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn interrupted_quiescence_stores_no_score() {
++        // White is in check, so quiescence searches the evasions. With one node left, every
++        // evasion hits the node limit and returns 0 unsearched; that 0 must not become the
++        // position's score in the TT.
++        let mut board = Board::from_fen("k3r3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
++        let mut engine = SearchEngine::new();
++        engine.nnue.reset(&board);
++        engine.time_manager = TimeManager::new(&SearchLimits::infinite().with_nodes(1));
++        engine.time_manager.start();
++
++        engine.quiescence(&mut board, -INFINITY, INFINITY, 1);
++
++        let entry = engine.tt_probe(board.position_hash(), &board);
++        assert!(
++            entry.is_none(),
++            "interrupted quiescence stored {:?}",
++            entry.map(|e| (e.entry_type, e.score))
++        );
++    }
++
+     #[test]
+     fn test_node_limit_respected() {
+         let board = Board::starting_position();
+@@ -2344,6 +2427,61 @@ mod tests {
+         assert_eq!(best.to, only_e4.to);
+     }
+ 
++    #[test]
++    fn a_search_stopped_at_once_keeps_to_searchmoves() {
++        // `go nodes 1 searchmoves e2e4`: no root move is finished, and the fallback move must
++        // still be e2e4.
++        let board = Board::starting_position();
++        let e4 = find_move(&board, "e2e4");
++        let result = SearchEngine::new().search(
++            &board,
++            SearchLimits::infinite()
++                .with_nodes(1)
++                .with_root_moves(vec![e4]),
++        );
++        assert_eq!(result.best_move, Some(e4));
++    }
++
++    #[test]
++    fn an_unfinished_first_iteration_reports_no_score() {
++        // With one node, depth 1 finishes no root move: it has no score (-INFINITY) and must
++        // not be streamed, or the GUI reads it as a mate.
++        let board = Board::starting_position();
++        let scores = Arc::new(std::sync::Mutex::new(Vec::new()));
++        let sink_scores = Arc::clone(&scores);
++        let sink = InfoSink::with_events(move |event| {
++            if let InfoEvent::Iteration(r) = event {
++                sink_scores.lock().unwrap().push(r.score);
++            }
++        });
++        let result = SearchEngine::new().search(
++            &board,
++            SearchLimits::infinite().with_nodes(1).with_info_sink(sink),
++        );
++        let scores = scores.lock().unwrap().clone();
++        assert!(
++            scores.iter().all(|&s| s > -INFINITY),
++            "streamed iteration scores {scores:?}"
++        );
++        assert!(result.score > -INFINITY && result.best_move.is_some());
++    }
++
++    #[test]
++    fn a_restricted_root_stores_only_a_lower_bound() {
++        // Searched over a2a3 only, the root's score is the best of that subset: a lower bound
++        // of the position, not its exact score.
++        let board = Board::starting_position();
++        let a3 = find_move(&board, "a2a3");
++        let mut engine = SearchEngine::new();
++        engine.search(&board, SearchLimits::depth(6).with_root_moves(vec![a3]));
++        let entry = engine.tt_probe(board.position_hash(), &board);
++        assert!(
++            entry.is_none_or(|e| e.entry_type == EntryType::LowerBound),
++            "restricted root stored {:?}",
++            entry.map(|e| (e.entry_type, e.score))
++        );
++    }
++
+     #[test]
+     fn multipv_one_searches_the_same_tree_and_reports_no_lines() {
+         let board =
+@@ -2577,6 +2715,49 @@ mod tests {
+         );
+     }
+ 
++    /// Make `moves` on `board`, pushing each position left onto the engine's path as the
++    /// search does.
++    fn walk(engine: &mut SearchEngine, board: &mut Board, moves: &[&str]) {
++        for m in moves {
++            engine.path.push(board.position_hash());
++            let mv = find_move(board, m);
++            assert!(board.make_move(mv), "illegal test move {m}");
++        }
++    }
++
++    #[test]
++    fn no_repetition_across_a_null_move() {
++        // White passes; then the black king walks h8-g8-g7-h8 while the rook goes a1-b1-a1.
++        // The board equals the position before the pass, but that position was never followed
++        // by this line: no draw.
++        // Halfmove 10: earlier reversible moves, so the scan reaches back past the pass.
++        let root = Board::from_fen("7k/8/8/8/8/8/8/R3K3 w - - 10 30").unwrap();
++        let mut board = root.clone();
++        let mut engine = SearchEngine::new();
++        engine.seed_path(&board);
++        engine.make_null(&mut board);
++        walk(
++            &mut engine,
++            &mut board,
++            &["h8g8", "a1b1", "g8g7", "b1a1", "g7h8"],
++        );
++        assert_eq!(board.position_hash(), root.position_hash());
++        assert!(
++            !engine.is_repetition(&board, board.position_hash()),
++            "repetition across the null move"
++        );
++
++        // A repetition after the pass still counts: back to the position the pass reached.
++        let mut board = root.clone();
++        let mut engine = SearchEngine::new();
++        engine.seed_path(&board);
++        engine.make_null(&mut board);
++        let after_null = board.position_hash();
++        walk(&mut engine, &mut board, &["h8g8", "a1b1", "g8h8", "b1a1"]);
++        assert_eq!(board.position_hash(), after_null);
++        assert!(engine.is_repetition(&board, after_null));
++    }
++
+     /// Play a list of UCI moves from the start position with history enabled.
+     fn play(moves: &[&str]) -> Board {
+         let mut board = Board::starting_position();
+diff --git a/tests/datagen.rs b/tests/datagen.rs
+index 2195f23..e8161b8 100644
+--- a/tests/datagen.rs
++++ b/tests/datagen.rs
+@@ -101,21 +101,3 @@ fn soft_nodes_is_deterministic_and_off_by_default() {
+         let _ = std::fs::remove_dir_all(&d);
+     }
+ }
+-
+-#[test]
+-fn resign_flags_default_to_the_old_values() {
+-    let (a, b, c) = (
+-        scratch("resign-a"),
+-        scratch("resign-b"),
+-        scratch("resign-c"),
+-    );
+-    run_with(&a, "1", &[]);
+-    run_with(&b, "1", &["--resign-score", "2000", "--resign-plies", "4"]);
+-    assert_eq!(chunks(&a), chunks(&b), "explicit defaults differ from none");
+-
+-    run_with(&c, "1", &["--resign-score", "300", "--resign-plies", "2"]);
+-    assert_ne!(chunks(&a), chunks(&c), "the resign flags had no effect");
+-    for d in [a, b, c] {
+-        let _ = std::fs::remove_dir_all(&d);
+-    }
+-}
