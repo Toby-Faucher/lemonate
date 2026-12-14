@@ -113,8 +113,12 @@ impl Board {
             // an empty pinned set per move would be pure overhead.
             for r in 0..buf.len() {
                 let mv = buf[r];
-                let needs_test =
-                    mv.piece.piece_type == PieceType::King || mv.move_type == MoveType::EnPassant;
+                let needs_test = (mv.piece.piece_type == PieceType::King
+                    && mv.move_type != MoveType::Castle)
+                    || mv.move_type == MoveType::EnPassant;
+                if mv.move_type == MoveType::Castle {
+                    self.debug_assert_castle_legal(mv);
+                }
                 if !needs_test || self.is_legal_move_fast(mv) {
                     buf[w] = mv;
                     w += 1;
@@ -233,8 +237,15 @@ impl Board {
     /// With the king not in check, a move by a piece that is neither the king nor pinned cannot
     /// expose it, so it needs no test. King moves, en passant (which removes two pawns from a
     /// rank at once) and pinned pieces are made and checked; so is every move when in check.
+    /// Castling needs no test at all: the generator only produces it when the king is not in
+    /// check and neither the square it crosses nor the one it lands on is attacked (checked in
+    /// debug builds, and proved for every position in the Lean legal-move spec).
     #[inline]
     fn is_legal_with(&mut self, mv: Move, ctx: LegalityContext) -> bool {
+        if mv.move_type == MoveType::Castle {
+            self.debug_assert_castle_legal(mv);
+            return true;
+        }
         if ctx.test_all
             || mv.piece.piece_type == PieceType::King
             || mv.move_type == MoveType::EnPassant
@@ -271,6 +282,15 @@ impl Board {
         }
         let ctx = self.legality_context();
         self.is_legal_with(mv, ctx)
+    }
+
+    /// Debug builds re-test a generated castling move by making it; release builds skip it.
+    #[inline(always)]
+    fn debug_assert_castle_legal(&mut self, mv: Move) {
+        debug_assert!(
+            self.is_legal_move_fast(mv),
+            "generated castling move is illegal: {mv:?}"
+        );
     }
 
     /// Legality test via do/undo on `self` (no clone). Must agree exactly
@@ -1403,5 +1423,43 @@ mod tests {
                 fen
             );
         }
+    }
+    /// Every castling move the generator produces survives the full make-and-test: the move
+    /// list equals the clone-based reference (which tests every move, castling included) over
+    /// a depth-3 tree of castling-heavy positions. In debug builds the filter itself also
+    /// re-tests each castling move it skips.
+    #[test]
+    fn generated_castling_moves_are_always_legal() {
+        fn walk(board: &mut Board, depth: u8, castles: &mut u32) {
+            let reference = board.generate_legal_moves();
+            let mut fast = Vec::new();
+            board.generate_legal_moves_into(&mut fast);
+            assert_eq!(fast, reference, "{board:?}");
+            *castles += fast
+                .iter()
+                .filter(|m| m.move_type == MoveType::Castle)
+                .count() as u32;
+            if depth == 0 {
+                return;
+            }
+            for mv in fast {
+                let undo = board.do_move(mv);
+                walk(board, depth - 1, castles);
+                board.undo_move(mv, undo);
+            }
+        }
+        let fens = [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+            "r3k2r/8/8/8/8/5q2/8/R3K2R w KQkq - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R b KQkq - 0 1",
+            "1r2k2r/8/8/8/8/8/8/R3K1R1 w Qk - 0 1",
+        ];
+        let mut castles = 0;
+        for fen in fens {
+            walk(&mut Board::from_fen(fen).unwrap(), 3, &mut castles);
+        }
+        assert!(castles > 1000, "only {castles} castling moves exercised");
     }
 }
