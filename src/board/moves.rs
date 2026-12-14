@@ -135,17 +135,16 @@ impl Board {
     /// Generate legal tactical moves (captures and promotions) into a
     /// caller-owned buffer. Exactly the set quiescence searches outside
     /// check evasion, in the same order as filtering
-    /// [`Board::generate_legal_moves_into`]: pseudo-legal generation and
-    /// the legality test are per-move identical, but quiets skip the
-    /// legality test entirely.
+    /// [`Board::generate_legal_moves_into`]: only captures and promotions are generated
+    /// (quiets never are), and each gets the same legality test as in the full list.
     pub fn generate_legal_tacticals_into(&mut self, buf: &mut Vec<Move>) {
-        self.generate_pseudo_legal_moves_into(buf);
+        self.generate_pseudo_legal_tacticals_into(buf);
         let ctx = self.legality_context();
 
         let mut w = 0;
         for r in 0..buf.len() {
             let mv = buf[r];
-            if mv.is_tactical() && self.is_legal_with(mv, ctx) {
+            if self.is_legal_with(mv, ctx) {
                 buf[w] = mv;
                 w += 1;
             }
@@ -155,17 +154,34 @@ impl Board {
 
     /// True if any legal quiet (non-tactical) move exists.
     ///
-    /// Early-exit scan reusing `buf` as scratch: stops at the first legal
-    /// quiet instead of testing all candidates. Used by quiescence to tell
-    /// a quiet position (stand pat) from stalemate (no legal moves at all).
+    /// Early-exit scan: generates one piece's moves at a time (pawns first, the king last,
+    /// as in the full list) and stops at the first legal quiet, so a position with a quiet
+    /// pawn move never generates the other pieces' moves. Used by quiescence to tell a quiet
+    /// position (stand pat) from stalemate (no legal moves at all). `buf` is scratch and is
+    /// left empty.
     pub fn has_legal_quiet(&mut self, buf: &mut Vec<Move>) -> bool {
-        self.generate_pseudo_legal_moves_into(buf);
         let ctx = self.legality_context();
-        for r in 0..buf.len() {
-            let mv = buf[r];
-            if !mv.is_tactical() && self.is_legal_with(mv, ctx) {
+        let color_idx = self.side_to_move as usize;
+        let friendly = self.color_bitboard[color_idx];
+        let enemy = self.color_bitboard[self.side_to_move.opposite() as usize];
+        for piece_type in [
+            PieceType::Pawn,
+            PieceType::Knight,
+            PieceType::Bishop,
+            PieceType::Rook,
+            PieceType::Queen,
+            PieceType::King,
+        ] {
+            for from in self.piece_bitboards[color_idx][piece_type as usize] {
                 buf.clear();
-                return true;
+                self.generate_piece_moves(piece_type, from, friendly, enemy, buf);
+                for r in 0..buf.len() {
+                    let mv = buf[r];
+                    if !mv.is_tactical() && self.is_legal_with(mv, ctx) {
+                        buf.clear();
+                        return true;
+                    }
+                }
             }
         }
         buf.clear();
@@ -258,14 +274,7 @@ impl Board {
         scratch.clear();
         let friendly = self.color_bitboard[self.side_to_move as usize];
         let enemy = self.color_bitboard[self.side_to_move.opposite() as usize];
-        match mv.piece.piece_type {
-            PieceType::Pawn => self.generate_pawn_moves(mv.from, enemy, scratch),
-            PieceType::Knight => self.generate_knight_moves(mv.from, friendly, enemy, scratch),
-            PieceType::Bishop => self.generate_bishop_moves(mv.from, friendly, enemy, scratch),
-            PieceType::Rook => self.generate_rook_moves(mv.from, friendly, enemy, scratch),
-            PieceType::Queen => self.generate_queen_moves(mv.from, friendly, enemy, scratch),
-            PieceType::King => self.generate_king_moves(mv.from, friendly, enemy, scratch),
-        }
+        self.generate_piece_moves(mv.piece.piece_type, mv.from, friendly, enemy, scratch);
         if !scratch.contains(&mv) {
             return false;
         }
@@ -425,6 +434,146 @@ impl Board {
         }
         for square in by_type[PieceType::King as usize] {
             self.generate_king_moves(square, friendly, enemy, &mut *moves);
+        }
+    }
+
+    /// Pseudo-legal moves of the one piece of type `piece_type` on `from`.
+    fn generate_piece_moves(
+        &self,
+        piece_type: PieceType,
+        from: Square,
+        friendly: Bitboard,
+        enemy: Bitboard,
+        moves: &mut Vec<Move>,
+    ) {
+        match piece_type {
+            PieceType::Pawn => self.generate_pawn_moves(from, enemy, moves),
+            PieceType::Knight => self.generate_knight_moves(from, friendly, enemy, moves),
+            PieceType::Bishop => self.generate_bishop_moves(from, friendly, enemy, moves),
+            PieceType::Rook => self.generate_rook_moves(from, friendly, enemy, moves),
+            PieceType::Queen => self.generate_queen_moves(from, friendly, enemy, moves),
+            PieceType::King => self.generate_king_moves(from, friendly, enemy, moves),
+        }
+    }
+
+    /// The captures and promotions among [`Board::generate_pseudo_legal_moves_into`]'s moves,
+    /// in the same order, without generating the quiet moves (or castling) at all.
+    pub fn generate_pseudo_legal_tacticals_into(&self, moves: &mut Vec<Move>) {
+        moves.clear();
+        let color = self.side_to_move;
+        let color_idx = color as usize;
+        let friendly = self.color_bitboard[color_idx];
+        let enemy = self.color_bitboard[color.opposite() as usize];
+        let by_type = &self.piece_bitboards[color_idx];
+        // The ordinary piece generators skip squares held by `friendly`. Counting every square
+        // that is not an enemy piece as friendly leaves them only the captures.
+        let not_capturable = friendly | !enemy;
+
+        for square in by_type[PieceType::Pawn as usize] {
+            self.generate_pawn_tacticals(square, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::Knight as usize] {
+            self.generate_knight_moves(square, not_capturable, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::Bishop as usize] {
+            self.generate_bishop_moves(square, not_capturable, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::Rook as usize] {
+            self.generate_rook_moves(square, not_capturable, enemy, &mut *moves);
+        }
+        for square in by_type[PieceType::Queen as usize] {
+            self.generate_queen_moves(square, not_capturable, enemy, &mut *moves);
+        }
+        for from in by_type[PieceType::King as usize] {
+            let piece = Piece {
+                piece_type: PieceType::King,
+                color,
+            };
+            for to in ATTACK_TABLE.king_attacks(from) & enemy {
+                moves.push(Move {
+                    from,
+                    to,
+                    move_type: MoveType::Capture,
+                    piece,
+                    captured: self.piece_at(to),
+                });
+            }
+        }
+    }
+
+    /// A pawn's captures (with promotion), en passant and promotion pushes: the tactical part
+    /// of [`Board::generate_pawn_moves`], in the same order.
+    fn generate_pawn_tacticals(&self, from: Square, enemy: Bitboard, moves: &mut Vec<Move>) {
+        let color = self.side_to_move;
+        let piece = Piece {
+            piece_type: PieceType::Pawn,
+            color,
+        };
+        let (direction, promotion_rank) = match color {
+            Color::White => (1i8, 7u8),
+            Color::Black => (-1i8, 0u8),
+        };
+        const PROMOTIONS: [PieceType; 4] = [
+            PieceType::Queen,
+            PieceType::Rook,
+            PieceType::Bishop,
+            PieceType::Knight,
+        ];
+
+        let attacks = ATTACK_TABLE.pawn_attacks(from, color);
+        for to in attacks & enemy {
+            let captured = self.piece_at(to);
+            if to.rank() == promotion_rank {
+                for promo_piece in PROMOTIONS {
+                    moves.push(Move {
+                        from,
+                        to,
+                        move_type: MoveType::Promotion(promo_piece),
+                        piece,
+                        captured,
+                    });
+                }
+            } else {
+                moves.push(Move {
+                    from,
+                    to,
+                    move_type: MoveType::Capture,
+                    piece,
+                    captured,
+                });
+            }
+        }
+
+        if let Some(ep_square) = self.en_passant_square
+            && attacks.is_set(ep_square)
+        {
+            moves.push(Move {
+                from,
+                to: ep_square,
+                move_type: MoveType::EnPassant,
+                piece,
+                captured: Some(Piece {
+                    piece_type: PieceType::Pawn,
+                    color: color.opposite(),
+                }),
+            });
+        }
+
+        // A push is tactical only when it promotes.
+        let new_rank = (from.rank() as i8 + direction) as u8;
+        if new_rank == promotion_rank {
+            let to = Square::from_coords(from.file(), new_rank);
+            if !self.all_pieces.is_set(to) {
+                for promo_piece in PROMOTIONS {
+                    moves.push(Move {
+                        from,
+                        to,
+                        move_type: MoveType::Promotion(promo_piece),
+                        piece,
+                        captured: None,
+                    });
+                }
+            }
         }
     }
 
