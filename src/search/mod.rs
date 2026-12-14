@@ -982,11 +982,10 @@ impl SearchEngine {
             if !is_pv
                 && excluded.is_none()
                 && entry.depth >= depth as u8
-                && let Some(score) = entry.get_score(alpha, beta)
+                && let Some(score) = entry.get_score(alpha, beta, ply)
             {
                 self.stats.tt_cutoffs += 1;
-                let adjusted = TranspositionTable::adjust_score_for_retrieval(score, ply);
-                return adjusted;
+                return score;
             }
         }
 
@@ -1519,9 +1518,9 @@ impl SearchEngine {
         let original_alpha = alpha;
         let tt_entry = self.tt_probe(hash, board);
         if let Some(entry) = tt_entry
-            && let Some(score) = entry.get_score(alpha, beta)
+            && let Some(score) = entry.get_score(alpha, beta, ply)
         {
-            return TranspositionTable::adjust_score_for_retrieval(score, ply);
+            return score;
         }
 
         // Stand pat - if we're not in check, we can assume we can at least
@@ -2321,6 +2320,32 @@ mod tests {
             "interrupted quiescence stored {:?}",
             entry.map(|e| (e.entry_type, e.score))
         );
+    }
+
+    #[test]
+    fn tt_mate_bound_cuts_only_on_the_ply_adjusted_score() {
+        // Qa8# is mate in 1 here. A stored lower bound "mate in 3 from here" (99997), probed at
+        // ply 6, means mate in 9 from the root (99991): it must not cut a null window at
+        // [99991, 99992], and the search then finds the mate in 7 from the root (99993).
+        let board = Board::from_fen("6k1/5ppp/8/8/8/8/8/Q3K3 w - - 0 1").unwrap();
+        let mut engine = SearchEngine::new();
+        engine.nnue.reset(&board);
+        engine.time_manager = TimeManager::new(&SearchLimits::infinite());
+        engine.time_manager.start();
+        let stored = MATE_SCORE - 3;
+        engine.tt_store(
+            board.position_hash(),
+            stored,
+            5,
+            EntryType::LowerBound,
+            None,
+            None,
+        );
+
+        let mut b = board.clone();
+        let score = engine.negamax(&mut b, 3, MATE_SCORE - 9, MATE_SCORE - 8, 6, None);
+
+        assert_eq!(score, MATE_SCORE - 7, "probe at ply 6 returned {score}");
     }
 
     #[test]

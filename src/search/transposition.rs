@@ -143,28 +143,20 @@ impl TranspositionEntry {
         self.hash == 0 && self.depth == 0
     }
 
-    /// Check if the stored score can be used for the given alpha-beta bounds.
+    /// Check if the stored score can be used for the given alpha-beta bounds at `ply`.
     ///
-    /// Returns `Some(score)` if the entry provides a cutoff, `None` otherwise.
+    /// The stored score is converted to the root-relative score at `ply` first (mate scores
+    /// are stored relative to the position), then compared with the root-relative window.
+    /// Returns `Some(score)`, already converted, if the entry provides a cutoff.
     #[inline]
-    pub fn get_score(&self, alpha: i32, beta: i32) -> Option<i32> {
-        match self.entry_type {
-            EntryType::Exact => Some(self.score),
-            EntryType::LowerBound => {
-                if self.score >= beta {
-                    Some(self.score)
-                } else {
-                    None
-                }
-            }
-            EntryType::UpperBound => {
-                if self.score <= alpha {
-                    Some(self.score)
-                } else {
-                    None
-                }
-            }
-        }
+    pub fn get_score(&self, alpha: i32, beta: i32, ply: u8) -> Option<i32> {
+        let score = TranspositionTable::adjust_score_for_retrieval(self.score, ply);
+        let cuts = match self.entry_type {
+            EntryType::Exact => true,
+            EntryType::LowerBound => score >= beta,
+            EntryType::UpperBound => score <= alpha,
+        };
+        cuts.then_some(score)
     }
 }
 
@@ -1076,20 +1068,34 @@ mod tests {
     fn test_entry_get_score() {
         // Exact score - always returns the score.
         let entry = TranspositionEntry::new(1, 100, 5, EntryType::Exact, None, 0);
-        assert_eq!(entry.get_score(-1000, 1000), Some(100));
-        assert_eq!(entry.get_score(200, 300), Some(100));
+        assert_eq!(entry.get_score(-1000, 1000, 0), Some(100));
+        assert_eq!(entry.get_score(200, 300, 0), Some(100));
 
         // Lower bound (fail high): score >= beta means we can cutoff.
         let entry = TranspositionEntry::new(1, 100, 5, EntryType::LowerBound, None, 0);
-        assert_eq!(entry.get_score(-1000, 150), None); // score < beta, no cutoff
-        assert_eq!(entry.get_score(-1000, 100), Some(100)); // score == beta, cutoff
-        assert_eq!(entry.get_score(-1000, 80), Some(100)); // score > beta, cutoff
+        assert_eq!(entry.get_score(-1000, 150, 0), None); // score < beta, no cutoff
+        assert_eq!(entry.get_score(-1000, 100, 0), Some(100)); // score == beta, cutoff
+        assert_eq!(entry.get_score(-1000, 80, 0), Some(100)); // score > beta, cutoff
 
         // Upper bound (fail low): score <= alpha means we can cutoff.
         let entry = TranspositionEntry::new(1, 100, 5, EntryType::UpperBound, None, 0);
-        assert_eq!(entry.get_score(50, 1000), None); // score > alpha, no cutoff
-        assert_eq!(entry.get_score(100, 1000), Some(100)); // score == alpha, cutoff
-        assert_eq!(entry.get_score(120, 1000), Some(100)); // score < alpha, cutoff
+        assert_eq!(entry.get_score(50, 1000, 0), None); // score > alpha, no cutoff
+        assert_eq!(entry.get_score(100, 1000, 0), Some(100)); // score == alpha, cutoff
+        assert_eq!(entry.get_score(120, 1000, 0), Some(100)); // score < alpha, cutoff
+    }
+
+    #[test]
+    fn mate_bounds_are_compared_at_the_probing_ply() {
+        // Stored: mate in 3 plies from this position, as a lower bound. Probed at ply 6 it is
+        // mate in 9 from the root (99991): no cut against beta 99992, though the stored 99997
+        // is above it.
+        let entry = TranspositionEntry::new(1, 99_997, 5, EntryType::LowerBound, None, 0);
+        assert_eq!(entry.get_score(99_991, 99_992, 6), None);
+        assert_eq!(entry.get_score(99_990, 99_991, 6), Some(99_991));
+        // Losing side: stored -99997 is -99991 at ply 6, above alpha -99992: no cut.
+        let entry = TranspositionEntry::new(1, -99_997, 5, EntryType::UpperBound, None, 0);
+        assert_eq!(entry.get_score(-99_992, -99_991, 6), None);
+        assert_eq!(entry.get_score(-99_991, -99_990, 6), Some(-99_991));
     }
 
     #[test]
