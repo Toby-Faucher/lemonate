@@ -8,6 +8,7 @@
 //! - Support sudden death and increment time controls
 //! - Allow early termination when best move is stable
 
+use std::cell::Cell;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -105,6 +106,28 @@ impl Ponder {
 /// Nodes an SMP worker searches between adding them to the shared node
 /// counter (see `SearchLimits::shared_nodes`).
 pub const SHARED_NODE_BATCH: u64 = 1024;
+
+/// Local nodes between two reads of the game clock while the hard limit is far off. The
+/// stop flags and the node limit are checked on every call; only the clock waits. At the
+/// engine's speed this is about a tenth of a millisecond.
+pub const CLOCK_POLL_NODES: u64 = 128;
+
+/// Time left before the hard limit under which the clock is read more often: every
+/// `NEAR_POLL_NODES` nodes while above `TINY_LEFT`, on every call below it.
+const NEAR_LEFT: Duration = Duration::from_millis(50);
+const TINY_LEFT: Duration = Duration::from_millis(5);
+const NEAR_POLL_NODES: u64 = 16;
+
+/// Local nodes to search before the next clock read, given the time left before the hard limit.
+fn poll_interval(left: Duration) -> u64 {
+    if left > NEAR_LEFT {
+        CLOCK_POLL_NODES
+    } else if left > TINY_LEFT {
+        NEAR_POLL_NODES
+    } else {
+        1
+    }
+}
 
 /// Default number of moves to assume remaining in sudden death.
 const DEFAULT_MOVES_TO_GO: u32 = 30;
@@ -366,6 +389,12 @@ pub struct TimeManager {
     unflushed_nodes: u64,
     /// `go ponder` state: the time limits count from `ponderhit`.
     ponder: Option<Arc<Ponder>>,
+    /// The next local node count at which `should_stop` reads the clock.
+    next_clock_read: Cell<u64>,
+    /// The hard limit has passed. Latched: time does not run backwards.
+    expired: Cell<bool>,
+    /// A ponder search that has not yet seen its `ponderhit`.
+    awaiting_ponderhit: Cell<bool>,
 }
 
 impl TimeManager {
@@ -417,6 +446,9 @@ impl TimeManager {
             shared_nodes: limits.shared_nodes.clone(),
             unflushed_nodes: 0,
             ponder: limits.ponder.clone(),
+            next_clock_read: Cell::new(0),
+            expired: Cell::new(false),
+            awaiting_ponderhit: Cell::new(limits.ponder.as_ref().is_some_and(|p| p.is_pondering())),
         }
     }
 
@@ -426,13 +458,33 @@ impl TimeManager {
         self.stopped = false;
         self.nodes_searched = 0;
         self.unflushed_nodes = 0;
+        self.next_clock_read.set(0);
+        self.expired.set(false);
+        self.awaiting_ponderhit
+            .set(self.ponder.as_ref().is_some_and(|p| p.is_pondering()));
     }
 
     /// Check if we should stop searching.
     ///
-    /// Call this periodically during search (e.g., every 1024 nodes).
+    /// Call this periodically during search, as often as every node. The stop flags and the
+    /// node limit are checked on every call; the game clock only once per
+    /// [`CLOCK_POLL_NODES`] local nodes (more often near the hard limit), because reading it
+    /// costs about as much as searching a node. Expiry latches. Use
+    /// [`should_stop_now`](Self::should_stop_now) where a stale answer is not acceptable.
     #[inline]
     pub fn should_stop(&self) -> bool {
+        self.stop_requested() || self.hard_limit_passed(false)
+    }
+
+    /// [`should_stop`](Self::should_stop) with a fresh read of the clock: for the boundaries of
+    /// the root search, which are rare.
+    pub fn should_stop_now(&self) -> bool {
+        self.stop_requested() || self.hard_limit_passed(true)
+    }
+
+    /// The stop flags and the node limit: no clock read, safe on every node.
+    #[inline]
+    fn stop_requested(&self) -> bool {
         // Check stop flag first (fastest).
         if self.stopped {
             return true;
@@ -453,15 +505,51 @@ impl TimeManager {
         }
 
         // Check node limit (local, plus the shared SMP total when present).
-        if self.limit_reached() {
+        self.limit_reached()
+    }
+
+    /// Whether the hard time limit has passed, reading the clock only when it is due (or
+    /// when `force`d).
+    #[inline]
+    fn hard_limit_passed(&self, force: bool) -> bool {
+        if !self.use_time_limit {
+            return false;
+        }
+        if self.expired.get() {
             return true;
         }
+        if force || self.nodes_searched >= self.next_clock_read.get() || self.ponderhit_seen() {
+            return self.read_clock();
+        }
+        false
+    }
 
-        // Check hard time limit.
-        if self.use_time_limit && self.clock() >= self.hard_limit {
+    /// True once, on the first look after `ponderhit`: its clock starts at that moment, so
+    /// the countdown that was armed against a clock stuck at zero must not delay the first read.
+    #[inline]
+    fn ponderhit_seen(&self) -> bool {
+        if !self.awaiting_ponderhit.get() {
+            return false;
+        }
+        let hit = self.ponder.as_ref().is_some_and(|p| !p.is_pondering());
+        if hit {
+            self.awaiting_ponderhit.set(false);
+        }
+        hit
+    }
+
+    /// Read the clock, latch expiry, and arm the countdown to the next read: far from the hard
+    /// limit that is `CLOCK_POLL_NODES` nodes away, and it shrinks as the limit nears so the
+    /// overrun stays a small fraction of a tiny limit.
+    #[inline(never)]
+    fn read_clock(&self) -> bool {
+        let now = self.clock();
+        if now >= self.hard_limit {
+            self.expired.set(true);
             return true;
         }
-
+        let interval = poll_interval(self.hard_limit - now);
+        self.next_clock_read.set(self.nodes_searched + interval);
         false
     }
 
@@ -733,6 +821,9 @@ impl Default for TimeManager {
             shared_nodes: None,
             unflushed_nodes: 0,
             ponder: None,
+            next_clock_read: Cell::new(0),
+            expired: Cell::new(false),
+            awaiting_ponderhit: Cell::new(false),
         }
     }
 }
@@ -789,14 +880,109 @@ mod tests {
     #[test]
     fn test_fixed_time() {
         let limits = SearchLimits::movetime(100); // 100ms
-        let tm = TimeManager::new(&limits);
+        let mut tm = TimeManager::new(&limits);
 
         assert!(tm.use_time_limit);
         assert!(tm.can_start_iteration());
         assert!(!tm.should_stop());
 
-        // Wait for time to expire.
+        // Wait for time to expire; the clock is next read after a poll interval of nodes.
         thread::sleep(Duration::from_millis(110));
+        tm.add_nodes(CLOCK_POLL_NODES);
+        assert!(tm.should_stop());
+    }
+
+    /// A manager with a 1 s limit that has read the clock once, at node 0.
+    fn polled_manager() -> TimeManager {
+        let tm = TimeManager::new(&SearchLimits::movetime(1000));
+        assert!(!tm.should_stop());
+        assert_eq!(tm.next_clock_read.get(), CLOCK_POLL_NODES);
+        tm
+    }
+
+    #[test]
+    fn the_clock_is_read_once_per_poll_interval_of_nodes() {
+        let mut tm = polled_manager();
+        // The limit passes (as if the clock had run on); nothing reads the clock yet.
+        tm.hard_limit = Duration::ZERO;
+        assert!(!tm.should_stop());
+        tm.add_nodes(CLOCK_POLL_NODES - 1);
+        assert!(!tm.should_stop());
+        // The poll interval is up.
+        tm.add_nodes(1);
+        assert!(tm.should_stop());
+    }
+
+    #[test]
+    fn a_root_boundary_reads_the_clock_at_once() {
+        let mut tm = polled_manager();
+        tm.hard_limit = Duration::ZERO;
+        assert!(!tm.should_stop());
+        assert!(tm.should_stop_now());
+        // Expiry latched: the plain check now says so too, with no new nodes.
+        assert!(tm.should_stop());
+    }
+
+    #[test]
+    fn expiry_latches() {
+        let mut tm = polled_manager();
+        tm.hard_limit = Duration::ZERO;
+        tm.add_nodes(CLOCK_POLL_NODES);
+        assert!(tm.should_stop());
+        // Even if the limit were raised again, the search that timed out stays stopped.
+        tm.hard_limit = Duration::from_secs(3600);
+        tm.add_nodes(10 * CLOCK_POLL_NODES);
+        assert!(tm.should_stop());
+        // A new search starts clean.
+        tm.start();
+        assert!(!tm.should_stop());
+    }
+
+    #[test]
+    fn the_stop_flags_and_the_node_limit_need_no_clock_read() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let limits = SearchLimits::movetime(1000)
+            .with_stop_signal(Arc::clone(&signal))
+            .with_nodes(10_000);
+        let mut tm = TimeManager::new(&limits);
+        assert!(!tm.should_stop());
+        assert_eq!(tm.next_clock_read.get(), CLOCK_POLL_NODES);
+        // Far from the next clock read, a stop request is still seen on the very next call.
+        signal.store(true, Ordering::Relaxed);
+        assert!(tm.should_stop());
+        signal.store(false, Ordering::Relaxed);
+        tm.add_nodes(10_000 - 1);
+        assert!(!tm.should_stop());
+        tm.add_nodes(1);
+        assert!(tm.should_stop());
+    }
+
+    #[test]
+    fn the_clock_is_read_more_often_near_the_hard_limit() {
+        let ms = Duration::from_millis;
+        // Far: every CLOCK_POLL_NODES nodes. Near (under 50 ms left): every few nodes.
+        // Tiny (under 5 ms left): on every call.
+        assert_eq!(poll_interval(Duration::MAX), CLOCK_POLL_NODES);
+        assert_eq!(poll_interval(ms(1000)), CLOCK_POLL_NODES);
+        assert_eq!(poll_interval(ms(51)), CLOCK_POLL_NODES);
+        assert_eq!(poll_interval(ms(50)), NEAR_POLL_NODES);
+        assert_eq!(poll_interval(ms(6)), NEAR_POLL_NODES);
+        assert_eq!(poll_interval(ms(5)), 1);
+        assert_eq!(poll_interval(Duration::ZERO), 1);
+        // And the countdown follows it.
+        assert_eq!(polled_manager().next_clock_read.get(), CLOCK_POLL_NODES);
+    }
+
+    #[test]
+    fn ponderhit_is_seen_before_the_next_poll_is_due() {
+        let ponder = Arc::new(Ponder::new());
+        let limits = SearchLimits::movetime(1000).with_ponder(Arc::clone(&ponder));
+        let mut tm = TimeManager::new(&limits);
+        assert!(!tm.should_stop());
+        // The opponent moved: the clock starts now. Make the budget already spent, and check
+        // that the very next call reads it although the poll interval is not up.
+        ponder.hit();
+        tm.hard_limit = Duration::ZERO;
         assert!(tm.should_stop());
     }
 
