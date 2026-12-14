@@ -72,6 +72,8 @@ pub struct ScoredMove {
     /// True for captures whose SEE has not been computed yet.
     /// `score` holds an upper bound (GOOD_CAPTURE + MVV-LVA) until then.
     pub needs_see: bool,
+    /// True once SEE found the capture losing; `score` is then `BAD_CAPTURE + see`.
+    pub losing: bool,
 }
 
 impl ScoredMove {
@@ -80,6 +82,34 @@ impl ScoredMove {
             mv,
             score,
             needs_see: false,
+            losing: false,
+        }
+    }
+}
+
+/// What the orderer already knows about a move's exchange (SEE) value when it hands the move out.
+///
+/// The pruning that follows can use it instead of running SEE a second time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeeClass {
+    /// Not computed: a hash move, a quiet move, a promotion. Ask [`see`].
+    Unknown,
+    /// A capture whose SEE is at least zero (the value itself was not needed).
+    NotLosing,
+    /// A capture whose SEE is negative, with the value.
+    Losing(i32),
+}
+
+impl SeeClass {
+    /// `see(board, mv) < threshold`, answered from the known class when it decides it and by
+    /// running SEE otherwise. The result is exactly that of calling [`see`].
+    #[inline]
+    pub fn see_below(self, board: &Board, mv: &Move, threshold: i32) -> bool {
+        match self {
+            SeeClass::Losing(value) => value < threshold,
+            // SEE >= 0, so it is below no threshold that is zero or less.
+            SeeClass::NotLosing if threshold <= 0 => false,
+            SeeClass::NotLosing | SeeClass::Unknown => see(board, mv) < threshold,
         }
     }
 }
@@ -207,9 +237,14 @@ impl MoveOrderer {
     /// Uses selection sort to find the best remaining move,
     /// which is more efficient than full sorting when we expect
     /// early cutoffs. Captures carry a provisional upper-bound score
-    /// until selected; their SEE is computed on first selection and the
-    /// scan repeats, yielding exactly the eager-scoring order.
+    /// until selected; their SEE is computed on first selection, and
+    /// the order is exactly that of eager scoring.
     pub fn next(&mut self, board: &Board) -> Option<Move> {
+        self.next_classified(board).map(|(mv, _)| mv)
+    }
+
+    /// [`next`](Self::next), with what the orderer learned about the move's SEE on the way.
+    pub fn next_classified(&mut self, board: &Board) -> Option<(Move, SeeClass)> {
         if self.current >= self.len {
             return None;
         }
@@ -228,20 +263,27 @@ impl MoveOrderer {
                 }
             }
 
-            // Resolve a provisional capture score via SEE, then rescan.
+            let mut class = if moves[best_idx].losing {
+                // Downgraded by an earlier scan of this call or of a previous one.
+                SeeClass::Losing(moves[best_idx].score - scores::BAD_CAPTURE)
+            } else {
+                SeeClass::Unknown
+            };
+            // Resolve a provisional capture score via SEE.
             if moves[best_idx].needs_see {
                 let mv = moves[best_idx].mv;
                 let see_score = see(board, &mv);
                 moves[best_idx].needs_see = false;
-                moves[best_idx].score = if see_score >= 0 {
-                    // Good capture: base score + MVV-LVA for ordering among good captures.
-                    scores::GOOD_CAPTURE
-                        + mvv_lva_score(mv.piece.piece_type, mv.captured.unwrap().piece_type)
+                if see_score >= 0 {
+                    // Good capture: the provisional score (base + MVV-LVA) was already its
+                    // final one, so the scan would pick it again. Take it now.
+                    class = SeeClass::NotLosing;
                 } else {
-                    // Bad capture: negative score.
-                    scores::BAD_CAPTURE + see_score
-                };
-                continue;
+                    // Bad capture: negative score, which can lose its place; scan again.
+                    moves[best_idx].score = scores::BAD_CAPTURE + see_score;
+                    moves[best_idx].losing = true;
+                    continue;
+                }
             }
 
             // Swap best move to current position.
@@ -249,7 +291,7 @@ impl MoveOrderer {
             let mv = moves[current].mv;
             self.current += 1;
 
-            return Some(mv);
+            return Some((mv, class));
         }
     }
 
@@ -634,6 +676,113 @@ mod tests {
         assert_eq!(orderer.remaining(), 0);
 
         assert_eq!(orderer.next(&board), None);
+    }
+
+    /// The orderer's `next` as it was before it took a winning capture at once: resolve the
+    /// provisional winner's SEE, then always scan again.
+    fn next_with_rescan(orderer: &mut MoveOrderer, board: &Board) -> Option<Move> {
+        if orderer.current >= orderer.len {
+            return None;
+        }
+        let current = orderer.current;
+        let moves = MoveOrderer::live(&mut orderer.moves, orderer.len);
+        loop {
+            let mut best_idx = current;
+            let mut best_score = moves[current].score;
+            for (i, sm) in moves.iter().enumerate().skip(current + 1) {
+                if sm.score > best_score {
+                    best_score = sm.score;
+                    best_idx = i;
+                }
+            }
+            if moves[best_idx].needs_see {
+                let mv = moves[best_idx].mv;
+                let see_score = see(board, &mv);
+                moves[best_idx].needs_see = false;
+                moves[best_idx].score = if see_score >= 0 {
+                    scores::GOOD_CAPTURE
+                        + mvv_lva_score(mv.piece.piece_type, mv.captured.unwrap().piece_type)
+                } else {
+                    scores::BAD_CAPTURE + see_score
+                };
+                continue;
+            }
+            moves.swap(current, best_idx);
+            let mv = moves[current].mv;
+            orderer.current += 1;
+            return Some(mv);
+        }
+    }
+
+    #[test]
+    fn taking_a_winning_capture_at_once_keeps_the_order_and_the_prune_decisions() {
+        const FENS: [&str; 8] = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+            "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1",
+            "r2q1rk1/pp2ppbp/2np1np1/2pP4/4P1b1/2N1BN2/PPP1BPPP/R2Q1RK1 w - - 0 9",
+            "r1b2rk1/2q1bppp/p2p1n2/np2p3/3NP3/1BN1BP2/PPP3PP/R2Q1RK1 w - - 0 12",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let history = HistoryTable::new();
+        let killers = [None; KILLERS_PER_PLY];
+        let (mut orderers, mut not_losing, mut losing, mut unknown) = (0, 0, 0, 0);
+
+        for fen in FENS {
+            for _ in 0..6 {
+                let mut board = Board::from_fen(fen).unwrap();
+                for _ply in 0..40 {
+                    let moves = board.generate_legal_moves();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    let hash_moves = [None, Some(moves[rand() as usize % moves.len()])];
+                    for hash_move in hash_moves {
+                        let mut new =
+                            MoveOrderer::new(&board, &moves, hash_move, killers, &history, &[]);
+                        let mut old =
+                            MoveOrderer::new(&board, &moves, hash_move, killers, &history, &[]);
+                        orderers += 1;
+                        loop {
+                            let got = new.next_classified(&board);
+                            let want = next_with_rescan(&mut old, &board);
+                            assert_eq!(got.map(|(mv, _)| mv), want, "{fen}");
+                            let Some((mv, class)) = got else { break };
+                            match class {
+                                SeeClass::Unknown => unknown += 1,
+                                SeeClass::NotLosing => not_losing += 1,
+                                SeeClass::Losing(_) => losing += 1,
+                            }
+                            // The known class answers every pruning question as SEE does.
+                            for threshold in [-900, -300, -100, -1, 0, 1, 50, 200] {
+                                assert_eq!(
+                                    class.see_below(&board, &mv, threshold),
+                                    see(&board, &mv) < threshold,
+                                    "{fen} {mv:?} {class:?} {threshold}"
+                                );
+                            }
+                        }
+                    }
+                    let mv = moves[rand() as usize % moves.len()];
+                    assert!(board.make_move(mv));
+                }
+            }
+        }
+        // The positions exercise every class, so the comparison is not vacuous.
+        assert!(orderers > 500, "{orderers}");
+        assert!(
+            not_losing > 100 && losing > 50 && unknown > 1000,
+            "{not_losing} {losing} {unknown}"
+        );
     }
 
     #[test]

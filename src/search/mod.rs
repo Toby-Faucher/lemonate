@@ -39,7 +39,7 @@ mod transposition;
 pub use history::{ContinuationHistory, HistoryTable, PieceTo};
 pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{
-    MAX_MOVES, MoveOrderer, ScoredMove, is_good_capture, order_captures_into, see,
+    MAX_MOVES, MoveOrderer, ScoredMove, SeeClass, is_good_capture, order_captures_into, see,
 };
 pub use smp::{MAX_THREADS, parallel_search};
 pub use time_manager::{
@@ -1158,8 +1158,9 @@ impl SearchEngine {
 
         // Search moves.
         loop {
-            let mv = if let Some(hm) = pending_hash.take() {
-                hm
+            // What the orderer already knows of the move's SEE (nothing for the hash move).
+            let (mv, see_class) = if let Some(hm) = pending_hash.take() {
+                (hm, SeeClass::Unknown)
             } else {
                 if orderer.is_none() {
                     if !generated {
@@ -1179,8 +1180,8 @@ impl SearchEngine {
                         &rows,
                     ));
                 }
-                match orderer.as_mut().and_then(|o| o.next(board)) {
-                    Some(mv) => mv,
+                match orderer.as_mut().and_then(|o| o.next_classified(board)) {
+                    Some(next) => next,
                     None => break,
                 }
             };
@@ -1218,7 +1219,7 @@ impl SearchEngine {
                 && move_count > 1
                 && depth <= SEE_PRUNE_MAX_DEPTH
                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
-                && see(board, &mv) < -tp!(SEE_PRUNE_MARGIN) * depth
+                && see_class.see_below(board, &mv, -tp!(SEE_PRUNE_MARGIN) * depth)
             {
                 continue;
             }
