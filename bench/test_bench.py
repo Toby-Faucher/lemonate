@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from argparse import Namespace
 from unittest import mock
@@ -679,6 +680,138 @@ class EfficiencyGate(unittest.TestCase):
             bench.wait_for_quiet(1.0, 600, read_load=lambda: next(loads), sleep=lambda s: None, clock=iter([0, 0, 15, 15, 15]).__next__)
         self.assertEqual(out.getvalue(), "waiting for a quiet machine: 1-min load 3.00, need < 1.0 (up to 600s; --no-wait or "
                          "LEMONATE_BENCH_NO_WAIT=1 to skip)\n  load 0.90 after 15s\nquiet enough, starting\n")
+
+
+FAKE_UCI = r"""#!{python}
+import sys, time
+MODE = {mode!r}
+fen = "startpos"
+for line in sys.stdin:
+    t = line.split()
+    if not t:
+        continue
+    if t[0] == "uci":
+        print("uciok", flush=True)
+    elif t[0] == "isready":
+        print("readyok", flush=True)
+    elif t[0] == "position":
+        fen = " ".join(t[2:])
+        if MODE == "badfen" and "bad" in fen:
+            print("info string error: invalid FEN 'bad', position unchanged", flush=True)
+    elif t[0] == "go":
+        depth = int(t[2]) if t[1] == "depth" else 1
+        if MODE == "ok":
+            for d in range(1, depth + 1):
+                print(f"info depth {{d}} score cp 10 nodes {{d * 100}} pv e2e4", flush=True)
+        elif MODE == "early":   # an early bestmove: depth 3 of the depth asked for
+            print("info depth 3 score cp 10 nodes 300 pv e2e4", flush=True)
+        elif MODE == "mate":
+            print("info depth 3 score mate 2 nodes 300 pv e2e4", flush=True)
+        elif MODE == "book":
+            print("info string book move", flush=True)
+        elif MODE == "slow":
+            time.sleep(1.0)
+            print(f"info depth {{depth}} score cp 10 nodes 500 pv e2e4", flush=True)
+        print("bestmove e2e4", flush=True)
+    elif t[0] == "quit":
+        break
+"""
+
+
+class EngineValidation(unittest.TestCase):
+    """The speed runs only count complete searches, and a rejected FEN is an error, not a silent no-op."""
+
+    def engine(self, mode):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = Path(d.name) / "engine"
+        path.write_text(FAKE_UCI.format(python=sys.executable, mode=mode))
+        path.chmod(0o755)
+        e = bench.Engine(path, 0)
+        self.addCleanup(e.close)
+        self.assertTrue(e.handshake())
+        return e
+
+    def test_a_complete_search_counts(self):
+        e = self.engine("ok")
+        r = e.search("startpos", "go depth 12", 5)
+        self.assertEqual((r["depth"], r["nodes"], r["bestmove"]), (12, 1200, "e2e4"))
+        self.assertIsNone(e.error)
+
+    def test_an_early_bestmove_at_depth_3_is_not_a_depth_12_time(self):
+        e = self.engine("early")
+        self.assertIsNone(e.search("startpos", "go depth 12", 5))
+        self.assertIn("depth 3", e.error)
+        times, nodes, moves, dnf = bench.depth_pass(e, [("startpos", 12)] * 3, 5)
+        self.assertEqual((dnf, moves), (1, ["dnf"]))  # the pass stops there and is not a measurement
+
+    def test_a_forced_mate_may_end_a_search_early(self):
+        e = self.engine("mate")
+        self.assertEqual(e.search("startpos", "go depth 12", 5)["depth"], 3)
+
+    def test_a_search_with_no_nodes_does_not_count(self):
+        e = self.engine("book")
+        self.assertIsNone(e.search("startpos", "go movetime 100", 5))
+        self.assertIn("no nodes", e.error)
+
+    def test_a_rejected_fen_is_reported_by_prepare_and_search(self):
+        e = self.engine("badfen")
+        self.assertTrue(e.prepare("startpos"))
+        self.assertFalse(e.prepare("bad fen"))
+        self.assertIn("invalid FEN", e.error)
+        self.assertIsNone(e.search("bad fen", "go depth 4", 5))
+        self.assertIn("invalid FEN", e.error)
+        self.assertTrue(e.prepare("startpos"))  # a later good position clears it
+        self.assertIsNone(e.error)
+
+    def test_finish_counts_its_cap_from_the_go_not_from_the_call(self):
+        # B of a pair is read after A: 0.8 s have gone by when finish() is called with a 0.9 s cap, and the
+        # answer (at 1.0 s) is too late. A fresh timeout from the call would have waited for it.
+        e = self.engine("slow")
+        self.assertTrue(e.prepare("startpos"))
+        e.go("go depth 4")
+        time.sleep(0.8)
+        self.assertIsNone(e.finish(0.9))
+        self.assertIn("no bestmove within", e.error)
+
+    def test_finish_validates_depth_too(self):
+        e = self.engine("early")
+        self.assertTrue(e.prepare("startpos"))
+        e.go("go depth 12")
+        self.assertIsNone(e.finish(5))
+        self.assertIn("depth 3", e.error)
+        e.go("go nodes 300")  # node-limited (STS) searches are not held to a depth
+        self.assertIsNotNone(e.finish(5))
+
+
+class HookReuse(unittest.TestCase):
+    def row(self, verdict="PASS", measured=100, **kw):
+        return {"cand_srchash": "c", "base_srchash": "b", "tol_pct": 1.0, "verdict": verdict, "est_pct": 0.1,
+                "cand": "x" * 40, "measured": measured, "cfg": "suite1", "env": {"pinned_cpu": [[0, 1]]}, **kw}
+
+    def reuse(self, rows, **kw):
+        args = dict(cfg="suite1", pinned=[[0, 1]])
+        args.update(kw)
+        return bench.check_reuse(rows, "c", "b", 1.0, None, **args)
+
+    def test_a_newer_regress_beats_an_older_pass(self):
+        old, new = self.row(measured=100), self.row("REGRESS", measured=200, est_pct=3.0)
+        self.assertIsNone(self.reuse([old, new]))
+        self.assertIsNone(self.reuse([new, old]))  # whatever order the notes were read in
+        self.assertIs(self.reuse([self.row("REGRESS", measured=50, est_pct=3.0), old]), old)
+        newer_pass = self.row(measured=300)
+        self.assertIs(self.reuse([old, new, newer_pass]), newer_pass)
+
+    def test_a_newer_noisy_run_is_not_an_older_clean_one(self):
+        self.assertIsNone(self.reuse([self.row(measured=100), self.row(measured=200, noisy=True)]))
+
+    def test_another_suite_or_flags_or_cpus_is_not_comparable(self):
+        self.assertIsNone(self.reuse([self.row()], cfg="suite2"))
+        self.assertIsNone(self.reuse([self.row(cfg=None)]))  # no cfg recorded: cannot tell
+        self.assertIsNone(self.reuse([self.row()], pinned=[[2, 3]]))
+        # an incomparable newer REGRESS does not hide a comparable PASS
+        ok = self.row()
+        self.assertIs(self.reuse([ok, self.row("REGRESS", measured=999, cfg="suite2")]), ok)
 
 
 if __name__ == "__main__":

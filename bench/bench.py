@@ -27,6 +27,7 @@ import os
 import platform
 import queue
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -296,6 +297,8 @@ class Engine:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
         )
         self.q = queue.Queue()
+        self.error = None  # why the last search or setup did not count, or None
+        self._go = None
         threading.Thread(target=self._pump, daemon=True).start()
 
     def _pump(self):
@@ -341,23 +344,42 @@ class Engine:
         self.send(f"position fen {fen}")
         self.send("isready")
         self._t0 = None
-        return self.read_until("readyok", 10) is not None
+        self.error = None
+        lines = self.read_until("readyok", 10)
+        if lines is None:
+            self.error = "no readyok after the position"
+            return False
+        if err := setup_error(lines):  # the engine refused the FEN and kept the previous position
+            self.error = err
+            return False
+        return True
 
     def go(self, go):
         self._t0 = time.perf_counter()
+        self._go = go
         self.send(go)
 
     def finish(self, cap):
+        """The search started by `go`, or None. `cap` seconds counts from the `go`, not from this call, so the
+        second of two engines started together does not get a fresh timeout after waiting for the first."""
         if self._t0 is None:
             return None
-        lines = self.read_until("bestmove", cap)
+        lines = self.read_until("bestmove", max(0.0, cap - (time.perf_counter() - self._t0)))
         if lines is None:
+            self.error = f"no bestmove within {cap:g} s"
             self.send("stop")
             return None
         info = parse_info(lines)
         info["wall_ms"] = (time.perf_counter() - self._t0) * 1000
         info["bestmove"] = lines[-1].split()[1] if len(lines[-1].split()) > 1 else "?"
-        return info
+        return self._valid(info, lines)
+
+    def _valid(self, info, lines):
+        """`info`, or None (with `error` saying why) when the search did not count: a setup error, or one that
+        stopped short of its depth (`go depth N` answered at depth 3 after an early bestmove is not a depth-N
+        time) or searched no nodes. A forced mate may end a search early and is accepted."""
+        self.error = setup_error(lines) or incomplete_search(self._go, info, lines)
+        return None if self.error else info
 
     def search(self, fen, go, cap):
         """Returns dict(wall_ms, nodes, depth, bestmove) or None if it did not finish in `cap` s."""
@@ -367,16 +389,18 @@ class Engine:
             return None
         self.send(f"position fen {fen}")
         t0 = time.perf_counter()
+        self._go = go
         self.send(go)
         lines = self.read_until("bestmove", cap)
         wall = (time.perf_counter() - t0) * 1000
         if lines is None:
+            self.error = f"no bestmove within {cap:g} s"
             self.send("stop")
             return None
         info = parse_info(lines)
         info["wall_ms"] = wall
         info["bestmove"] = lines[-1].split()[1] if len(lines[-1].split()) > 1 else "?"
-        return info
+        return self._valid(info, lines)
 
     def cpu_ms(self):
         """CPU time the engine process has used, including its finished search threads. Unlike wall
@@ -409,6 +433,30 @@ def parse_info(lines):
         if "nodes" in d:
             best.update(d)
     return best
+
+
+def setup_error(lines):
+    """The engine's `info string error ...` line (it rejected a FEN or option and carried on), or None."""
+    return next((l for l in lines if l.startswith("info string error")), None)
+
+
+def ended_in_mate(lines):
+    """Whether the last `info` line that carries a node count reports a mate score."""
+    last = [l.split() for l in lines if l.startswith("info") and " nodes " in l + " "]
+    return bool(last) and "score" in last[-1] and last[-1][last[-1].index("score") + 1:][:1] == ["mate"]
+
+
+def incomplete_search(go, info, lines):
+    """Why a finished `go depth N` / `go movetime T` search does not count as one (a message), or None.
+    `go nodes` searches (STS) are only checked for a setup error."""
+    if not go or go.startswith("go nodes"):
+        return None
+    if info["nodes"] <= 0:
+        return "the search reported no nodes (book move, or bestmove before any info)"
+    m = re.fullmatch(r"go depth (\d+)", go)
+    if m and info["depth"] < int(m.group(1)) and not ended_in_mate(lines):
+        return f"`{go}` ended at depth {info['depth']}"
+    return None
 
 
 def load_suite():
@@ -470,8 +518,9 @@ def measure_binary(path, label=""):
         for _ in range(CONFIG["passes"]):
             times, _n, _m, d = depth_pass(eng, positions, cap, CONFIG["depth_light"])
             if d:
+                err = eng.error
                 eng.close()
-                return {"status": "dnf", "dnf": d}
+                return {"status": "dnf", "dnf": d, **({"error": err} if err else {})}
             light.append(sum(times))
         pass_totals, pass_pos, node_sets, move_sets, dnf = [], [], [], [], 0
         for _ in range(CONFIG["passes"]):
@@ -493,9 +542,12 @@ def measure_binary(path, label=""):
             tot_nodes, tot_ms = 0, 0.0
             for fen, _d in positions:
                 r = eng.search(fen, f"go movetime {CONFIG['movetime_ms']}", 10)
-                if r:
-                    tot_nodes += r["nodes"]
-                    tot_ms += r["wall_ms"]
+                if r is None:  # a pass with a missing search would measure something else: not recorded
+                    err = eng.error
+                    eng.close()
+                    return {"status": "crash", "error": err or "a fixed-time search did not finish"}
+                tot_nodes += r["nodes"]
+                tot_ms += r["wall_ms"]
             nps_runs.append(tot_nodes / (tot_ms / 1000) if tot_ms else 0)
         eng.close()
     except Exception as e:  # engine crashed mid-run
@@ -906,7 +958,8 @@ def cmd_compare(args):
         if not e.handshake():
             sys.exit("engine did not complete the UCI handshake")
         for fen, _ in positions[:3]:
-            e.search(fen, "go depth 5", 10)
+            if e.search(fen, "go depth 5", 10) is None and e.error:
+                sys.exit(f"warm-up search failed: {e.error}")
     totals = [[], []]
     nodes = [None, None]
     order = list(range(2))
@@ -917,7 +970,7 @@ def cmd_compare(args):
         for i in order:
             t, n, _m, d = depth_pass(engines[i], positions, cap)
             if d:
-                sys.exit(f"{sides[i][0]} did not finish within the cap")
+                sys.exit(f"{sides[i][0]} did not finish within the cap" + (f": {engines[i].error}" if engines[i].error else ""))
             totals[i].append(sum(t))
             nodes[i] = sum(n)
         print(f"  run {r + 1}: A {totals[0][-1]:.0f} ms   B {totals[1][-1]:.0f} ms", flush=True)
@@ -1204,15 +1257,21 @@ def draw_cpus(rng):
     return base, 1 - base
 
 
-def check_reuse(rows, cand_srchash, base_srchash, tol, cores_mode):
+def check_reuse(rows, cand_srchash, base_srchash, tol, cores_mode, cfg=None, pinned=None):
     """The stored clean PASS the hook may reuse for this source pair, tolerance and core mode, else None.
-    A row without a `cores` field was measured on the P-cores; the modes never stand in for each other."""
-    for row in rows:
-        if (row.get("cand_srchash"), row.get("base_srchash"), row.get("tol_pct"), row.get("cores")) \
-                == (cand_srchash, base_srchash, tol, cores_mode) \
-                and row.get("verdict") == "PASS" and not row.get("noisy"):
-            return row
-    return None
+    A row without a `cores` field was measured on the P-cores; the modes never stand in for each other.
+    Only the latest comparable run counts: a newer REGRESS (or noisy run) of the same pair is the answer,
+    not an older PASS of it. Comparable also means the same suite and flags (`cfg`, when given: a row
+    without one is not comparable) and the same CPUs (`pinned`, when given and the row records them)."""
+    same = [(row.get("measured") or 0, i, row) for i, row in enumerate(rows)
+            if (row.get("cand_srchash"), row.get("base_srchash"), row.get("tol_pct"), row.get("cores"))
+            == (cand_srchash, base_srchash, tol, cores_mode)
+            and (cfg is None or row.get("cfg") == cfg)
+            and (pinned is None or (row.get("env") or {}).get("pinned_cpu", pinned) == pinned)]
+    if not same:
+        return None
+    row = max(same, key=lambda t: t[:2])[2]
+    return row if row.get("verdict") == "PASS" and not row.get("noisy") else None
 
 
 def check_rounds(args, n_slots):
@@ -1235,7 +1294,9 @@ def cmd_check(args):
         return 0
     efficiency = args.cores == EFFICIENCY
     if args.hook and cand["commit"] != "WORKTREE":
-        row = check_reuse(all_notes(), cand["srchash"], base["srchash"], tol, EFFICIENCY if efficiency else None)
+        pinned = CONFIG["check_cores_efficiency"] if efficiency else (args.cores or CONFIG["check_cores"])
+        row = check_reuse(all_notes(), cand["srchash"], base["srchash"], tol, EFFICIENCY if efficiency else None,
+                          cfg=suite_hash(), pinned=pinned)
         if row:
             print(f"verdict: PASS (same source already checked on {row['cand'][:7]}: {row['est_pct']:+.2f}%)")
             return 0
@@ -1281,7 +1342,8 @@ def cmd_check(args):
                 if not e.handshake():
                     sys.exit(f"{s['rev']} did not complete the UCI handshake")
                 for fen, _ in positions[:3]:
-                    e.search(fen, "go depth 5", 10)
+                    if e.search(fen, "go depth 5", 10) is None and e.error:
+                        sys.exit(f"{s['rev']}: warm-up search failed: {e.error}")
                 es[side, slot] = e
         return es
 
@@ -1328,7 +1390,9 @@ def cmd_check(args):
         for rnd in range(1, max_rounds + 1):
             got = list(ex.map(pair, range(len(cores))))
             if any(g is None for g in got):
-                sys.exit("an engine did not finish the suite within the cap")
+                why = sorted({e.error for es in workers for e in es.values() if getattr(e, "error", None)})
+                sys.exit("an engine did not finish the suite within the cap"
+                         + (f" (or a search did not count): {'; '.join(why)}" if why else ""))
             samples += got
             # CPU time per node: equal to the time-to-depth ratio when the search tree is unchanged, and
             # still a pure speed measure when a search change alters the node count.
@@ -1480,7 +1544,8 @@ def sts_run(binary, positions, nodes, jobs, cpus):
                 except queue.Empty:
                     return
                 if not e.prepare(fen):
-                    raise RuntimeError(f"engine stopped responding at {positions[i]['id']}")
+                    raise RuntimeError(f"engine stopped responding at {positions[i]['id']}"
+                                       + (f": {e.error}" if e.error else ""))
                 e.go(f"go nodes {nodes}")
                 r = e.finish(max(60, nodes / 20_000))
                 if r is None:
