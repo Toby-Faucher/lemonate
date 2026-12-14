@@ -101,10 +101,14 @@ impl Board {
     /// Generate legal moves into a caller-owned buffer (no allocation beyond
     /// the buffer's own capacity). Uses make/unmake on `self` for the
     /// legality test instead of cloning the board. The buffer is first used
-    /// as scratch for pseudo-legal moves, then compacted in place.
+    /// as scratch for pseudo-legal moves, then compacted in place. In check only the evasions
+    /// are generated, see [`Board::generate_evasions_into`].
     pub fn generate_legal_moves_into(&mut self, buf: &mut Vec<Move>) {
-        self.generate_pseudo_legal_moves_into(buf);
         let ctx = self.legality_context();
+        if ctx.test_all && self.generate_evasions_into(buf) {
+            return;
+        }
+        self.generate_pseudo_legal_moves_into(buf);
 
         let mut w = 0;
         if !ctx.test_all && ctx.pinned.is_empty() {
@@ -172,6 +176,149 @@ impl Board {
         false
     }
 
+    /// The legal moves when the side to move is in check, generated directly instead of by
+    /// filtering every pseudo-legal move with a make and unmake each. Returns false, leaving
+    /// `buf` alone, when there is no king in check to evade (no king, or a check the attack
+    /// tables cannot name), and the caller falls back to the general filter.
+    ///
+    /// In the same order as [`Board::generate_legal_moves_into`] always produced them. With
+    /// two checkers only the king can move. With one, any other piece must capture the checker
+    /// or block its ray (the `targets`), and a pinned piece never can; the king moves to
+    /// squares the enemy does not attack once it has left its own.
+    fn generate_evasions_into(&mut self, buf: &mut Vec<Move>) -> bool {
+        let color = self.side_to_move;
+        let enemy_color = color.opposite();
+        let Some(king_sq) = self.piece_bitboards[color as usize][PieceType::King as usize]
+            .into_iter()
+            .next()
+        else {
+            return false;
+        };
+        let checkers = self.checkers_of(king_sq, enemy_color);
+        if checkers.is_empty() {
+            return false;
+        }
+
+        buf.clear();
+        let friendly = self.color_bitboard[color as usize];
+        let enemy = self.color_bitboard[enemy_color as usize];
+
+        if checkers.count_pieces() == 1 {
+            let checker_sq = checkers.first_square().unwrap();
+            let king_bit = Bitboard(1u64 << king_sq.index());
+            let checker_bit = Bitboard(1u64 << checker_sq.index());
+            // The squares between a sliding checker and the king (empty for a knight or pawn,
+            // which cannot be blocked).
+            let between = if ATTACK_TABLE
+                .rook_attacks(king_sq, Bitboard::EMPTY)
+                .is_set(checker_sq)
+            {
+                ATTACK_TABLE.rook_attacks(king_sq, checker_bit)
+                    & ATTACK_TABLE.rook_attacks(checker_sq, king_bit)
+            } else if ATTACK_TABLE
+                .bishop_attacks(king_sq, Bitboard::EMPTY)
+                .is_set(checker_sq)
+            {
+                ATTACK_TABLE.bishop_attacks(king_sq, checker_bit)
+                    & ATTACK_TABLE.bishop_attacks(checker_sq, king_bit)
+            } else {
+                Bitboard::EMPTY
+            };
+            let targets = checkers | between;
+            // The ordinary generators skip squares held by `friendly` and only mark a move as
+            // a capture when `enemy` holds its target: restricting both to `targets` leaves
+            // exactly the moves that capture the checker or block.
+            let friendly_in_targets = friendly | !targets;
+            let enemy_in_targets = enemy & targets;
+            // En passant removes a pawn from a square other than the one it lands on: it
+            // evades when that pawn is the checker, or when it lands on a blocking square.
+            let ep_allowed = self.en_passant_square.is_some_and(|ep| {
+                let captured_rank = if color == Color::White {
+                    ep.rank().wrapping_sub(1)
+                } else {
+                    ep.rank() + 1
+                };
+                targets.is_set(ep)
+                    || captured_rank < 8
+                        && checkers.is_set(Square::from_coords(ep.file(), captured_rank))
+            });
+
+            let movable = !self.pinned_pieces(king_sq);
+            let by_type = self.piece_bitboards[color as usize];
+            for square in by_type[PieceType::Pawn as usize] & movable {
+                self.generate_pawn_moves_in::<true>(
+                    square,
+                    enemy_in_targets,
+                    targets,
+                    ep_allowed,
+                    &mut *buf,
+                );
+            }
+            for square in by_type[PieceType::Knight as usize] & movable {
+                self.generate_knight_moves(square, friendly_in_targets, enemy_in_targets, buf);
+            }
+            for square in by_type[PieceType::Bishop as usize] & movable {
+                self.generate_bishop_moves(square, friendly_in_targets, enemy_in_targets, buf);
+            }
+            for square in by_type[PieceType::Rook as usize] & movable {
+                self.generate_rook_moves(square, friendly_in_targets, enemy_in_targets, buf);
+            }
+            for square in by_type[PieceType::Queen as usize] & movable {
+                self.generate_queen_moves(square, friendly_in_targets, enemy_in_targets, buf);
+            }
+
+            if ep_allowed {
+                // Taking en passant can still uncover a rank or diagonal onto the king.
+                let mut w = 0;
+                for r in 0..buf.len() {
+                    let mv = buf[r];
+                    if mv.move_type != MoveType::EnPassant || self.is_legal_move_fast(mv) {
+                        buf[w] = mv;
+                        w += 1;
+                    }
+                }
+                buf.truncate(w);
+            }
+        }
+
+        // The king, last as in the full list; it cannot castle out of check.
+        let king = Piece {
+            piece_type: PieceType::King,
+            color,
+        };
+        let mut without_king = self.all_pieces;
+        without_king.clear(king_sq);
+        for to in ATTACK_TABLE.king_attacks(king_sq) & !friendly {
+            if self.is_square_attacked_with_occupancy(to, enemy_color, without_king) {
+                continue;
+            }
+            let (move_type, captured) = if enemy.is_set(to) {
+                (MoveType::Capture, self.piece_at(to))
+            } else {
+                (MoveType::Normal, None)
+            };
+            buf.push(Move {
+                from: king_sq,
+                to,
+                move_type,
+                piece: king,
+                captured,
+            });
+        }
+        true
+    }
+
+    /// The enemy pieces of `by_color` that attack `square`.
+    fn checkers_of(&self, square: Square, by_color: Color) -> Bitboard {
+        let enemy = &self.piece_bitboards[by_color as usize];
+        let diagonal = enemy[PieceType::Bishop as usize] | enemy[PieceType::Queen as usize];
+        let straight = enemy[PieceType::Rook as usize] | enemy[PieceType::Queen as usize];
+        (ATTACK_TABLE.pawn_attacks(square, by_color.opposite()) & enemy[PieceType::Pawn as usize])
+            | (ATTACK_TABLE.knight_attacks(square) & enemy[PieceType::Knight as usize])
+            | (ATTACK_TABLE.bishop_attacks(square, self.all_pieces) & diagonal)
+            | (ATTACK_TABLE.rook_attacks(square, self.all_pieces) & straight)
+    }
+
     /// What the legality filter needs to know about the position, computed once per node.
     fn legality_context(&self) -> LegalityContext {
         let color = self.side_to_move;
@@ -190,6 +337,18 @@ impl Board {
             };
         }
 
+        let pinned = self.pinned_pieces(king_sq);
+
+        LegalityContext {
+            test_all: false,
+            pinned,
+        }
+    }
+
+    /// The side to move's pieces that are pinned to its king on `king_sq`.
+    fn pinned_pieces(&self, king_sq: Square) -> Bitboard {
+        let color = self.side_to_move;
+        let enemy = color.opposite();
         // A piece is pinned when it is the only piece between the king and an enemy slider
         // that attacks along that line.
         let e = enemy as usize;
@@ -222,10 +381,7 @@ impl Board {
             }
         }
 
-        LegalityContext {
-            test_all: false,
-            pinned,
-        }
+        pinned
     }
 
     /// Legality of a pseudo-legal move given the per-position `ctx`.
@@ -780,6 +936,21 @@ impl Board {
     }
 
     fn generate_pawn_moves(&self, from: Square, enemy: Bitboard, moves: &mut Vec<Move>) {
+        self.generate_pawn_moves_in::<false>(from, enemy, Bitboard::FULL, true, moves);
+    }
+
+    /// A pawn's pseudo-legal moves. With `RESTRICTED`, a push (single or double) must land on
+    /// `targets` and en passant is generated only if `ep_allowed`; captures are limited by
+    /// the caller through `enemy`. The unrestricted generator compiles to the same code as
+    /// before the restriction existed.
+    fn generate_pawn_moves_in<const RESTRICTED: bool>(
+        &self,
+        from: Square,
+        enemy: Bitboard,
+        targets: Bitboard,
+        ep_allowed: bool,
+        moves: &mut Vec<Move>,
+    ) {
         let color = self.side_to_move;
         let piece = Piece {
             piece_type: PieceType::Pawn,
@@ -833,6 +1004,7 @@ impl Board {
         // En passant capture
         if let Some(ep_square) = self.en_passant_square
             && attacks.is_set(ep_square)
+            && (!RESTRICTED || ep_allowed)
         {
             let captured_pawn = Piece {
                 piece_type: PieceType::Pawn,
@@ -855,8 +1027,9 @@ impl Board {
 
             if !self.all_pieces.is_set(to) {
                 single_empty = true;
-                // Check if this is a promotion
-                if new_rank == promotion_rank {
+                if RESTRICTED && !targets.is_set(to) {
+                    // Neither blocks nor captures the checker: no single push.
+                } else if new_rank == promotion_rank {
                     // Generate all 4 promotion moves
                     for promo_piece in [
                         PieceType::Queen,
@@ -891,7 +1064,9 @@ impl Board {
             let double_push_rank = (rank as i8 + 2 * direction) as u8;
             let double_push_sq = Square::from_coords(file, double_push_rank);
 
-            if !self.all_pieces.is_set(double_push_sq) {
+            if !self.all_pieces.is_set(double_push_sq)
+                && (!RESTRICTED || targets.is_set(double_push_sq))
+            {
                 moves.push(Move {
                     from,
                     to: double_push_sq,
@@ -904,7 +1079,21 @@ impl Board {
     }
 
     /// Check if a square is attacked by a given color
+    #[inline]
     pub fn is_square_attacked(&self, square: Square, by_color: Color) -> bool {
+        self.is_square_attacked_with_occupancy(square, by_color, self.all_pieces)
+    }
+
+    /// [`Board::is_square_attacked`] with the sliders' rays blocked by `occupancy` instead of
+    /// the board's own pieces. A king stepping away from a slider's line is still attacked
+    /// along it, so king-move tests clear the king's own square from the occupancy.
+    #[inline]
+    fn is_square_attacked_with_occupancy(
+        &self,
+        square: Square,
+        by_color: Color,
+        occupancy: Bitboard,
+    ) -> bool {
         // Check for pawn attacks
         let pawn_attacks = ATTACK_TABLE.pawn_attacks(square, by_color.opposite());
         let enemy_pawns = self.piece_bitboards[by_color as usize][PieceType::Pawn as usize];
@@ -924,7 +1113,7 @@ impl Board {
         let enemy_bishops = self.piece_bitboards[by_color as usize][PieceType::Bishop as usize];
         let enemy_queens = self.piece_bitboards[by_color as usize][PieceType::Queen as usize];
         if !(enemy_bishops | enemy_queens).is_empty() {
-            let bishop_attacks = ATTACK_TABLE.bishop_attacks(square, self.all_pieces);
+            let bishop_attacks = ATTACK_TABLE.bishop_attacks(square, occupancy);
             if !(bishop_attacks & (enemy_bishops | enemy_queens)).is_empty() {
                 return true;
             }
@@ -934,7 +1123,7 @@ impl Board {
         // entirely when the enemy has no straight sliders.
         let enemy_rooks = self.piece_bitboards[by_color as usize][PieceType::Rook as usize];
         if !(enemy_rooks | enemy_queens).is_empty() {
-            let rook_attacks = ATTACK_TABLE.rook_attacks(square, self.all_pieces);
+            let rook_attacks = ATTACK_TABLE.rook_attacks(square, occupancy);
             if !(rook_attacks & (enemy_rooks | enemy_queens)).is_empty() {
                 return true;
             }
