@@ -41,8 +41,8 @@ mod transposition;
 pub use history::{ContinuationHistory, HistoryTable, PieceTo};
 pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{
-    MAX_MOVES, MoveOrderer, ScoredMove, ScoredMoves, is_good_capture, order_captures_into, see,
-    take_best,
+    MAX_MOVES, MoveOrderer, SEE_PIECE_VALUES, ScoredMove, ScoredMoves, is_good_capture,
+    order_captures_into, see, take_best,
 };
 pub use smp::{MAX_THREADS, parallel_search};
 pub use time_manager::{
@@ -159,6 +159,12 @@ const NO_EVAL: i32 = i32::MIN;
 
 /// SEE pruning: deepest node at which losing captures are skipped.
 pub const SEE_PRUNE_MAX_DEPTH: i32 = 5;
+
+/// Capture gap pruning: deepest node where a capture that cannot close the gap to alpha is skipped.
+const CAPTURE_GAP_MAX_DEPTH: i32 = 5;
+/// Capture gap pruning: margin on top of the captured piece, `BASE + PER_DEPTH * depth`.
+const CAPTURE_GAP_MARGIN_BASE: i32 = 100;
+const CAPTURE_GAP_MARGIN_PER_DEPTH: i32 = 150;
 
 /// Minimum depth at which aspiration windows are used.
 const ASPIRATION_MIN_DEPTH: u8 = 5;
@@ -1267,6 +1273,30 @@ impl SearchEngine {
                 && depth <= SEE_PRUNE_MAX_DEPTH
                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
                 && see(board, &mv) < -tp!(SEE_PRUNE_MARGIN) * depth
+            {
+                continue;
+            }
+
+            // Capture gap pruning: a small capture in a non-PV node cannot make up a large
+            // deficit. When the static eval plus the captured piece plus a depth-scaled margin
+            // still does not reach alpha, skip the capture (promotions and checking captures are
+            // kept, and so is the first move). A capture the SEE test above already skipped is
+            // not looked at again.
+            if !is_pv
+                && !in_check
+                && is_capture
+                && move_count > 1
+                && depth <= CAPTURE_GAP_MAX_DEPTH
+                && !matches!(mv.move_type, MoveType::Promotion(_))
+                && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
+                && mv.captured.is_some_and(|c| {
+                    static_eval
+                        + SEE_PIECE_VALUES[c.piece_type as usize]
+                        + CAPTURE_GAP_MARGIN_BASE
+                        + CAPTURE_GAP_MARGIN_PER_DEPTH * depth
+                        <= alpha
+                })
+                && !board.gives_check(&mv)
             {
                 continue;
             }
