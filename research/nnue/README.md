@@ -296,3 +296,21 @@ recipe. It was trained on 16 P-core threads in 2600 s (about 1.1-1.6M positions/
 in 3114 games: smaller again (+43, +38, +14), as the trend predicted. Data generation ran at 8.3M
 positions/hour on bawn's 16 P-core threads, 2.4M/hour on its 4 E-cores and 4.8M/hour on the Proxmox batch slot's 8 threads
 (static musl build, chunks pulled to bawn with sha256 checks and deleted from the host as they finished).
+
+## Net 9 variants and the fixed validation file
+
+`val-seed9999-1M.bin` (`research/nnue/make-val.sh`, seed 9999, 10,600 games): 1,018,621 positions, sha256
+`be6131a7397997d548bb9e130368625e9c8e680b57d0b4961afb8a67ab95f67e`. Scores of each net (trainer run from its `.f32` at a
+negligible learning rate; default loss, `--wdl 0.25`), `val` / `val_result`:
+
+| net | val | val_result | SPRT [0, 10] vs main |
+|---|---|---|---|
+| net 8 | 0.008493 | 0.074509 | - |
+| net 9 (8 output buckets) | 0.008220 | 0.074301 | +19.3 ± 13.4, H1 (0112) |
+| net 9 `--avg-last 5` | 0.008220 | 0.074314 | -16.5 ± 16.7, H0 (0117) |
+| net 9 `--init-sparse` | 0.008328 | 0.074207 | -10.6 ± 14.0, H0 (0118) |
+| net 9 `--loss-power 2.4` | 0.008340 | 0.074793 | -7.3 ± 12.6, H0 (0119) |
+| net 9 `--dedupe` | 0.008385 | 0.074271 | -8.0 ± 12.8, H0 (0120) |
+
+`--dedupe` on net 8's 120,944,067 positions removes 10,704,612 (8.85%) that repeat an earlier board; the 2-5 piece
+bucket loses 57%. None of the three trainer flags or the dedupe helped; the output buckets (net 9) did.
