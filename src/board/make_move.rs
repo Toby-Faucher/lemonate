@@ -163,6 +163,15 @@ impl Board {
         // Switch side to move and update hash
         self.side_to_move = color.opposite();
         self.position_hash ^= zobrist_side_to_move_hash();
+
+        // The square set by a double push stays (and stays hashed) only if the capture is
+        // legal, so the position hashes as when reached without the double push.
+        if let Some(ep) = self.en_passant_square
+            && !self.en_passant_is_legal()
+        {
+            self.en_passant_square = None;
+            self.position_hash ^= zobrist_en_passant_hash(Some(ep.file()));
+        }
     }
 
     /// Reverse a move, restoring piece positions (internal use only)
@@ -338,8 +347,9 @@ impl Board {
                     mv.from.rank() - 1
                 };
                 // Only record (and hash) the square when an enemy pawn can actually capture
-                // there. Otherwise the same position reached without the double push would get
-                // a different hash: transpositions miss the TT and repetitions go unseen.
+                // there (and legally: checked once the move is complete). Otherwise the same
+                // position reached without the double push would get a different hash:
+                // transpositions miss the TT and repetitions go unseen.
                 if self.pawn_beside(mv.to, mv.piece.color.opposite()) {
                     self.en_passant_square = Some(Square::from_coords(mv.from.file(), ep_rank));
                     self.position_hash ^= zobrist_en_passant_hash(Some(mv.from.file()));
@@ -529,6 +539,35 @@ mod tests {
         );
         let no_ep = Board::from_fen("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq - 0 3");
         assert_ne!(board.position_hash(), no_ep.unwrap().position_hash());
+    }
+
+    #[test]
+    fn en_passant_that_exposes_the_king_is_not_hashed() {
+        // e5 is pinned to b2 by h8, and after ...c5 a capture b5xc6 would open the fifth rank
+        // between a5 and h5: neither en passant capture is legal, so each position hashes as
+        // when reached without the double push.
+        for (before, push, without) in [
+            (
+                "4k2b/3p4/8/4P3/8/8/1K6/8 b - - 0 1",
+                "d7d5",
+                "4k2b/8/8/3pP3/8/8/1K6/8 w - - 0 2",
+            ),
+            (
+                "7k/2p5/8/KP5r/8/8/8/8 b - - 0 1",
+                "c7c5",
+                "7k/8/8/KPp4r/8/8/8/8 w - - 0 2",
+            ),
+        ] {
+            let board = play(before, &[push]);
+            let without = Board::from_fen(without).unwrap();
+            assert_eq!(board.en_passant_square(), None, "{before} {push}");
+            assert_eq!(
+                board.position_hash(),
+                without.position_hash(),
+                "{before} {push}"
+            );
+            assert_eq!(board.position_hash(), board.hash_from_scratch());
+        }
     }
 
     #[test]
