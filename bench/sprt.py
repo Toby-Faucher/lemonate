@@ -376,8 +376,11 @@ def start(args):
         sys.exit(f"--threads must be between 1 and {FC['concurrency']}")
     if threads > 1 and runner != "bawn":
         sys.exit("--threads needs the bawn runner")
+    # alpha, beta and model are the match's own from here on: a later edit of research/config.toml must not
+    # change what its LLR bounds mean.
     meta = {"name": args.name, "base": base, "cand": cand, "elo0": elo0, "elo1": elo1, "rounds": rounds,
-            "game_cap": cap, "budget": budget, "tc": tc, "runner": runner, "threads": threads}
+            "game_cap": cap, "budget": budget, "tc": tc, "runner": runner, "threads": threads,
+            "alpha": s["alpha"], "beta": s["beta"]}
     if runner == "bawn":
         b_bin, c_bin = build_native(base), build_native(cand)
         meta.update(start_local(args.name, b_bin, c_bin, elo0, elo1, rounds, tc, threads), tool="fastchess",
@@ -406,12 +409,41 @@ def start(args):
 
 
 FC_BLOCK = re.compile(r"^Results of new vs old .*?(?=^-{10,}$|\Z)", re.M | re.S)
+PRINT_ROUND = 0.005  # fastchess prints the LLR and its bounds to two decimals
 
 
-def parse_fastchess(log):
+def sprt_params(meta=None):
+    """alpha, beta and model of a match: the ones it was launched with (kept in its meta), else research/config.toml's."""
+    s, meta = RESEARCH["sprt"], meta or {}
+    return (meta.get("alpha", s["alpha"]), meta.get("beta", s["beta"]), meta.get("model") or FC["model"])
+
+
+def exact_bounds(alpha, beta):
+    """The SPRT's LLR bounds at full precision: ln(beta / (1 - alpha)) and ln((1 - beta) / alpha)."""
+    return math.log(beta / (1 - alpha)), math.log((1 - beta) / alpha)
+
+
+def decide(llr, bounds, printed=False):
+    """(verdict, ambiguous) of an LLR against unrounded `bounds`. `printed`: the LLR is only known as
+    fastchess printed it (two decimals), so it counts only when its whole rounding interval is past a bound;
+    one that straddles a bound is ambiguous (alpha = beta = 0.05: 2.94 may be 2.9418, short of ln 19 = 2.9444)."""
+    lo, hi = bounds
+    err = PRINT_ROUND + 1e-9 if printed else 0
+    if llr - err >= hi:
+        return "H1", False
+    if llr + err <= lo:
+        return "H0", False
+    return None, printed and (llr + err >= hi or llr - err <= lo)
+
+
+def parse_fastchess(log, meta=None):
     """fastchess prints a block every few rounds and one at the end; the last block is the current state.
     The verdict comes from the LLR and its bounds, never from fastchess's closing line: when the game cap
-    is reached without a decision, fastchess 1.8.3 still prints "SPRT ... completed - H1 was accepted"."""
+    is reached without a decision, fastchess 1.8.3 still prints "SPRT ... completed - H1 was accepted".
+    The LLR it prints has two decimals, so when the block's pentanomial counts reproduce it (logistic model)
+    the LLR is recomputed from them at full precision and compared with the unrounded bounds of the
+    match's own alpha and beta (`meta`); otherwise only the printed value is known and a result within its
+    rounding of a bound has no verdict (`llr_ambiguous`)."""
     out = {"games": 0, "w": 0, "l": 0, "d": 0, "elo": None, "llr": None, "verdict": None}
     blocks = FC_BLOCK.findall(log)
     if not blocks:
@@ -431,10 +463,21 @@ def parse_fastchess(log):
     if lr := re.search(r"LLR: ([-\d.]+) \([^)]*\) \(([-\d.]+), ([-\d.]+)\)", b):
         llr, lo, hi = map(float, lr.groups())
         out["llr"], out["llr_bounds"] = llr, [lo, hi]
-        if llr >= hi:
-            out["verdict"] = "H1"
-        elif llr <= lo:
-            out["verdict"] = "H0"
+        alpha, beta, model = sprt_params(meta)
+        bounds = out["llr_bounds_exact"] = list(exact_bounds(alpha, beta))
+        bracket = re.search(r"\[(-?[\d.]+), (-?[\d.]+)\]\s*$", lr.string[lr.start():].splitlines()[0])
+        elos = ((meta["elo0"], meta["elo1"]) if meta and "elo0" in meta and "elo1" in meta
+                else tuple(map(float, bracket.groups())) if bracket else None)
+        exact = None
+        if model == "logistic" and elos and out.get("penta") and sum(out["penta"]):
+            e = penta_stats(out["penta"], *elos, alpha, beta).get("llr")
+            if e is not None and abs(e - llr) <= 2 * PRINT_ROUND + 1e-9:
+                exact = e
+        if exact is not None:
+            out["llr"] = exact
+            out["verdict"], _ = decide(exact, bounds)
+        else:
+            out["verdict"], out["llr_ambiguous"] = decide(llr, bounds, printed=True)
     if t := re.search(r"Total Time: (\d+):(\d\d):(\d\d)", log):
         h, m, sec = map(int, t.groups())
         out["wall_s"] = h * 3600 + m * 60 + sec
@@ -466,7 +509,8 @@ def penta_stats(penta, elo0, elo1, alpha=None, beta=None):
     logs on bawn (1296 of them): LLR within 0.01, Elo and error within 0.06."""
     s = RESEARCH["sprt"]
     alpha, beta = alpha or s["alpha"], beta or s["beta"]
-    out = {"llr_bounds": [round(math.log(beta / (1 - alpha)), 2), round(math.log((1 - beta) / alpha), 2)]}
+    bounds = exact_bounds(alpha, beta)
+    out = {"llr_bounds": [round(b, 2) for b in bounds], "llr_bounds_exact": list(bounds)}
     a = [0, 0.25, 0.5, 0.75, 1]
     n = sum(penta)
     if not n:
@@ -499,12 +543,10 @@ def config_result(rdir, meta):
     except (OSError, ValueError, KeyError, StopIteration, TypeError, AttributeError):
         return None
     out = {"games": w + l + d, "w": w, "l": l, "d": d, "penta": penta, "elo": None, "llr": None, "verdict": None}
-    out.update(penta_stats(penta, meta["elo0"], meta["elo1"]))
-    if out["llr"] is not None:
-        if out["llr"] >= out["llr_bounds"][1]:
-            out["verdict"] = "H1"
-        elif out["llr"] <= out["llr_bounds"][0]:
-            out["verdict"] = "H0"
+    alpha, beta, _ = sprt_params(meta)
+    out.update(penta_stats(penta, meta["elo0"], meta["elo1"], alpha, beta))
+    if out["llr"] is not None:  # full-precision LLR against the unrounded bounds
+        out["verdict"], _ = decide(out["llr"], out["llr_bounds_exact"])
     return out
 
 
@@ -515,7 +557,7 @@ def game_cap(meta):
 
 def parse(log, meta):
     if "Results of new vs old" in log:
-        return parse_fastchess(log)
+        return parse_fastchess(log, meta)
     out = {"games": 0, "w": 0, "l": 0, "d": 0, "elo": None, "llr": None, "verdict": None}
     scores = re.findall(r"Score of new vs old: (\d+) - (\d+) - (\d+)", log)
     if scores:
@@ -620,8 +662,10 @@ def status_many(names, cancelled=False, work=None):
         meta = metas[n]
         head, _, log = chunks.get(n, "").partition("\n")
         res = parse(log, meta)
-        if n in local and (saved := config_result(meta["dir"], meta)) and saved["games"] > res["games"]:
-            # Newer than the log's last block: fastchess saved it when interrupted (pause) or at an autosave.
+        if n in local and (saved := config_result(meta["dir"], meta)) and (
+                saved["games"] > res["games"] or (saved["games"] == res["games"] and res.get("llr_ambiguous"))):
+            # Newer than the log's last block (fastchess saved it when interrupted, at an autosave or when
+            # done), or the same games when the log's printed LLR cannot tell which side of a bound it is on.
             res = saved
         res.update({"name": n, "state": head.strip() or "QUEUED", "runner": meta.get("runner", "chess-test")})
         if walls.get(n) is not None:
@@ -630,6 +674,8 @@ def status_many(names, cancelled=False, work=None):
             budget = meta.get("budget")
             if budget and budget < game_cap(meta) and res["games"] >= budget:
                 res["verdict"], res["stopped_at_budget"] = f"stopped at budget ({budget} games)", True
+            elif res.get("llr_ambiguous"):
+                res["verdict"] = "inconclusive (LLR within rounding of a bound)"
             else:
                 res["verdict"] = "inconclusive (game cap reached)" if res["games"] else "no games played"
         if meta.get("_cancelled") and res["state"] in ("QUEUED", "RUNNING", "PAUSED", "STOPPED"):
@@ -787,6 +833,13 @@ def ancestors():
     return pids
 
 
+def dir_pattern(rdir):
+    """pgrep -f pattern for the processes of the match in `rdir`: its whole absolute directory (so the same
+    match name in another worktree is a different match), regex-escaped, and not a sibling that only starts
+    with it ('m' is not 'm-2' or 'm.old')."""
+    return re.escape(str(rdir)) + "([^A-Za-z0-9._-]|$)"
+
+
 def match_pids(pattern):
     out = sh("pgrep", "-f", pattern).stdout.split()
     return [int(p) for p in out if int(p) not in ancestors()]
@@ -801,7 +854,7 @@ def match_alive(rdir, name):
             return True
     except (OSError, ValueError):
         pass
-    return bool(match_pids(f"sprt/{name}[/ ;]"))
+    return bool(match_pids(dir_pattern(rdir)))
 
 
 def fastchess_pid(rdir, pattern):
@@ -863,7 +916,8 @@ def pause(args):
     res = status_one(args.name)
     if res["state"] not in ("QUEUED", "RUNNING"):
         sys.exit(f"'{args.name}' is {res['state']}; only a queued or running match can be paused")
-    rdir, pattern = Path(meta["dir"]), f"sprt/{args.name}[/ ;]"
+    rdir = Path(meta["dir"])
+    pattern = dir_pattern(rdir)
     # Marked first, so a `wait` polling meanwhile reads PAUSED, not the interrupted run's rc=1 as FAILED.
     meta["paused"] = int(time.time())
     write_meta(meta)
@@ -939,6 +993,23 @@ def resume(args):
           + (f" (budget; SPRT cap {cap})" if budget else "") + "; it queues on the lock")
 
 
+def sync_final_log(meta):
+    """After a batch job is stopped, copy its last log to the match directory: a cancelled match is never
+    synced again, and `record --stopped` reads what is there. The stop is not a finish, so the `finished`
+    file the sync may write for the dead unit is removed again (cancelled, not failed)."""
+    fin = Path(meta["dir"]) / "finished"
+    had = fin.exists()
+    for _ in range(3):
+        if batch.sync(meta) != "unreachable":
+            break
+        time.sleep(2)
+    else:
+        print(f"warning: could not fetch the final log of '{meta['name']}' from {batch.HOST}; "
+              f"the local copy ends where the last status left it", file=sys.stderr)
+    if not had:
+        fin.unlink(missing_ok=True)
+
+
 def cancel(args):
     check_name(args.name)
     meta_path = WORK / f"{args.name}.json"
@@ -946,13 +1017,15 @@ def cancel(args):
         sys.exit(f"no such match: {args.name}")
     # Every process of the match (waiting shell, flock, fastchess or cutechess) carries its directory name.
     meta = json.loads(meta_path.read_text())
-    pattern = f"sprt/{args.name}[/ ;]"
+    # (this match's own directory, not a name: two worktrees can hold a match of the same name)
+    pattern = dir_pattern(meta["dir"])
     if meta.get("runner") == "batch":
         try:
             batch.stop_job(meta["job"])
         except RuntimeError as e:
             sys.exit(f"{e}; '{args.name}' may still be running on {batch.HOST}")
         left = "0"
+        sync_final_log(meta)
     elif meta.get("runner") == "bawn":
         for pid in match_pids(pattern):
             try:
@@ -962,7 +1035,9 @@ def cancel(args):
         time.sleep(1)
         left = str(len(match_pids(pattern)))
     else:
-        r = sh("ssh", HOST, f"pkill -f '{pattern}'; sleep 1; pgrep -f '{pattern}' | wc -l")
+        # `[/]root...`: the remote shell's own command line holds this text and must not match it.
+        q = shlex.quote("[/]" + pattern[1:])
+        r = sh("ssh", HOST, f"pkill -f {q}; sleep 1; pgrep -f {q} | wc -l")
         if r.returncode:
             sys.exit(f"could not reach {HOST} to cancel '{args.name}' ({r.stderr.strip() or r.returncode}); it may still be running")
         left = r.stdout.strip()
@@ -1044,7 +1119,7 @@ def queue_row(res, meta, wt, procs):
     d = Path(meta["dir"])
     state, note = res["state"].lower(), None
     if res["state"] == "RUNNING" and meta.get("runner") != "batch" and not fastchess_alive(d, procs):
-        # status_many also accepts any process that names the match (or its name, in another worktree).
+        # status_many also accepts any process that names the match (before the fix: also one of the same name in another worktree).
         state, note = "stalled", "started, but its pid is not a live fastchess for this directory"
     elif res["state"] == "STOPPED" and meta.get("runner") == "batch":
         state, note = "stalled", "its job is gone from the batch host; cancel it, or record what was played with --stopped"

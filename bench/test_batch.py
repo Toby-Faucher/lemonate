@@ -1,4 +1,5 @@
 """Unit tests for bench/batch.py and the batch runner's hooks in sprt.py (no network, no lab host)."""
+import argparse
 import json
 import tempfile
 import unittest
@@ -99,6 +100,48 @@ class StatusHook(unittest.TestCase):
                     self.assertEqual(sprt.status_many(["m"])[0]["state"], "STOPPED")
                 (d / "finished").write_text("finished=200 rc=0\n")
                 self.assertEqual(sprt.status_many(["m"])[0]["state"], "FINISHED")
+
+
+class CancelSyncsTheFinalLog(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.work = Path(self.t.name)
+        self.d = self.work / "m"
+        self.d.mkdir()
+        (self.d / "started").write_text("started=100\n")
+        (self.d / "log").write_text("Started game 1 of 400\n")
+        self.meta = {"name": "m", "base": "a" * 40, "cand": "b" * 40, "elo0": 0, "elo1": 5, "rounds": 100,
+                     "game_cap": 200, "budget": None, "tc": "10+0.1", "runner": "batch", "tool": "fastchess",
+                     "dir": str(self.d), "job": "sprt-x-m"}
+        (self.work / "m.json").write_text(json.dumps(self.meta))
+
+    def tearDown(self):
+        self.t.cleanup()
+
+    def cancel(self, sync):
+        calls = []
+        with mock.patch.object(sprt, "WORK", self.work), \
+                mock.patch.object(batch, "stop_job", side_effect=lambda j: calls.append("stop")), \
+                mock.patch.object(batch, "sync", side_effect=lambda m: (calls.append("sync"), sync(m))[1]):
+            sprt.cancel(argparse.Namespace(name="m"))
+        return calls
+
+    def test_the_last_log_is_copied_after_the_stop_and_before_it_is_marked_cancelled(self):
+        def sync(meta):
+            self.assertTrue((self.work / "m.json").exists())  # not marked cancelled yet
+            (self.d / "log").write_text("Started game 1 of 400\nResults of new vs old\nGames: 40\n")
+            (self.d / "finished").write_text("finished=300 rc=143\n")  # the stopped unit's exit
+            return "done"
+        self.assertEqual(self.cancel(sync), ["stop", "sync"])
+        self.assertIn("Games: 40", (self.d / "log").read_text())
+        self.assertFalse((self.d / "finished").exists())  # a stop is a cancel, not a failure
+        self.assertTrue((self.work / "m.cancelled").exists())
+        self.assertFalse((self.work / "m.json").exists())
+
+    def test_an_unreachable_host_still_cancels_with_a_warning(self):
+        with mock.patch.object(sprt.time, "sleep"):
+            self.assertEqual(self.cancel(lambda m: "unreachable"), ["stop", "sync", "sync", "sync"])
+        self.assertTrue((self.work / "m.cancelled").exists())
 
 
 if __name__ == "__main__":
