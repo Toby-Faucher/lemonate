@@ -135,6 +135,14 @@ const DEFAULT_MOVES_TO_GO: u32 = 30;
 /// Fraction of remaining time to use as base allocation.
 const TIME_FRACTION: f64 = 0.05;
 
+/// Fraction of the full budget spent on the first move of a game. Opening moves are the ones
+/// where extra search buys least (the position is close to known theory and the evaluation is
+/// flat), and time saved there is available for the middlegame.
+const OPENING_FLOOR: f64 = 0.6;
+
+/// Fullmove number at which the opening ramp ends and the full budget applies.
+const OPENING_RAMP_MOVES: u32 = 12;
+
 /// Maximum fraction of remaining time for hard limit.
 const MAX_TIME_FRACTION: f64 = 0.25;
 
@@ -216,6 +224,9 @@ pub struct SearchLimits {
     pub multipv: usize,
     /// Set for `go ponder`: time limits wait for `ponderhit` (optional).
     pub ponder: Option<Arc<Ponder>>,
+    /// Fullmove number of the position searched (1 at the start of a game). A game-clock search
+    /// spends less in the first moves; `None` means no opening discount (optional).
+    pub fullmove: Option<u32>,
 }
 
 impl SearchLimits {
@@ -234,6 +245,7 @@ impl SearchLimits {
             info_sink: None,
             multipv: 1,
             ponder: None,
+            fullmove: None,
         }
     }
 
@@ -252,6 +264,7 @@ impl SearchLimits {
             info_sink: None,
             multipv: 1,
             ponder: None,
+            fullmove: None,
         }
     }
 
@@ -270,6 +283,7 @@ impl SearchLimits {
             info_sink: None,
             multipv: 1,
             ponder: None,
+            fullmove: None,
         }
     }
 
@@ -292,6 +306,7 @@ impl SearchLimits {
             info_sink: None,
             multipv: 1,
             ponder: None,
+            fullmove: None,
         }
     }
 
@@ -357,6 +372,12 @@ impl SearchLimits {
     /// Search and report the `n` best root moves (at least 1).
     pub fn with_multipv(mut self, n: usize) -> Self {
         self.multipv = n.max(1);
+        self
+    }
+
+    /// Tell a game-clock search which fullmove it is playing (see `fullmove`).
+    pub fn with_fullmove(mut self, fullmove: u32) -> Self {
+        self.fullmove = Some(fullmove);
         self
     }
 
@@ -441,7 +462,8 @@ impl TimeManager {
                 moves_to_go,
             } => {
                 let usable = remaining.saturating_sub(overhead);
-                let (soft, hard) = Self::calculate_time_budget(usable, *increment, *moves_to_go);
+                let (soft, hard) =
+                    Self::calculate_time_budget(usable, *increment, *moves_to_go, limits.fullmove);
                 (soft, hard, true)
             }
             TimeControl::Infinite => {
@@ -693,22 +715,37 @@ impl TimeManager {
         self.nodes_searched
     }
 
+    /// Share of the full per-move budget to spend at `fullmove`: `OPENING_FLOOR` on move 1,
+    /// rising linearly to 1.0 at move `OPENING_RAMP_MOVES + 1`. `None` means no discount.
+    fn opening_scale(fullmove: Option<u32>) -> f64 {
+        let Some(fullmove) = fullmove else {
+            return 1.0;
+        };
+        let done = fullmove.saturating_sub(1).min(OPENING_RAMP_MOVES) as f64;
+        OPENING_FLOOR + (1.0 - OPENING_FLOOR) * done / OPENING_RAMP_MOVES as f64
+    }
+
     /// Calculate time allocation for a game clock.
     ///
-    /// Uses a simple but effective formula:
-    /// - Base time = remaining / moves_to_go
-    /// - Add a fraction of the increment
-    /// - Soft limit = base time * SOFT_LIMIT_FRACTION
-    /// - Hard limit = min(base time, remaining * MAX_TIME_FRACTION)
+    /// - Base time = remaining * TIME_FRACTION + remaining / moves_to_go + 0.9 * increment
+    /// - Budget = base time * opening_scale
+    /// - Hard limit = min(budget, remaining * MAX_TIME_FRACTION)
+    /// - Soft limit = hard limit * SOFT_LIMIT_FRACTION
+    ///
+    /// Without `movestogo` the GUI gives no period, so `DEFAULT_MOVES_TO_GO` is assumed and the
+    /// opening discount applies. With `movestogo` the period is known and the budget is not
+    /// discounted.
     ///
     /// # Arguments
     /// * `remaining` - Time remaining on clock
     /// * `increment` - Time increment per move
     /// * `moves_to_go` - Moves until time control (None for sudden death)
+    /// * `fullmove` - Fullmove number of the position (None: no opening discount)
     fn calculate_time_budget(
         remaining: Duration,
         increment: Duration,
         moves_to_go: Option<u32>,
+        fullmove: Option<u32>,
     ) -> (Duration, Duration) {
         let remaining_ms = remaining.as_millis() as f64;
         let increment_ms = increment.as_millis() as f64;
@@ -717,15 +754,17 @@ impl TimeManager {
         // At least one move: `movestogo 0` must not divide by zero.
         let moves = moves_to_go.unwrap_or(DEFAULT_MOVES_TO_GO).max(1) as f64;
 
-        // Base allocation: remaining time divided by expected moves.
-        let base_time_ms = remaining_ms * TIME_FRACTION + remaining_ms / moves;
-
-        // Add increment (use most of it, save a bit for overhead).
-        let with_increment_ms = base_time_ms + increment_ms * 0.9;
+        // Base allocation: a fixed share of the clock plus the clock divided by expected moves,
+        // plus most of the increment (a bit is saved for overhead).
+        let mut budget_ms =
+            remaining_ms * TIME_FRACTION + remaining_ms / moves + increment_ms * 0.9;
+        if moves_to_go.is_none() {
+            budget_ms *= Self::opening_scale(fullmove);
+        }
 
         // Hard limit: don't use more than MAX_TIME_FRACTION of remaining time.
         let max_time_ms = remaining_ms * MAX_TIME_FRACTION;
-        let hard_limit_ms = with_increment_ms.min(max_time_ms).max(MIN_TIME_MS as f64);
+        let hard_limit_ms = budget_ms.min(max_time_ms).max(MIN_TIME_MS as f64);
 
         // Soft limit: fraction of hard limit.
         let soft_limit_ms = (hard_limit_ms * SOFT_LIMIT_FRACTION).max(MIN_TIME_MS as f64);
@@ -1357,8 +1396,12 @@ mod tests {
         let plain = TimeManager::new(&SearchLimits::game_clock(10_000, 0, None));
         let reserved =
             TimeManager::new(&SearchLimits::game_clock(10_000, 0, None).with_overhead(1_000));
-        let (_, expected_hard) =
-            TimeManager::calculate_time_budget(Duration::from_millis(9_000), Duration::ZERO, None);
+        let (_, expected_hard) = TimeManager::calculate_time_budget(
+            Duration::from_millis(9_000),
+            Duration::ZERO,
+            None,
+            None,
+        );
         assert_eq!(reserved.hard_limit, expected_hard);
         assert!(reserved.hard_limit < plain.hard_limit);
     }
@@ -1367,5 +1410,103 @@ mod tests {
     fn no_overhead_changes_nothing() {
         let tm = TimeManager::new(&SearchLimits::movetime(100));
         assert_eq!(tm.hard_limit, Duration::from_millis(100));
+    }
+
+    /// Soft and hard budget in milliseconds of a sudden-death/increment game at `fullmove`.
+    fn budget_ms(remaining_ms: u64, increment_ms: u64, fullmove: Option<u32>) -> (u64, u64) {
+        let (soft, hard) = TimeManager::calculate_time_budget(
+            Duration::from_millis(remaining_ms),
+            Duration::from_millis(increment_ms),
+            None,
+            fullmove,
+        );
+        (soft.as_millis() as u64, hard.as_millis() as u64)
+    }
+
+    #[test]
+    fn opening_scale_ramps_from_the_floor_to_one() {
+        assert_eq!(TimeManager::opening_scale(None), 1.0);
+        assert!((TimeManager::opening_scale(Some(1)) - OPENING_FLOOR).abs() < 1e-12);
+        // Fullmove 0 (a malformed FEN) is treated like move 1.
+        assert_eq!(
+            TimeManager::opening_scale(Some(0)),
+            TimeManager::opening_scale(Some(1))
+        );
+        assert_eq!(
+            TimeManager::opening_scale(Some(OPENING_RAMP_MOVES + 1)),
+            1.0
+        );
+        assert_eq!(TimeManager::opening_scale(Some(500)), 1.0);
+        let mut previous = 0.0;
+        for fullmove in 1..=OPENING_RAMP_MOVES + 1 {
+            let scale = TimeManager::opening_scale(Some(fullmove));
+            assert!(scale > previous, "move {fullmove}: {scale} <= {previous}");
+            previous = scale;
+        }
+    }
+
+    #[test]
+    fn the_opening_budget_is_smaller_and_grows_to_the_full_one() {
+        let (soft_1, hard_1) = budget_ms(600_000, 5_000, Some(1));
+        let (soft_7, hard_7) = budget_ms(600_000, 5_000, Some(7));
+        let (soft_13, hard_13) = budget_ms(600_000, 5_000, Some(13));
+        let (soft_full, hard_full) = budget_ms(600_000, 5_000, None);
+        assert!(soft_1 < soft_7 && soft_7 < soft_13);
+        assert!(hard_1 < hard_7 && hard_7 < hard_13);
+        assert_eq!((soft_13, hard_13), (soft_full, hard_full));
+        // 10+5: 600 s * 0.05 + 600 s / 30 + 0.9 * 5 s = 54.5 s hard, 32.7 s soft from move 13;
+        // 0.6 of that on move 1 and 0.8 of it on move 7.
+        assert_eq!((soft_full, hard_full), (32_700, 54_500));
+        assert_eq!((soft_1, hard_1), (19_620, 32_700));
+        assert_eq!((soft_7, hard_7), (26_160, 43_600));
+    }
+
+    #[test]
+    fn from_move_thirteen_the_budget_is_the_unramped_one() {
+        for fullmove in [13, 14, 40, 500] {
+            assert_eq!(
+                budget_ms(180_000, 2_000, Some(fullmove)),
+                budget_ms(180_000, 2_000, None)
+            );
+        }
+        // 3+2: 180 s * 0.05 + 180 s / 30 + 0.9 * 2 s = 16.8 s hard.
+        assert_eq!(budget_ms(180_000, 2_000, None), (10_080, 16_800));
+    }
+
+    #[test]
+    fn movestogo_is_not_discounted_in_the_opening() {
+        let at = |fullmove| {
+            TimeManager::calculate_time_budget(
+                Duration::from_millis(60_000),
+                Duration::ZERO,
+                Some(40),
+                fullmove,
+            )
+        };
+        assert_eq!(at(Some(1)), at(None));
+        assert_eq!(at(Some(1)).1, Duration::from_millis(4_500));
+    }
+
+    #[test]
+    fn the_hard_limit_never_exceeds_a_quarter_of_the_clock() {
+        for (remaining, increment) in [(400, 5_000), (1_000, 2_000), (10_000, 5_000)] {
+            for fullmove in [None, Some(1), Some(20)] {
+                let (soft, hard) = budget_ms(remaining, increment, fullmove);
+                assert!(hard <= remaining / 4 + 1, "{remaining}+{increment}: {hard}");
+                assert!(soft <= hard && soft >= MIN_TIME_MS);
+            }
+        }
+    }
+
+    #[test]
+    fn the_uci_fullmove_reaches_the_budget() {
+        let early =
+            TimeManager::new(&SearchLimits::game_clock(600_000, 5_000, None).with_fullmove(1));
+        let late =
+            TimeManager::new(&SearchLimits::game_clock(600_000, 5_000, None).with_fullmove(40));
+        let unknown = TimeManager::new(&SearchLimits::game_clock(600_000, 5_000, None));
+        assert!(early.soft_limit() < late.soft_limit());
+        assert_eq!(late.soft_limit(), unknown.soft_limit());
+        assert_eq!(late.hard_limit(), unknown.hard_limit());
     }
 }

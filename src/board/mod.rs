@@ -128,6 +128,11 @@ impl Board {
         self.halfmove_clock
     }
 
+    /// The fullmove number: 1 at the start, +1 after each Black move.
+    pub fn fullmove_number(&self) -> u16 {
+        self.fullmove_number
+    }
+
     pub fn en_passant_square(&self) -> Option<Square> {
         self.en_passant_square
     }

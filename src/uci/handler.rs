@@ -806,6 +806,7 @@ impl UciEngine {
             SearchLimits::movetime(movetime)
         } else if let Some(time) = remaining {
             SearchLimits::game_clock(time, increment.unwrap_or(0), params.movestogo)
+                .with_fullmove(u32::from(self.board.fullmove_number()))
         } else if let Some(depth) = depth_cap {
             SearchLimits::depth(depth)
         } else {
