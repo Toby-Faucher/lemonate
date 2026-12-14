@@ -834,13 +834,13 @@ mod tests {
         assert_eq!(&bytes[..4], b"LMNN");
         bytes.resize(HEADER_SIZE + 2 * h.payload_words(), 0);
         assert_eq!(NetHeader::parse(&bytes).unwrap().0, h);
-        assert!(Network::from_bytes(&bytes).is_ok());
+        Network::from_bytes(&bytes).unwrap();
     }
 
     #[test]
     fn bad_nets_are_rejected() {
         let good = bucketed_bytes();
-        assert!(Network::from_bytes(&good).is_ok());
+        Network::from_bytes(&good).unwrap();
         let err = |b: &[u8]| Network::from_bytes(b).err().unwrap();
         assert_eq!(err(&good[..good.len() - 2]), NetError::BadSize);
         assert_eq!(err(&good[..10]), NetError::BadSize);

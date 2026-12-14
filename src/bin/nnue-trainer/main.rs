@@ -642,7 +642,7 @@ mod tests {
             (header.hidden as usize, header.buckets as usize),
             (H, BUCKETS)
         );
-        assert!(lemonate::nnue::Network::from_bytes(&bytes).is_ok());
+        lemonate::nnue::Network::from_bytes(&bytes).unwrap();
         // Bucket rows are in order: the last output bias word is bucket BUCKETS - 1's.
         let tail = &bytes[bytes.len() - 2..];
         let expect = (0.01 * (BUCKETS - 1) as f32 * (QA * QB) as f32).round() as i16;
@@ -665,7 +665,11 @@ mod tests {
     fn init_replicates_one_bucket_weights() {
         let old: Vec<f32> = (0..V1_PARAMS).map(|i| (i % 97) as f32 * 0.01).collect();
         let path = write_f32("v1.f32", &old);
-        assert!(load_init(&path, false).is_err());
+        assert!(
+            load_init(&path, false)
+                .unwrap_err()
+                .contains("--replicate-output")
+        );
         let p = load_init(&path, true).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(p.len(), PARAMS);
@@ -681,10 +685,14 @@ mod tests {
         let w: Vec<f32> = (0..PARAMS).map(|i| (i % 89) as f32 * 0.01).collect();
         let path = write_f32("v2.f32", &w);
         assert_eq!(load_init(&path, false).unwrap(), w);
-        assert!(load_init(&path, true).is_err());
+        assert!(
+            load_init(&path, true)
+                .unwrap_err()
+                .contains("drop --replicate-output")
+        );
         std::fs::remove_file(&path).unwrap();
         let bad = write_f32("bad.f32", &w[..100]);
-        assert!(load_init(&bad, false).is_err());
+        assert!(load_init(&bad, false).unwrap_err().contains("100 weights"));
         std::fs::remove_file(&bad).unwrap();
     }
 
