@@ -11,6 +11,13 @@
 //! nnue-trainer --data DIR [--data DIR2] --stats [--limit N]   # positions per output bucket
 //! nnue-trainer ... --init old.f32 --replicate-output --lr 0.0003   # warm start from a one-bucket net
 //! ```
+//!
+//! Optional recipe flags, all off by default (a default run is bit-identical to a trainer
+//! without them):
+//!
+//! - `--avg-last N`: export the average of the float weights after each of the last N epochs.
+//! - `--init-sparse`: first-layer init scaled for the at most 32 active inputs of 768.
+//! - `--loss-power P`: minimise `|sigmoid(out) - target|^P` instead of the squared error.
 
 use lemonate::nnue::data::{ChessBoard, RECORD_SIZE};
 use lemonate::nnue::{
@@ -24,6 +31,7 @@ const H: usize = HIDDEN;
 /// Weights are kept within this bound so the quantised i16 values cannot overflow.
 const CLIP: f32 = 1.98;
 
+#[derive(Debug)]
 struct Config {
     data: Vec<PathBuf>,
     out: PathBuf,
@@ -41,30 +49,49 @@ struct Config {
     init: Option<PathBuf>,
     /// `init` is a one-bucket net: copy its output layer into every bucket.
     replicate_output: bool,
+    /// Export the mean of the weights after each of the last `avg_last` epochs (0: off, export
+    /// the final weights).
+    avg_last: usize,
+    /// Scale the first-layer init for sparse inputs, see [`init`].
+    init_sparse: bool,
+    /// Exponent of the error in the loss; 2 is the squared error.
+    loss_power: f32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            data: Vec::new(),
+            out: PathBuf::new(),
+            epochs: 40,
+            threads: 4,
+            batch: 16384,
+            lr: 0.001,
+            wdl: 0.25,
+            seed: 1,
+            validation: 0.01,
+            limit: usize::MAX,
+            stats: false,
+            init: None,
+            replicate_output: false,
+            avg_last: 0,
+            init_sparse: false,
+            loss_power: 2.0,
+        }
+    }
 }
 
 const USAGE: &str = "usage: nnue-trainer --data DIR [--data DIR ...] --out FILE [--epochs 40] \
 [--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N] \
-[--init FILE.f32 [--replicate-output]]
+[--init FILE.f32 [--replicate-output]] [--avg-last N] [--init-sparse] [--loss-power 2.0]
        nnue-trainer --data DIR [--data DIR ...] --stats [--limit N]";
 
 fn parse_args() -> Result<Config, String> {
-    let mut cfg = Config {
-        data: Vec::new(),
-        out: PathBuf::new(),
-        epochs: 40,
-        threads: 4,
-        batch: 16384,
-        lr: 0.001,
-        wdl: 0.25,
-        seed: 1,
-        validation: 0.01,
-        limit: usize::MAX,
-        stats: false,
-        init: None,
-        replicate_output: false,
-    };
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_from(&std::env::args().skip(1).collect::<Vec<String>>())
+}
+
+fn parse_from(args: &[String]) -> Result<Config, String> {
+    let mut cfg = Config::default();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -74,6 +101,10 @@ fn parse_args() -> Result<Config, String> {
             }
             "--replicate-output" => {
                 cfg.replicate_output = true;
+                continue;
+            }
+            "--init-sparse" => {
+                cfg.init_sparse = true;
                 continue;
             }
             _ => {}
@@ -92,6 +123,8 @@ fn parse_args() -> Result<Config, String> {
             "--validation" => cfg.validation = v.parse().map_err(|_| bad.clone())?,
             "--limit" => cfg.limit = v.parse().map_err(|_| bad.clone())?,
             "--init" => cfg.init = Some(PathBuf::from(v)),
+            "--avg-last" => cfg.avg_last = v.parse().map_err(|_| bad.clone())?,
+            "--loss-power" => cfg.loss_power = v.parse().map_err(|_| bad.clone())?,
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
@@ -104,14 +137,32 @@ fn parse_args() -> Result<Config, String> {
     if cfg.replicate_output && cfg.init.is_none() {
         return Err("--replicate-output needs --init".into());
     }
+    if cfg.avg_last > cfg.epochs {
+        return Err(format!(
+            "--avg-last {} is more than --epochs {}",
+            cfg.avg_last, cfg.epochs
+        ));
+    }
+    if cfg.init_sparse && cfg.init.is_some() {
+        return Err("--init-sparse has no effect with --init (weights come from the file)".into());
+    }
+    if !(cfg.loss_power.is_finite() && cfg.loss_power >= 1.0) {
+        return Err(format!(
+            "--loss-power {} must be a finite number of at least 1",
+            cfg.loss_power
+        ));
+    }
     Ok(cfg)
 }
+
+/// Most pieces on a board, so most active inputs per perspective (out of `INPUTS`).
+const MAX_ACTIVE: usize = 32;
 
 /// One training position's features and target, decoded from its record when used.
 struct Sample {
     /// Feature indices from the side to move's view, then the other side's.
-    stm: [u16; 32],
-    ntm: [u16; 32],
+    stm: [u16; MAX_ACTIVE],
+    ntm: [u16; MAX_ACTIVE],
     len: usize,
     /// Output bucket, from the piece count.
     bucket: usize,
@@ -120,8 +171,8 @@ struct Sample {
 
 fn decode(cb: &ChessBoard, wdl: f32) -> Sample {
     let mut s = Sample {
-        stm: [0; 32],
-        ntm: [0; 32],
+        stm: [0; MAX_ACTIVE],
+        ntm: [0; MAX_ACTIVE],
         len: 0,
         bucket: bucket(cb.occ.count_ones()),
         target: 0.0,
@@ -204,10 +255,22 @@ const PARAMS: usize = OB + BUCKETS;
 /// Parameters of the one-bucket (v1) layout, the `.f32` files of nets 1-8.
 const V1_PARAMS: usize = OW + 2 * H + 1;
 
-fn init(rng: &mut Rng) -> Vec<f32> {
+/// Random starting weights.
+///
+/// The first layer is uniform in `+-a`, so each weight has variance `a^2 / 3`. A dense layer
+/// takes `a = 1/sqrt(fan_in)` (fan in 768) on the assumption that all `fan_in` inputs carry
+/// unit-variance values, which makes a hidden pre-activation (bias zero) have variance
+/// `fan_in * a^2 / 3 = 1/3`. The real inputs are one-hot: at most `MAX_ACTIVE = 32` of the 768
+/// are 1 and the rest 0, so the pre-activation is the sum of only `k <= 32` weights and the
+/// dense init leaves it with variance `k/768 * 1/3`, 24 times too small at `k = 32`.
+/// `sparse` sizes the first layer for `k = MAX_ACTIVE` instead: `a = 1/sqrt(MAX_ACTIVE)`, so
+/// `Var(pre) = MAX_ACTIVE * a^2 / 3 = 1/3`, the value the dense init assumes (a board with
+/// fewer pieces gets proportionally less). The output layer is the same either way.
+fn init(rng: &mut Rng, sparse: bool) -> Vec<f32> {
     let mut p = vec![0f32; PARAMS];
     // Uniform in +-1/sqrt(fan_in), as for a dense layer (fan in 768 and 2H).
-    let a = 1.0 / (INPUTS as f32).sqrt();
+    let fan_in = if sparse { MAX_ACTIVE } else { INPUTS };
+    let a = 1.0 / (fan_in as f32).sqrt();
     for w in &mut p[FW..FB] {
         *w = (rng.uniform() * 2.0 - 1.0) * a;
     }
@@ -297,12 +360,27 @@ fn forward(p: &[f32], s: &Sample, acc: &mut [f32; 2 * H]) -> f32 {
     out
 }
 
-/// Adds this sample's gradient into `g` and returns its loss.
-fn backward(p: &[f32], s: &Sample, g: &mut [f32], acc: &mut [f32; 2 * H]) -> f32 {
+/// The loss `|err|^power` and its derivative with respect to `err`. At `power == 2` these are
+/// exactly `err * err` and `2 * err`, the arithmetic of the squared-error trainer. The
+/// derivative is taken as 0 at `err == 0`, where it is 0 for every `power > 1`.
+fn power_loss(err: f32, power: f32) -> (f32, f32) {
+    if power == 2.0 {
+        (err * err, 2.0 * err)
+    } else if err == 0.0 {
+        (0.0, 0.0)
+    } else {
+        let a = err.abs();
+        (a.powf(power), power * a.powf(power - 1.0) * err.signum())
+    }
+}
+
+/// Adds this sample's gradient into `g` and returns its loss (`|err|^power`).
+fn backward(p: &[f32], s: &Sample, g: &mut [f32], acc: &mut [f32; 2 * H], power: f32) -> f32 {
     let out = forward(p, s, acc);
     let pred = sigmoid(out);
     let err = pred - s.target;
-    let d_out = 2.0 * err * pred * (1.0 - pred);
+    let (loss, d_err) = power_loss(err, power);
+    let d_out = d_err * pred * (1.0 - pred);
     g[OB + s.bucket] += d_out;
     let ow = &p[OW + s.bucket * 2 * H..][..2 * H];
     let g_ow = &mut g[OW + s.bucket * 2 * H..][..2 * H];
@@ -328,13 +406,42 @@ fn backward(p: &[f32], s: &Sample, g: &mut [f32], acc: &mut [f32; 2 * H]) -> f32
         let row = &mut g[FW + f as usize * H..][..H];
         row.iter_mut().zip(d_them).for_each(|(gw, d)| *gw += d);
     }
-    err * err
+    loss
 }
 
-fn loss_only(p: &[f32], s: &Sample) -> f32 {
+fn loss_only(p: &[f32], s: &Sample, power: f32) -> f32 {
     let mut acc = [0f32; 2 * H];
     let e = sigmoid(forward(p, s, &mut acc)) - s.target;
-    e * e
+    power_loss(e, power).0
+}
+
+/// Running mean of weight vectors, summed in f64 so rounding does not depend on the count.
+struct WeightAvg {
+    sum: Vec<f64>,
+    n: usize,
+}
+
+impl WeightAvg {
+    fn new(len: usize) -> Self {
+        WeightAvg {
+            sum: vec![0.0; len],
+            n: 0,
+        }
+    }
+
+    fn add(&mut self, p: &[f32]) {
+        assert_eq!(p.len(), self.sum.len());
+        for (s, &x) in self.sum.iter_mut().zip(p) {
+            *s += f64::from(x);
+        }
+        self.n += 1;
+    }
+
+    /// The mean of everything added so far.
+    fn mean(&self) -> Vec<f32> {
+        let n = self.n.max(1) as f64;
+        self.sum.iter().map(|&s| (s / n) as f32).collect()
+    }
 }
 
 struct Adam {
@@ -461,7 +568,6 @@ fn main() {
     let samples = boards;
     let n_val = ((samples.len() as f64 * cfg.validation) as usize).min(200_000);
     let (val, train) = samples.split_at(n_val);
-    let wdl = cfg.wdl;
     eprintln!(
         "loaded {} positions ({} train, {} validation) in {:.1} s; hidden {H}, {BUCKETS} buckets, {} threads",
         samples.len(),
@@ -475,13 +581,50 @@ fn main() {
         std::process::exit(1);
     }
 
-    let mut p = match &cfg.init {
+    let p = match &cfg.init {
         Some(path) => load_init(path, cfg.replicate_output).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(2);
         }),
-        None => init(&mut rng),
+        None => init(&mut rng, cfg.init_sparse),
     };
+    if cfg.loss_power != 2.0 {
+        eprintln!(
+            "loss |error|^{} (train and val columns use it)",
+            cfg.loss_power
+        );
+    }
+    if cfg.avg_last > 0 {
+        eprintln!(
+            "exporting the mean of the weights after each of the last {} epochs",
+            cfg.avg_last
+        );
+    }
+    run_training(&cfg, train, val, p, &mut rng, |export| {
+        save(&cfg, export, "")
+    });
+    eprintln!(
+        "done in {:.0} s, wrote {}",
+        t0.elapsed().as_secs_f64(),
+        cfg.out.display()
+    );
+}
+
+/// Trains `p` for `cfg.epochs` epochs and returns the weights to export. `on_epoch` gets the
+/// exported weights after every epoch: the current weights, or with `--avg-last N` the mean of
+/// the end-of-epoch weights of the last N epochs seen so far (the epochs before that window
+/// export the current weights as without the flag). The averaging only reads the weights, so it
+/// never changes the training itself.
+fn run_training(
+    cfg: &Config,
+    train: &[ChessBoard],
+    val: &[ChessBoard],
+    mut p: Vec<f32>,
+    rng: &mut Rng,
+    mut on_epoch: impl FnMut(&[f32]),
+) -> Vec<f32> {
+    let wdl = cfg.wdl;
+    let power = cfg.loss_power;
     let mut adam = Adam {
         m: vec![0.0; PARAMS],
         v: vec![0.0; PARAMS],
@@ -490,10 +633,12 @@ fn main() {
     let mut order: Vec<u32> = (0..train.len() as u32).collect();
     let mut grads: Vec<Vec<f32>> = (0..cfg.threads).map(|_| vec![0f32; PARAMS]).collect();
     let mut total = vec![0f32; PARAMS];
+    let mut avg = WeightAvg::new(PARAMS);
+    let mut export = p.clone();
 
     for epoch in 0..cfg.epochs {
         let te = Instant::now();
-        let lr = lr_at(&cfg, epoch);
+        let lr = lr_at(cfg, epoch);
         rng.shuffle(&mut order);
         let mut train_loss = 0f64;
         for batch in order.chunks(cfg.batch) {
@@ -510,7 +655,7 @@ fn main() {
                             let mut l = 0f64;
                             for &i in part {
                                 let smp = decode(&train[i as usize], wdl);
-                                l += f64::from(backward(params, &smp, g, &mut acc));
+                                l += f64::from(backward(params, &smp, g, &mut acc, power));
                             }
                             l
                         })
@@ -528,29 +673,39 @@ fn main() {
             total.iter_mut().for_each(|t| *t *= scale);
             adam.step(&mut p, &total, lr);
         }
-        let val_loss = if val.is_empty() {
-            f64::NAN
-        } else {
-            val.iter()
-                .map(|b| f64::from(loss_only(&p, &decode(b, wdl))))
-                .sum::<f64>()
-                / val.len() as f64
+        let val_loss = |w: &[f32]| {
+            if val.is_empty() {
+                f64::NAN
+            } else {
+                val.iter()
+                    .map(|b| f64::from(loss_only(w, &decode(b, wdl), power)))
+                    .sum::<f64>()
+                    / val.len() as f64
+            }
         };
+        let val_now = val_loss(&p);
         let secs = te.elapsed().as_secs_f64();
         eprintln!(
-            "epoch {:>3}/{} lr {lr:.6} train {:.6} val {val_loss:.6} {secs:.1} s ({:.0} pos/s)",
+            "epoch {:>3}/{} lr {lr:.6} train {:.6} val {val_now:.6} {secs:.1} s ({:.0} pos/s)",
             epoch + 1,
             cfg.epochs,
             train_loss / train.len() as f64,
             train.len() as f64 / secs
         );
-        save(&cfg, &p, "");
+        if cfg.avg_last > 0 && epoch + cfg.avg_last >= cfg.epochs {
+            avg.add(&p);
+            export = avg.mean();
+            eprintln!(
+                "          mean of the last {} epoch(s): val {:.6}",
+                avg.n,
+                val_loss(&export)
+            );
+        } else {
+            export.copy_from_slice(&p);
+        }
+        on_epoch(&export);
     }
-    eprintln!(
-        "done in {:.0} s, wrote {}",
-        t0.elapsed().as_secs_f64(),
-        cfg.out.display()
-    );
+    export
 }
 
 #[cfg(test)]
@@ -558,11 +713,11 @@ mod tests {
     use super::*;
     use lemonate::Board;
 
-    /// The analytic gradient matches a central finite difference in every parameter block.
-    #[test]
-    fn gradient_matches_finite_difference() {
+    /// The analytic gradient of the loss `|err|^power` matches a central finite difference in
+    /// every parameter block.
+    fn check_gradient(power: f32) {
         let mut rng = Rng(42);
-        let mut p = init(&mut rng);
+        let mut p = init(&mut rng, false);
         // Larger feature weights so many hidden units sit inside SCReLU's (0, 1) range.
         p[FB..OW]
             .iter_mut()
@@ -573,7 +728,11 @@ mod tests {
         let s = decode(&ChessBoard::from_board(&board, 85, 2), 0.25);
         let mut g = vec![0f32; PARAMS];
         let mut acc = [0f32; 2 * H];
-        backward(&p, &s, &mut g, &mut acc);
+        let loss = backward(&p, &s, &mut g, &mut acc, power);
+        assert_eq!(loss, loss_only(&p, &s, power));
+        // A miss far from zero, where the power loss differs most from the squared error.
+        let miss = sigmoid(forward(&p, &s, &mut acc)) - s.target;
+        assert!(miss.abs() > 0.05, "miss {miss}");
 
         let checks = [
             FW + s.stm[3] as usize * H + 7,
@@ -591,9 +750,9 @@ mod tests {
             let eps = 1e-3f32;
             let mut q = p.clone();
             q[i] += eps;
-            let up = loss_only(&q, &s);
+            let up = loss_only(&q, &s, power);
             q[i] -= 2.0 * eps;
-            let down = loss_only(&q, &s);
+            let down = loss_only(&q, &s, power);
             let numeric = (up - down) / (2.0 * eps);
             let tol = 1e-4 + 0.05 * numeric.abs().max(g[i].abs());
             assert!(
@@ -604,12 +763,241 @@ mod tests {
         }
     }
 
+    #[test]
+    fn gradient_matches_finite_difference() {
+        check_gradient(2.0);
+    }
+
+    /// Powers on both sides of 2, including 1 (absolute error) and a large one.
+    #[test]
+    fn power_loss_gradient_matches_finite_difference() {
+        for power in [1.0, 1.5, 2.4, 3.0] {
+            check_gradient(power);
+        }
+    }
+
+    /// `power_loss` is `|e|^P` with derivative `P |e|^(P-1) sign(e)`, and at P = 2 exactly the
+    /// squared error's `e * e` and `2 e` (the default path must not change a bit).
+    #[test]
+    fn power_loss_values() {
+        for e in [-0.9f32, -0.3, -1e-3, 0.0, 0.02, 0.5, 1.0] {
+            assert_eq!(power_loss(e, 2.0), (e * e, 2.0 * e));
+        }
+        let (l, d) = power_loss(-0.5, 2.4);
+        assert!((l - 0.5f32.powf(2.4)).abs() < 1e-7, "{l}");
+        assert!((d + 2.4 * 0.5f32.powf(1.4)).abs() < 1e-6, "{d}");
+        assert_eq!(power_loss(0.0, 2.4), (0.0, 0.0));
+        // A larger power weighs a large miss more and a small one less than the squared error.
+        assert!(power_loss(0.9, 2.4).0 / power_loss(0.9, 2.0).0 > 0.9f32.powf(0.4) - 1e-6);
+        assert!(power_loss(0.1, 2.4).0 < power_loss(0.1, 2.0).0);
+    }
+
+    /// Mean of known weight vectors, in any count.
+    #[test]
+    fn weight_average_is_the_mean() {
+        let mut avg = WeightAvg::new(3);
+        avg.add(&[1.0, -2.0, 0.5]);
+        assert_eq!(avg.mean(), [1.0, -2.0, 0.5]);
+        avg.add(&[3.0, 2.0, 0.25]);
+        assert_eq!(avg.mean(), [2.0, 0.0, 0.375]);
+        avg.add(&[2.0, 6.0, 0.0]);
+        assert_eq!(avg.mean(), [2.0, 2.0, 0.25]);
+        // f64 accumulation: many small steps do not drift.
+        let mut many = WeightAvg::new(1);
+        for _ in 0..1000 {
+            many.add(&[0.1]);
+        }
+        assert_eq!(many.mean(), [0.1]);
+    }
+
+    /// Hidden pre-activations (feature bias zero) of boards with 32 pieces: the variance of the
+    /// sum of the active weights.
+    fn pre_activation_variance(p: &[f32], fens: &[&str]) -> f64 {
+        let (mut sum, mut sum2, mut n) = (0f64, 0f64, 0f64);
+        for fen in fens {
+            let board = Board::from_fen(fen).unwrap();
+            let s = decode(&ChessBoard::from_board(&board, 0, 1), 0.25);
+            assert_eq!(s.len, MAX_ACTIVE, "{fen}");
+            let mut acc = [0f32; 2 * H];
+            forward(p, &s, &mut acc);
+            for &x in &acc {
+                sum += f64::from(x);
+                sum2 += f64::from(x) * f64::from(x);
+                n += 1.0;
+            }
+        }
+        let mean = sum / n;
+        sum2 / n - mean * mean
+    }
+
+    const FULL_BOARDS: [&str; 3] = [
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 2",
+        "rnbqkb1r/pp2pppp/3p1n2/2p5/4P3/2N2N2/PPPP1PPP/R1BQKB1R w KQkq - 0 4",
+    ];
+
+    /// With 32 of 768 inputs active the sparse init gives the hidden pre-activations the
+    /// variance 1/3 that a dense init assumes of its inputs; the dense init gives 1/24 of it.
+    #[test]
+    fn sparse_init_matches_dense_variance() {
+        let sparse = init(&mut Rng(9), true);
+        let dense = init(&mut Rng(9), false);
+        let v_sparse = pre_activation_variance(&sparse, &FULL_BOARDS);
+        let v_dense = pre_activation_variance(&dense, &FULL_BOARDS);
+        // 3 boards x 2 perspectives x 256 units, but the two perspectives of a board share
+        // weights only through the board, so allow sampling error of about 10%.
+        assert!((v_sparse - 1.0 / 3.0).abs() < 0.04, "sparse {v_sparse}");
+        assert!(
+            (v_dense - 1.0 / 3.0 / 24.0).abs() < 0.04 / 24.0,
+            "dense {v_dense}"
+        );
+        // The weights themselves: uniform in +-1/sqrt(32), the output layer untouched.
+        let a = 1.0 / (MAX_ACTIVE as f32).sqrt();
+        let max = sparse[FW..FB].iter().fold(0f32, |m, w| m.max(w.abs()));
+        assert!(max <= a && max > 0.99 * a, "max {max} of {a}");
+        assert_eq!(sparse[OW..], dense[OW..]);
+        assert_eq!(sparse[FB..OW], dense[FB..OW]);
+        // The same draws, scaled: the sparse weight is the dense one times sqrt(768/32).
+        let ratio = sparse[FW + 5] / dense[FW + 5];
+        assert!(
+            (ratio - (INPUTS as f32 / MAX_ACTIVE as f32).sqrt()).abs() < 1e-4,
+            "{ratio}"
+        );
+    }
+
+    /// Small deterministic data set from a few positions with varied scores and results.
+    fn tiny_data() -> Vec<ChessBoard> {
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R b KQkq - 0 1",
+            "r3k2r/pp2p1pp/8/8/8/8/PPP2PP1/RN1QK1NR b - - 0 1",
+            "4k3/8/8/8/8/8/PP6/3RK1NR w - - 0 1",
+            "rnbqk1nr/pp2p1pp/8/8/8/8/PPP2PPP/RNBQKBNR b - - 0 1",
+        ];
+        let mut out = Vec::new();
+        for k in 0..16 {
+            for (i, fen) in fens.iter().enumerate() {
+                let board = Board::from_fen(fen).unwrap();
+                let score = ((k * 37 + i * 91) % 600) as i16 - 300;
+                out.push(ChessBoard::from_board(&board, score, ((k + i) % 3) as u8));
+            }
+        }
+        out
+    }
+
+    fn tiny_config(epochs: usize, avg_last: usize) -> Config {
+        Config {
+            epochs,
+            threads: 2,
+            batch: 20,
+            avg_last,
+            ..Config::default()
+        }
+    }
+
+    /// Weights after every epoch, as exported and as trained.
+    fn run_tiny(cfg: &Config) -> (Vec<Vec<f32>>, Vec<f32>) {
+        let data = tiny_data();
+        let (val, train) = data.split_at(8);
+        let mut rng = Rng(77);
+        let p = init(&mut rng, false);
+        let mut exported = Vec::new();
+        let last = run_training(cfg, train, val, p, &mut rng, |w| exported.push(w.to_vec()));
+        (exported, last)
+    }
+
+    /// `--avg-last N` leaves the training itself alone: the weights up to the window are the
+    /// plain ones, and the export is the mean of the last N end-of-epoch weights.
+    #[test]
+    fn avg_last_exports_the_mean_of_the_last_epochs() {
+        let (plain, plain_last) = run_tiny(&tiny_config(4, 0));
+        let (avg, avg_last) = run_tiny(&tiny_config(4, 3));
+        assert_eq!(plain.len(), 4);
+        assert_eq!(avg.len(), 4);
+        // Epoch 0 is before the window of epochs 1..=3.
+        assert_eq!(avg[0], plain[0]);
+        // With one epoch in the window the mean is that epoch's weights.
+        assert_eq!(avg[1], plain[1]);
+        // The window mean of epochs 1 and 2, then 1, 2 and 3 (the training is the same).
+        let mean = |ws: &[&Vec<f32>]| -> Vec<f32> {
+            (0..PARAMS)
+                .map(|i| (ws.iter().map(|w| f64::from(w[i])).sum::<f64>() / ws.len() as f64) as f32)
+                .collect()
+        };
+        assert_eq!(avg[2], mean(&[&plain[1], &plain[2]]));
+        assert_eq!(avg[3], mean(&[&plain[1], &plain[2], &plain[3]]));
+        assert_eq!(avg_last, avg[3]);
+        assert_eq!(plain_last, plain[3]);
+        assert_ne!(
+            avg_last, plain_last,
+            "the average should differ from the last epoch"
+        );
+        // Averages stay inside the weight clip.
+        assert!(avg_last.iter().all(|w| w.abs() <= CLIP));
+    }
+
+    /// `--avg-last 1` and `--avg-last 0` export the same weights.
+    #[test]
+    fn avg_last_one_is_the_final_weights() {
+        assert_eq!(
+            run_tiny(&tiny_config(3, 1)).1,
+            run_tiny(&tiny_config(3, 0)).1
+        );
+    }
+
+    /// The new options are validated at the command line.
+    #[test]
+    fn new_flags_default_off_and_are_validated() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["--data", "d", "--out", "o", "--epochs", "5"];
+            args.extend_from_slice(extra);
+            parse_from(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        let off = parse(&[]).unwrap();
+        assert_eq!(
+            (off.avg_last, off.init_sparse, off.loss_power),
+            (0, false, 2.0)
+        );
+        let on = parse(&["--avg-last", "3", "--init-sparse", "--loss-power", "2.4"]).unwrap();
+        assert_eq!((on.avg_last, on.init_sparse, on.loss_power), (3, true, 2.4));
+        assert!(
+            parse(&["--avg-last", "6"])
+                .unwrap_err()
+                .contains("more than --epochs 5")
+        );
+        assert!(
+            parse(&["--avg-last", "x"])
+                .unwrap_err()
+                .contains("bad value")
+        );
+        assert!(
+            parse(&["--loss-power", "0.5"])
+                .unwrap_err()
+                .contains("at least 1")
+        );
+        assert!(
+            parse(&["--loss-power", "NaN"])
+                .unwrap_err()
+                .contains("at least 1")
+        );
+        assert!(
+            parse(&["--loss-power", "inf"])
+                .unwrap_err()
+                .contains("at least 1")
+        );
+        assert!(
+            parse(&["--init", "w.f32", "--init-sparse"])
+                .unwrap_err()
+                .contains("no effect with --init")
+        );
+    }
+
     /// The quantised file has the size and layout the engine expects.
     /// Only the position's own bucket receives output-layer gradient.
     #[test]
     fn other_buckets_get_no_gradient() {
         let mut rng = Rng(5);
-        let mut p = init(&mut rng);
+        let mut p = init(&mut rng, false);
         p[FB..OW]
             .iter_mut()
             .for_each(|b| *b = 0.3 + 0.4 * rng.uniform());
@@ -618,7 +1006,7 @@ mod tests {
         assert_eq!(s.bucket, bucket(board.all_pieces().count_pieces()));
         assert_eq!(s.bucket, 4);
         let mut g = vec![0f32; PARAMS];
-        backward(&p, &s, &mut g, &mut [0f32; 2 * H]);
+        backward(&p, &s, &mut g, &mut [0f32; 2 * H], 2.0);
         for b in 0..BUCKETS {
             let row = &g[OW + b * 2 * H..][..2 * H];
             let active = row.iter().any(|&x| x != 0.0) && g[OB + b] != 0.0;
@@ -646,7 +1034,7 @@ mod tests {
     /// engine's bucket rows are the trainer's.
     #[test]
     fn quantised_net_loads() {
-        let mut p = init(&mut Rng(7));
+        let mut p = init(&mut Rng(7), false);
         // Distinct rows per bucket.
         for b in 0..BUCKETS {
             p[OB + b] = 0.01 * b as f32;
@@ -721,7 +1109,7 @@ mod tests {
     #[test]
     fn engine_matches_trainer_in_every_bucket() {
         let mut rng = Rng(11);
-        let mut p = init(&mut rng);
+        let mut p = init(&mut rng, false);
         p[FB..OW]
             .iter_mut()
             .for_each(|b| *b = 0.3 + 0.4 * rng.uniform());

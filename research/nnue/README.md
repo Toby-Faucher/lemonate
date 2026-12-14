@@ -132,6 +132,26 @@ zero-padded; bigger ones, other quantisation and unknown versions are rejected.
 `nnue-trainer --stats` prints the positions per bucket; `--init FILE.f32 [--replicate-output]`
 starts from saved float weights (an old one-bucket `.f32` needs `--replicate-output`).
 
+**Recipe flags (untested for strength).** Three options, all off by default; a default run is
+bit-identical to the trainer without them (`tests/nnue_trainer.rs` pins the output hashes of the
+trainer before they existed). Each needs a training run on net 8's data and an SPRT against the
+same recipe without the flag before it is used for a net.
+
+- `--avg-last N`: after each of the last N epochs the trainer adds the float weights to a
+  running mean and exports the mean (the `.nnue` and the `.f32`). Training itself is unchanged.
+  Averaging happens before quantisation. `N <= --epochs`; `--avg-last 1` is the default run.
+- `--init-sparse`: first-layer init for sparse inputs. At most 32 of the 768 inputs are 1, so a
+  hidden pre-activation sums at most 32 weights. The dense init, uniform in `+-1/sqrt(768)`,
+  assumes 768 unit-variance inputs and gives `Var(pre) = 768 * a^2 / 3 = 1/3`; with 32 active
+  inputs it gives `32/768 * 1/3`, 24 times less. The flag uses `a = 1/sqrt(32)`, so
+  `Var(pre) = 32 * a^2 / 3 = 1/3` for a full board (fewer pieces give proportionally less).
+  Not allowed with `--init`.
+- `--loss-power P`: the loss is `|sigmoid(out) - target|^P` instead of the squared error (`P = 2`,
+  the default), with gradient `P * |err|^(P-1) * sign(err)`; `P >= 1`. `P = 2.4` weighs large
+  misses more. The train and val columns of the log are this loss, so they are not comparable
+  across different `P`. Adam's step size does not depend on the gradient's scale, so the learning
+  rate needs no rescaling.
+
 **Inference** (`src/nnue/mod.rs`): the net is embedded with `include_bytes!` from
 `nets/lemonate-1.nnue` (394,754 bytes while it is a headerless v1 net; a unit test checks that it loads). The search keeps a
 stack of accumulators (`NnueStack`): making a move only records it, and evaluating brings the
