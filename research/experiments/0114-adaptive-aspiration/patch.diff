@@ -1,0 +1,190 @@
+diff --git a/src/search/aspiration.rs b/src/search/aspiration.rs
+new file mode 100644
+index 0000000..fd581f3
+--- /dev/null
++++ b/src/search/aspiration.rs
+@@ -0,0 +1,109 @@
++//! Adaptive aspiration half-width for the primary line.
++//!
++//! The window opens around the previous iteration's score. How wide it should be depends on how
++//! much that score has been moving: after steady iterations a narrow window rarely fails, while
++//! a score that swings needs room. The width follows the larger of the last two absolute score
++//! changes between completed, non-mate iterations.
++
++use super::params::tp;
++
++/// Score changes between the latest completed iterations of one search.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct ScoreTrend {
++    /// Score of the last completed non-mate iteration.
++    last: Option<i32>,
++    /// Absolute changes between consecutive such scores, newest first.
++    changes: [Option<i32>; 2],
++}
++
++impl ScoreTrend {
++    /// Record the score of a completed iteration. A mate score ends the trend: the scores
++    /// around it are not comparable, so the next window starts from the default again.
++    pub fn record(&mut self, score: i32, is_mate: bool) {
++        if is_mate {
++            *self = Self::default();
++            return;
++        }
++        if let Some(last) = self.last {
++            self.changes = [Some((score - last).abs()), self.changes[0]];
++        }
++        self.last = Some(score);
++    }
++
++    /// Half-width of the first window: the default without a change on record, else
++    /// `ASPIRATION_WINDOW / 2 + the larger recent change`, kept in
++    /// `[ASPIRATION_MIN, ASPIRATION_MAX]`.
++    pub fn half_width(&self) -> i32 {
++        match self.changes.into_iter().flatten().max() {
++            None => tp!(ASPIRATION_WINDOW),
++            Some(change) => (tp!(ASPIRATION_WINDOW) / 2 + change)
++                .clamp(tp!(ASPIRATION_MIN), tp!(ASPIRATION_MAX)),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn trend(scores: &[i32]) -> ScoreTrend {
++        let mut t = ScoreTrend::default();
++        for &s in scores {
++            t.record(s, false);
++        }
++        t
++    }
++
++    #[test]
++    fn no_history_uses_the_default_window() {
++        assert_eq!(ScoreTrend::default().half_width(), tp!(ASPIRATION_WINDOW));
++        // One score is not a change yet.
++        assert_eq!(trend(&[30]).half_width(), tp!(ASPIRATION_WINDOW));
++    }
++
++    #[test]
++    fn a_stable_score_narrows_to_the_minimum() {
++        assert_eq!(
++            trend(&[20, 20, 21]).half_width(),
++            tp!(ASPIRATION_WINDOW) / 2 + 1
++        );
++        assert_eq!(
++            trend(&[20, 20, 20]).half_width(),
++            tp!(ASPIRATION_WINDOW) / 2
++        );
++        assert_eq!(trend(&[20, 20, 20]).half_width(), tp!(ASPIRATION_MIN));
++    }
++
++    #[test]
++    fn a_volatile_score_widens_up_to_the_maximum() {
++        assert_eq!(
++            trend(&[0, 30]).half_width(),
++            tp!(ASPIRATION_WINDOW) / 2 + 30
++        );
++        // The larger of the last two changes counts, not the latest alone.
++        assert_eq!(
++            trend(&[0, 40, 42]).half_width(),
++            tp!(ASPIRATION_WINDOW) / 2 + 40
++        );
++        // An older swing drops out after two more iterations.
++        assert_eq!(
++            trend(&[0, 40, 42, 43]).half_width(),
++            tp!(ASPIRATION_WINDOW) / 2 + 2
++        );
++        assert_eq!(trend(&[0, 500]).half_width(), tp!(ASPIRATION_MAX));
++        assert_eq!(trend(&[0, -500]).half_width(), tp!(ASPIRATION_MAX));
++    }
++
++    #[test]
++    fn a_mate_score_resets_the_trend() {
++        let mut t = trend(&[0, 400]);
++        assert_eq!(t.half_width(), tp!(ASPIRATION_MAX));
++        t.record(99_990, true);
++        assert_eq!(t.half_width(), tp!(ASPIRATION_WINDOW));
++        // The first score after the mate is a fresh start, not a change from the mate.
++        t.record(10, false);
++        assert_eq!(t.half_width(), tp!(ASPIRATION_WINDOW));
++        t.record(15, false);
++        assert_eq!(t.half_width(), tp!(ASPIRATION_WINDOW) / 2 + 5);
++    }
++}
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 79f6798..22476de 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -26,6 +26,7 @@
+ //! └── TimeManager               - Time allocation and termination
+ //! ```
+ 
++mod aspiration;
+ mod correction;
+ mod eval_scale;
+ mod fixed_list;
+@@ -566,6 +567,8 @@ impl SearchEngine {
+ 
+         // Best-move stability and score trend, for scaling the soft time limit.
+         let mut stable_iters = 0u32;
++        // Score changes of the completed iterations, for the width of the aspiration window.
++        let mut trend = aspiration::ScoreTrend::default();
+ 
+         for depth in start_depth..=max_depth {
+             // Check if we should stop before starting new iteration.
+@@ -585,7 +588,7 @@ impl SearchEngine {
+                 && result.depth > 0
+                 && !is_mate_score(result.score)
+             {
+-                self.aspiration_search(&mut board, depth, result.score)
++                self.aspiration_search(&mut board, depth, result.score, trend.half_width())
+             } else {
+                 // Full window search.
+                 let score = self.negamax(&mut board, depth as i32, -INFINITY, INFINITY, 0, None);
+@@ -619,6 +622,8 @@ impl SearchEngine {
+                 stable_iters = 1;
+             }
+ 
++            trend.record(score, is_mate_score(score));
++
+             // Update result with this iteration's findings.
+             result.score = score;
+             result.depth = depth;
+@@ -726,7 +731,7 @@ impl SearchEngine {
+             self.pv_len = [0; PV_SIZE];
+             let (score, mv) = match previous_score {
+                 Some(s) if depth >= ASPIRATION_MIN_DEPTH && !is_mate_score(s) => {
+-                    self.aspiration_search(board, depth, s)
++                    self.aspiration_search(board, depth, s, tp!(ASPIRATION_WINDOW))
+                 }
+                 _ => {
+                     let score = self.negamax(board, depth as i32, -INFINITY, INFINITY, 0, None);
+@@ -788,8 +793,9 @@ impl SearchEngine {
+         board: &mut Board,
+         depth: u8,
+         previous_score: i32,
++        half_width: i32,
+     ) -> (i32, Option<Move>) {
+-        let mut delta = tp!(ASPIRATION_WINDOW);
++        let mut delta = half_width;
+         let mut alpha = (previous_score - delta).max(-INFINITY);
+         let mut beta = (previous_score + delta).min(INFINITY);
+ 
+diff --git a/src/search/params.rs b/src/search/params.rs
+index 218b00f..900e141 100644
+--- a/src/search/params.rs
++++ b/src/search/params.rs
+@@ -92,6 +92,11 @@ tunables! {
+     SEE_PRUNE_MARGIN = 71, 30, 150, 6.0;
+     /// Aspiration window: initial half-width in centipawns.
+     ASPIRATION_WINDOW = 46, 10, 120, 4.0;
++    /// Adaptive aspiration: smallest first half-width (the first window is
++    /// `ASPIRATION_WINDOW / 2` plus the larger of the last two score changes).
++    ASPIRATION_MIN = 23, 8, 60, 3.0;
++    /// Adaptive aspiration: largest first half-width.
++    ASPIRATION_MAX = 92, 40, 200, 8.0;
+     /// ProbCut: how far above beta the reduced capture search must score to cut.
+     PROBCUT_MARGIN = 211, 100, 350, 12.0;
+     /// Singular extensions: verification beta is `hash score - margin * depth / 16`.
