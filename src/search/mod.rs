@@ -42,7 +42,7 @@ pub use history::{ContinuationHistory, HistoryTable, PieceTo};
 pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{
     MAX_MOVES, MoveOrderer, ScoredMove, ScoredMoves, is_good_capture, order_captures_into, see,
-    take_best,
+    see_quiet, take_best,
 };
 pub use smp::{MAX_THREADS, parallel_search};
 pub use time_manager::{
@@ -159,6 +159,10 @@ const NO_EVAL: i32 = i32::MIN;
 
 /// SEE pruning: deepest node at which losing captures are skipped.
 pub const SEE_PRUNE_MAX_DEPTH: i32 = 5;
+
+/// Quiet SEE pruning: deepest reduced depth at which it applies, and the margin per depth squared.
+const QUIET_SEE_MAX_DEPTH: i32 = 6;
+const QUIET_SEE_MARGIN: i32 = 25;
 
 /// Minimum depth at which aspiration windows are used.
 const ASPIRATION_MIN_DEPTH: u8 = 5;
@@ -1320,6 +1324,21 @@ impl SearchEngine {
                 // The bound is <= alpha, so the node still fails low. LMP and SEE pruning
                 // assume no score bound, so they fold nothing.
                 pruned_bound = pruned_bound.max(static_eval + self.futility_margin(lmr_depth));
+                continue;
+            }
+
+            // Quiet SEE pruning: a late quiet move onto a square where it is simply lost is
+            // skipped at shallow reduced depth, with a margin that grows with depth squared.
+            if !is_pv
+                && !in_check
+                && !is_tactical
+                && move_count > 1
+                && lmr_depth <= QUIET_SEE_MAX_DEPTH
+                && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
+                && !matches!(mv.move_type, MoveType::Castle)
+                && see_quiet(board, &mv) < -QUIET_SEE_MARGIN * lmr_depth * lmr_depth
+                && !gives_check.unwrap_or_else(|| board.gives_check(&mv))
+            {
                 continue;
             }
 

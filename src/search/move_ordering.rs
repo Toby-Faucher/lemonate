@@ -351,11 +351,20 @@ fn get_least_valuable_attacker(
 /// The material balance after all recaptures (positive = winning).
 pub fn see(board: &Board, mv: &Move) -> i32 {
     // Non-captures always have SEE of 0.
-    let captured = match mv.captured {
-        Some(c) => c,
-        None => return 0,
-    };
+    match mv.captured {
+        Some(c) => see_from(board, mv, SEE_PIECE_VALUES[c.piece_type as usize]),
+        None => 0,
+    }
+}
 
+/// SEE of a quiet move: what the mover loses on its destination square if the opponent
+/// can win it by exchanges (0 or negative). Castling and promotions are not meaningful here.
+pub fn see_quiet(board: &Board, mv: &Move) -> i32 {
+    see_from(board, mv, 0)
+}
+
+/// Exchange on `mv.to` after the mover has gained `first_gain` there.
+fn see_from(board: &Board, mv: &Move, first_gain: i32) -> i32 {
     let target_square = mv.to;
     let mut occupied = board.all_pieces().0;
 
@@ -373,7 +382,7 @@ pub fn see(board: &Board, mv: &Move) -> i32 {
     // Get the value of the initial capture.
     let mut gain = [0i32; 32];
     let mut depth = 0;
-    gain[depth] = SEE_PIECE_VALUES[captured.piece_type as usize];
+    gain[depth] = first_gain;
     // A promotion also turns the pawn into the promoted piece. Count that gain, because the
     // recapture below takes the promoted piece, not a pawn; leaving it out would charge the
     // capturing side a queen for a pawn's worth of trade.
@@ -517,6 +526,28 @@ mod tests {
         let (piece, bit) = get_least_valuable_attacker(&board, attackers, Color::Black).unwrap();
         assert_eq!(piece, PieceType::Pawn);
         assert_eq!(bit, 1u64 << 43);
+    }
+
+    /// A quiet move onto a square the opponent wins for free loses the mover's value; a move
+    /// onto a defended or safe square loses nothing.
+    #[test]
+    fn see_quiet_counts_the_mover_when_it_is_lost_on_arrival() {
+        // The knight steps to e5, where the pawn on d6 takes it; to c3 it is safe.
+        let board = Board::from_fen("4k3/8/3p4/8/8/4N3/8/4K3 w - - 0 1").unwrap();
+        let base = make_move("e3", "d5", PieceType::Knight, Color::White);
+        let hit = Move {
+            to: Square::from_algebraic("e5").unwrap(),
+            ..base
+        };
+        assert_eq!(
+            see_quiet(&board, &hit),
+            -SEE_PIECE_VALUES[PieceType::Knight as usize]
+        );
+        let safe = Move {
+            to: Square::from_algebraic("c4").unwrap(),
+            ..base
+        };
+        assert_eq!(see_quiet(&board, &safe), 0);
     }
 
     use super::super::killer_moves::KillerMoveTable;
