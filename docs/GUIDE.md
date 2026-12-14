@@ -460,7 +460,8 @@ starts the search on its own thread and the main loop keeps reading input. A sha
 For `go wtime ... btime ...` the engine budgets this move as:
 
 ```text
-base = remaining / 30 + remaining * 0.05   (+ 0.9 * increment)
+base = remaining / 35 + 0.9 * increment      // 35 when `movestogo` is absent
+base *= 0.6 .. 1.0                            // opening ramp, fullmove 1 up to 13 (no `movestogo` only)
 hard limit = min(base, 25% of remaining)     // never exceed
 soft limit = 60% of the hard limit           // don't start a new depth after this
 ```
