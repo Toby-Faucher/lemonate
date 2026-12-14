@@ -129,10 +129,11 @@ fn poll_interval(left: Duration) -> u64 {
     }
 }
 
-/// Default number of moves to assume remaining in sudden death.
-const DEFAULT_MOVES_TO_GO: u32 = 30;
+/// Default number of moves to assume remaining when the GUI sends no `movestogo`.
+const DEFAULT_MOVES_TO_GO: u32 = 25;
 
-/// Fraction of remaining time to use as base allocation.
+/// Fraction of remaining time added to the base allocation when `movestogo` is given (kept
+/// from the old formula; the `DEFAULT_MOVES_TO_GO` budget has no such term).
 const TIME_FRACTION: f64 = 0.05;
 
 /// Fraction of the full budget spent on the first move of a game. Opening moves are the ones
@@ -727,8 +728,10 @@ impl TimeManager {
 
     /// Calculate time allocation for a game clock.
     ///
-    /// - Base time = remaining * TIME_FRACTION + remaining / moves_to_go + 0.9 * increment
-    /// - Budget = base time * opening_scale
+    /// - Without `movestogo`: budget = (remaining / DEFAULT_MOVES_TO_GO + 0.9 * increment)
+    ///   * opening_scale
+    /// - With `movestogo`: budget = remaining * TIME_FRACTION + remaining / moves_to_go
+    ///   + 0.9 * increment (unchanged, no opening discount)
     /// - Hard limit = min(budget, remaining * MAX_TIME_FRACTION)
     /// - Soft limit = hard limit * SOFT_LIMIT_FRACTION
     ///
@@ -754,13 +757,13 @@ impl TimeManager {
         // At least one move: `movestogo 0` must not divide by zero.
         let moves = moves_to_go.unwrap_or(DEFAULT_MOVES_TO_GO).max(1) as f64;
 
-        // Base allocation: a fixed share of the clock plus the clock divided by expected moves,
-        // plus most of the increment (a bit is saved for overhead).
-        let mut budget_ms =
-            remaining_ms * TIME_FRACTION + remaining_ms / moves + increment_ms * 0.9;
-        if moves_to_go.is_none() {
-            budget_ms *= Self::opening_scale(fullmove);
-        }
+        // Remaining time spread over the expected moves, plus most of the increment (a bit is
+        // saved for overhead). The period is a guess without `movestogo`, so the budget is
+        // lower there and ramps up from the opening; a known period keeps the old budget.
+        let budget_ms = match moves_to_go {
+            None => (remaining_ms / moves + increment_ms * 0.9) * Self::opening_scale(fullmove),
+            Some(_) => remaining_ms * TIME_FRACTION + remaining_ms / moves + increment_ms * 0.9,
+        };
 
         // Hard limit: don't use more than MAX_TIME_FRACTION of remaining time.
         let max_time_ms = remaining_ms * MAX_TIME_FRACTION;
@@ -1454,11 +1457,11 @@ mod tests {
         assert!(soft_1 < soft_7 && soft_7 < soft_13);
         assert!(hard_1 < hard_7 && hard_7 < hard_13);
         assert_eq!((soft_13, hard_13), (soft_full, hard_full));
-        // 10+5: 600 s * 0.05 + 600 s / 30 + 0.9 * 5 s = 54.5 s hard, 32.7 s soft from move 13;
+        // 10+5: 600 s / 25 + 0.9 * 5 s = 28.5 s hard, 17.1 s soft from move 13;
         // 0.6 of that on move 1 and 0.8 of it on move 7.
-        assert_eq!((soft_full, hard_full), (32_700, 54_500));
-        assert_eq!((soft_1, hard_1), (19_620, 32_700));
-        assert_eq!((soft_7, hard_7), (26_160, 43_600));
+        assert_eq!((soft_full, hard_full), (17_100, 28_500));
+        assert_eq!((soft_1, hard_1), (10_260, 17_100));
+        assert_eq!((soft_7, hard_7), (13_680, 22_800));
     }
 
     #[test]
@@ -1469,8 +1472,15 @@ mod tests {
                 budget_ms(180_000, 2_000, None)
             );
         }
-        // 3+2: 180 s * 0.05 + 180 s / 30 + 0.9 * 2 s = 16.8 s hard.
-        assert_eq!(budget_ms(180_000, 2_000, None), (10_080, 16_800));
+        // 3+2: 180 s / 25 + 0.9 * 2 s = 9.0 s hard.
+        assert_eq!(budget_ms(180_000, 2_000, None), (5_400, 9_000));
+    }
+
+    #[test]
+    fn the_budget_sits_between_the_old_one_and_a_thirty_fifth() {
+        // Old: 54.5 s hard on 10+5; remaining / 35 + 0.9 * increment: 21.6 s.
+        let (_, hard) = budget_ms(600_000, 5_000, None);
+        assert!((21_642..54_500).contains(&hard), "{hard}");
     }
 
     #[test]
