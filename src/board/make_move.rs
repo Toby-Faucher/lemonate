@@ -91,6 +91,32 @@ impl Board {
         state
     }
 
+    /// The position hash after `mv`, worked out from the current hash alone (mover, victim and
+    /// side keys) so a caller can prefetch the child's transposition slot before the board is
+    /// written. Only for the ordinary case: a plain move or capture that leaves the castling
+    /// rights unchanged, with no en passant square pending and none set by the move. Castling,
+    /// en passant, promotions, double pawn pushes, rights changes and a pending en passant
+    /// square return `None` (the caller hints after the move instead). `mv` must be legal.
+    #[inline]
+    pub fn predicted_hash_after(&self, mv: Move) -> Option<u64> {
+        if self.en_passant_square.is_some()
+            || !matches!(mv.move_type, MoveType::Normal | MoveType::Capture)
+            || (mv.piece.piece_type == PieceType::Pawn
+                && mv.from.rank().abs_diff(mv.to.rank()) == 2)
+            || self.castling_rights_after(mv) != self.castling_rights
+        {
+            return None;
+        }
+        let mut hash = self.position_hash
+            ^ zobrist_piece_hash(mv.from, mv.piece)
+            ^ zobrist_piece_hash(mv.to, mv.piece)
+            ^ zobrist_side_to_move_hash();
+        if let Some(captured) = mv.captured {
+            hash ^= zobrist_piece_hash(mv.to, captured);
+        }
+        Some(hash)
+    }
+
     /// Undo a move previously applied with [`Board::do_move`].
     pub fn undo_move(&mut self, mv: Move, state: BoardState) {
         self.reverse_move(mv, &state);
@@ -278,9 +304,9 @@ impl Board {
         }
     }
 
-    /// Update castling rights based on the move. Most moves leave the
-    /// rights unchanged; only then is the hash touched.
-    fn update_castling_rights(&mut self, mv: Move) {
+    /// The castling rights after `mv`: a king move removes both of its side's, a rook leaving
+    /// (or being captured on) its corner removes that corner's.
+    fn castling_rights_after(&self, mv: Move) -> CastlingRights {
         let color = mv.piece.color;
         let mut rights = self.castling_rights;
 
@@ -322,6 +348,13 @@ impl Board {
             }
         }
 
+        rights
+    }
+
+    /// Update castling rights based on the move. Most moves leave the
+    /// rights unchanged; only then is the hash touched.
+    fn update_castling_rights(&mut self, mv: Move) {
+        let rights = self.castling_rights_after(mv);
         if rights != self.castling_rights {
             self.position_hash ^= Self::hash_of_castling_rights(self.castling_rights);
             self.position_hash ^= Self::hash_of_castling_rights(rights);
@@ -812,5 +845,48 @@ mod tests {
                 board.assert_full_eq(&expect, &format!("walk unwind {}", fen));
             }
         }
+    }
+
+    /// `predicted_hash_after` must equal the hash the move really produces, for every legal move
+    /// it answers for, along random games from positions rich in castling, en passant and
+    /// promotions; and it must answer for the bulk of ordinary moves.
+    #[test]
+    fn predicted_hash_matches_the_child_hash() {
+        let starts = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+        ];
+        let (mut predicted, mut total) = (0usize, 0usize);
+        for (si, fen) in starts.iter().enumerate() {
+            let mut rng = 0x5851f42d4c957f2du64 ^ (si as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
+            for _ in 0..40 {
+                let mut board = Board::from_fen(fen).unwrap();
+                for _ in 0..100 {
+                    let moves = board.generate_legal_moves();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    for &mv in moves.iter() {
+                        total += 1;
+                        if let Some(h) = board.predicted_hash_after(mv) {
+                            predicted += 1;
+                            let state = board.do_move(mv);
+                            assert_eq!(h, board.position_hash, "{mv:?} from {fen}");
+                            assert_eq!(h, board.hash_from_scratch(), "{mv:?} from {fen}");
+                            board.undo_move(mv, state);
+                        }
+                    }
+                    let mv = moves[(walk_next(&mut rng) as usize) % moves.len()];
+                    board.do_move(mv);
+                }
+            }
+        }
+        assert!(
+            predicted * 10 > total * 8,
+            "predicted only {predicted} of {total} moves"
+        );
     }
 }

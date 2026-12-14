@@ -1292,8 +1292,6 @@ impl SearchEngine {
             // legal set, already validated during generation).
             let undo = self.make(board, mv);
             self.played[ply as usize] = Some(PieceTo::of(&mv));
-            // Bring the child's TT line in while pruning/reduction bookkeeping runs.
-            self.tt_prefetch(board.position_hash());
 
             // Late move pruning: at shallow depth the quiet moves late in the ordering
             // almost never matter, so skip them (not when in check, giving check, or
@@ -1625,7 +1623,6 @@ impl SearchEngine {
 
             // Make the move (unchecked: from this position's legal set).
             let undo = self.make(board, mv);
-            self.tt_prefetch(board.position_hash());
             let score = -self.quiescence(board, -beta, -alpha, ply + 1);
             self.unmake(board, mv, undo);
 
@@ -1893,10 +1890,24 @@ impl SearchEngine {
     }
 
     /// Make `mv` (from this position's legal set) on the searched line.
+    ///
+    /// The child's transposition slot is hinted once per edge: before the board is written when
+    /// its hash can be derived from the parent's (an ordinary move or capture), so the line
+    /// travels while the NNUE and board update run; after the make for the special moves
+    /// (castling, en passant, promotion, double push, castling rights change).
     #[inline]
     fn make(&mut self, board: &mut Board, mv: Move) -> BoardState {
+        let predicted = board.predicted_hash_after(mv);
+        if let Some(hash) = predicted {
+            self.tt_prefetch(hash);
+        }
         self.nnue.push(mv);
-        board.do_move(mv)
+        let undo = board.do_move(mv);
+        match predicted {
+            Some(hash) => debug_assert_eq!(hash, board.position_hash()),
+            None => self.tt_prefetch(board.position_hash()),
+        }
+        undo
     }
 
     /// Take back a move made with [`make`](Self::make).
