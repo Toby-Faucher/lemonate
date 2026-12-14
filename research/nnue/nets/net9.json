@@ -1,0 +1,157 @@
+{
+  "schema": 1,
+  "net": "net9",
+  "architecture": "768 -> 256 x2 SCReLU -> 1 with 8 output buckets by piece count, v2 header (401,968 bytes)",
+  "note": "Net 8's exact 120.94M positions and recipe; only the output layer changed (#185). net8-set/{e,p,x} are directories of symlinks to the net 8 chunks listed in net8-new-data.manifest: e = batch8 chunks 0-1054, p = batch8p, x = pool8/proxmox/data.",
+  "sprt": {
+    "id": "0112-nnue-net9-buckets",
+    "result": "+19.3 +- 13.4 Elo vs main 0309a92 (net 8 and material scaling), H1 in 1100 games, [0,10] at 10+0.1"
+  },
+  "data": {
+    "total_records": 120944067,
+    "dirs": [
+      {
+        "path": "batch7",
+        "files": 1711,
+        "records": 15957012,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "note": "bin/datagen-net6 on bawn was built 2026-11-29 09:27, after net 6; it is probably this binary, but that was not recorded",
+          "flags": "--nodes 5000 --seed 7 --threads 4 --chunk 100 --games 2000000 (batch7.log header; other flags at the defaults of that build)"
+        }
+      },
+      {
+        "path": "pool7/node1/data",
+        "files": 401,
+        "records": 3735460,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "flags": "batch-pool job nnue7, seeds 7001/7003/7004 across node1, node3 and proxmox (0068 hypothesis); which host used which seed was not recorded"
+        }
+      },
+      {
+        "path": "pool7/node3/data",
+        "files": 574,
+        "records": 5350870,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "flags": "batch-pool job nnue7, seeds 7001/7003/7004 across node1, node3 and proxmox (0068 hypothesis); which host used which seed was not recorded"
+        }
+      },
+      {
+        "path": "pool7/proxmox/data",
+        "files": 3831,
+        "records": 35766099,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "flags": "batch-pool job nnue7, seeds 7001/7003/7004 across node1, node3 and proxmox (0068 hypothesis); which host used which seed was not recorded"
+        }
+      },
+      {
+        "path": "net8-set/e",
+        "files": 1055,
+        "records": 19878216,
+        "datagen": {
+          "commit": "bb2fd09",
+          "binary": "bin/datagen-net8-native (bawn) and bin/datagen-net8-musl (Proxmox), both from main bb2fd09 incl. #179; native and musl bytes verified equal on 251 positions",
+          "scored_by": "net 7",
+          "note": "The 0099 text says main at 5800e2e; the binaries were built 2026-12-13 11:36 from bb2fd09 (ledger), before 5800e2e existed (16:00), so bb2fd09 is the datagen commit.",
+          "flags": "--out batch8 --games 600000 --chunk 200 --nodes 5000 --threads 4 --seed 8001 (batch8.log header); run as taskset -c 16-19 nice -n 19 ionice -c3",
+          "chunks_note": "Still growing after the net 8 run started; net 8 read the first 1055 chunks (manifest)."
+        }
+      },
+      {
+        "path": "net8-set/p",
+        "files": 1736,
+        "records": 32701892,
+        "datagen": {
+          "commit": "bb2fd09",
+          "binary": "bin/datagen-net8-native (bawn) and bin/datagen-net8-musl (Proxmox), both from main bb2fd09 incl. #179; native and musl bytes verified equal on 251 positions",
+          "scored_by": "net 7",
+          "note": "The 0099 text says main at 5800e2e; the binaries were built 2026-12-13 11:36 from bb2fd09 (ledger), before 5800e2e existed (16:00), so bb2fd09 is the datagen commit.",
+          "flags": "--out batch8p --games 600000 --chunk 200 --nodes 5000 --threads 16 --seed 8201 (batch8p.log header); run as taskset -c 0-15 nice -n 19",
+          "chunks_note": "Stopped at 20:00 on 2026-12-13 with 1736 chunks; all of them went into net 8."
+        }
+      },
+      {
+        "path": "net8-set/x",
+        "files": 400,
+        "records": 7554518,
+        "datagen": {
+          "commit": "bb2fd09",
+          "binary": "bin/datagen-net8-native (bawn) and bin/datagen-net8-musl (Proxmox), both from main bb2fd09 incl. #179; native and musl bytes verified equal on 251 positions",
+          "scored_by": "net 7",
+          "note": "The 0099 text says main at 5800e2e; the binaries were built 2026-12-13 11:36 from bb2fd09 (ledger), before 5800e2e existed (16:00), so bb2fd09 is the datagen commit.",
+          "flags": "job nnue8 on the Proxmox batch slot: --games 600000 --nodes 5000 --threads 8 --seed 8101; chunk size not recorded; chunks pulled to bawn with sha256 checks by bin/pool8-sync.sh"
+        }
+      }
+    ],
+    "manifests": [
+      {
+        "file": "net7-data.sha256",
+        "sha256": "9190c783bb918fe1d907613f39b3a079e10b15f35ef8fcd6d764d2c7882ce566",
+        "lines": 10380,
+        "kind": "sha256 per chunk",
+        "covers": "batch6, batch7, pool6/*, pool7/* (net 7's 97.6M); net 8 reuses the batch7 and pool7 part"
+      },
+      {
+        "file": "net8-new-data.manifest",
+        "sha256": "c209839e975246b84a1c9057ef9e561fea39816bcda9f5ea68adf9aa75c07e11",
+        "lines": 3191,
+        "kind": "path and size in bytes per chunk (no hashes)",
+        "covers": "the 3191 chunks of batch8 (first 1055), batch8p (1736) and pool8/proxmox/data (400) that net 8 trained on"
+      }
+    ]
+  },
+  "trainer": {
+    "commit": "unknown",
+    "binary": "bin/nnue-trainer-net9 (built 2026-12-14 06:56 from the rb-185 branch, i.e. #185 rebased on main 81773fd, head 6a7ca0b; not verified against the binary)",
+    "args": [
+      "--epochs",
+      "25"
+    ],
+    "defaults": "same as net 8: lr 0.001 (x0.3 at 50%, 75%, 90%), wdl 0.25, batch 16384",
+    "script": "bin/train-net9.sh THREADS CPUS OUT"
+  },
+  "run": {
+    "threads": 16,
+    "cpus": "0-15",
+    "nice": 5,
+    "comment": "Wrapper: taskset -c CPUS nice -n 5 TRAINER ARGS (bin/train-net8.sh and bin/train-net9.sh on bawn)."
+  },
+  "result": {
+    "wall_s": 1682,
+    "epochs": 25,
+    "final": {
+      "train": 0.008303,
+      "val": 0.008352,
+      "note": "the trainer's own held-out split of that run; not comparable between nets"
+    },
+    "positions_per_bucket": [
+      12783383,
+      20770500,
+      17302538,
+      14439540,
+      12923789,
+      12793084,
+      14495200,
+      15436033
+    ],
+    "fixed_val": {
+      "file": "val/val-seed9999-1M.bin",
+      "sha256": "be6131a7397997d548bb9e130368625e9c8e680b57d0b4961afb8a67ab95f67e",
+      "positions": 1018621,
+      "val": 0.00822,
+      "val_result": 0.074301,
+      "method": "bin/score-nets.sh as for net 8, without --replicate-output"
+    }
+  }
+}

@@ -314,3 +314,59 @@ negligible learning rate; default loss, `--wdl 0.25`), `val` / `val_result`:
 
 `--dedupe` on net 8's 120,944,067 positions removes 10,704,612 (8.85%) that repeat an earlier board; the 2-5 piece
 bucket loses 57%. None of the three trainer flags or the dedupe helped; the output buckets (net 9) did.
+
+## Net recipes (2026-12-14)
+
+Each net's training recipe is a file in [`nets/`](nets/): `net3.json` to `net9.json` (and `net2a.json`).
+The next generation starts from the newest one instead of from the ledger and the shell history.
+
+```bash
+research/nnue/train.sh research/nnue/nets/net9.json                  # print the command: taskset, nice, trainer, arguments
+research/nnue/train.sh research/nnue/nets/net9.json --args           # the trainer's arguments, one per line (for diffs)
+research/nnue/train.sh research/nnue/nets/net9.json --run --out ~/data/lemonate-nnue/nets/net9b.nnue
+research/nnue/train.sh research/nnue/nets/net9.json --threads 4 --cpus 16-19 -- --dedupe   # after `--`: extra trainer flags
+```
+
+`train.sh` reads the data dirs from the recipe (paths relative to `$LEMONATE_DATA`, default
+`~/data/lemonate-nnue`), `--epochs` from `trainer.args`, and the threads, CPUs and `nice` from `run`.
+The trainer is `$LEMONATE_TRAINER` or `target/release/nnue-trainer`. A recipe is a recipe, not a
+guarantee: the trainer at that commit may take other defaults than today's, so a bit-identical rerun
+needs the commit named in `trainer.commit` (when it is known). `python3 research/nnue/test_recipes.py`
+checks the files and pins that `train.sh` gives net 8 and net 9 the argument lists of the scripts that
+trained them (`bin/train-net8.sh` and `bin/train-net9.sh` on bawn, compared in a dry run on 2026-12-14).
+
+What a recipe holds (schema 1):
+
+| Field | Meaning |
+|---|---|
+| `sprt` | the experiment id in `research/experiments/` and the verdict |
+| `data.dirs` | every `--data` dir: chunk files, records, and how it was generated (`datagen`: commit, binary, flags, the net that scored it) |
+| `data.manifests` | the manifest files kept on bawn next to the data, with their sha256 (`net7-data.sha256` has a sha256 per chunk; `net8-new-data.manifest` has size only) |
+| `trainer` | commit and binary, `args` (what goes after `--out`), the defaults the run relied on |
+| `run` | threads, `taskset` CPUs and `nice` of the run |
+| `result` | wall time, epochs, final losses of the run's own split, and the score on the fixed val file |
+
+The value `"unknown"` means it was not recorded and could not be recovered; nothing in a recipe is
+guessed. What is not known:
+
+- Trainer commits. `bin/nnue-trainer-net8` and `bin/nnue-trainer-net9` are binaries without a recorded
+  commit; the files give the branch and date they were built from. Datagen's commit is known for net 8's new data
+  (main `bb2fd09`) and for nothing older except a note that net 3's datagen was from `14f5928`.
+- Nets 2a to 6: the `.args` files and logs on bawn survive, but the chunk dirs have grown since, so the records of the
+  listed dirs do not add up to what the log loaded; those recipes say so in `data.warning`. Net 7's, net 8's and net 9's
+  dirs add up to the log exactly (97,634,248 and 120,944,067 positions).
+- Net 9's data is net 8's. `net8-set/{e,p,x}` on bawn are directories of symlinks to the chunks in
+  `net8-new-data.manifest` (`e`: the first 1055 chunks of `batch8`, which kept growing after net 8 started;
+  `p`: all of `batch8p`; `x`: `pool8/proxmox/data`). They pin net 8's exact set; recreate them from the manifest.
+
+Nets and the fixed validation file stay outside the repo, on bawn: nets in `~/data/lemonate-nnue/nets`
+(`NAME.nnue`, the float weights `NAME.f32` and the training log `NAME.log`), the val file in
+`~/data/lemonate-nnue/val/val-seed9999-1M.bin` (1,018,621 positions from datagen seed 9999,
+sha256 `be6131a7397997d548bb9e130368625e9c8e680b57d0b4961afb8a67ab95f67e`). Compare nets only on its
+`val_result` and `val` (`nnue-trainer --val`): net 8 scores 0.008493 | 0.074509 and net 9 0.008220 | 0.074301.
+The trainer's own `val` column of a run is not comparable between nets.
+
+When you train a new net, copy the nearest recipe, fill every field from the run (the datagen commit and flags
+when the data is made, the trainer commit with `git rev-parse HEAD` before building it, the log's last lines, the
+score on the fixed val file) and commit it with the net. Datagen runs next to a match are pinned with `taskset -c 16-19`
+(the E-cores) while an SPRT uses CPUs 0-15.
