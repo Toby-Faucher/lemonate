@@ -441,6 +441,18 @@ impl Board {
     /// Legality test via do/undo on `self` (no clone). Must agree exactly
     /// with [`Board::is_legal_move`].
     fn is_legal_move_fast(&mut self, mv: Move) -> bool {
+        if mv.piece.piece_type == PieceType::King && mv.move_type != MoveType::Castle {
+            // A king move is legal when the destination is not attacked once the king has left
+            // its square (it must not hide a slider's ray); nothing else moves, so the move
+            // needs no make/unmake. Castling (the rook moves too) still takes the general path.
+            let mut occupancy = self.all_pieces;
+            occupancy.clear(mv.from);
+            return !self.is_square_attacked_with_occupancy(
+                mv.to,
+                mv.piece.color.opposite(),
+                occupancy,
+            );
+        }
         let state = self.do_move(mv);
 
         let our_color = mv.piece.color;
