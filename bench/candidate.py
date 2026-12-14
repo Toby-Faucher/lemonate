@@ -7,7 +7,7 @@
 1. NAME is NUMBER[letter]-slug with no research/experiments/ID yet; BRANCH exists, descends from BASE
    (and adds something), and the tree is clean.
 2. `cargo build --release` of BRANCH in a temporary `git worktree` (RUSTFLAGS of docs/development.md).
-3. `cargo test --release --lib` there.
+3. `cargo test --release --lib --bins --tests` there.
 4. `bench 12` on BASE and on BRANCH: both node counts and the difference. Equal nodes mean a speed-only
    change (`bench.py check`); different nodes mean a tree change (needs an SPRT).
 5. Prints the `bench/sprt.py start` command. It runs only with --queue, and not when the 1-minute load
@@ -77,10 +77,10 @@ def cargo_build(worktree, target):
 
 
 def cargo_test(worktree, target):
-    r = subprocess.run(["cargo", "test", "--release", "--lib"], cwd=worktree, env=cargo_env(target),
+    r = subprocess.run(["cargo", "test", "--release", "--lib", "--bins", "--tests"], cwd=worktree, env=cargo_env(target),
                        capture_output=True, text=True)
     if r.returncode:
-        raise Fail(f"cargo test --release --lib failed:\n{tail(r.stdout + r.stderr)}")
+        raise Fail(f"cargo test --release --lib --bins --tests failed:\n{tail(r.stdout + r.stderr)}")
 
 
 def run_bench(binary, depth=BENCH_DEPTH):
@@ -253,7 +253,7 @@ def run(args):
     if args.dry_run:
         print("dry run, nothing built:")
         print(f"[2/5] would build {args.branch} with RUSTFLAGS='{RUSTFLAGS}'")
-        print("[3/5] would run cargo test --release --lib")
+        print("[3/5] would run cargo test --release --lib --bins --tests")
         print(f"[4/5] would compare `bench {BENCH_DEPTH}` nodes of {args.base} and {args.branch}")
         queue_step(args, cmd)
         return
@@ -262,7 +262,7 @@ def run(args):
     try:
         step(2, f"building {args.branch} ({cand[:9]}) ...")
         wt, cand_bin = build_engine(scratch, "branch", cand)
-        step(3, "cargo test --release --lib ...")
+        step(3, "cargo test --release --lib --bins --tests ...")
         cargo_test(wt, scratch / "target")
         step(4, f"bench {BENCH_DEPTH} on {args.base} ({base[:9]}) and {args.branch} ...")
         _, base_bin = build_engine(scratch, "base", base)
