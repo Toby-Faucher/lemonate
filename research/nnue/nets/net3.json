@@ -1,0 +1,192 @@
+{
+  "schema": 1,
+  "net": "net3",
+  "architecture": "768 -> 256 x2 SCReLU -> 1, headerless v1 file (394,754 bytes)",
+  "note": "55.3M positions, 25.4M of them scored by the pilot net (README table). Recipe facts come from nets/NAME.args and nets/NAME.log on bawn; the train script, trainer commit and datagen commits were not kept.",
+  "sprt": {
+    "id": "0052-nnue-net3",
+    "result": "+353.5 +- 46.7 Elo, H1 in 424 games [0,5]"
+  },
+  "data": {
+    "total_records": 55321707,
+    "dirs": [
+      {
+        "path": "batch1",
+        "files": 44,
+        "records": 3217253,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "batch2",
+        "files": 48,
+        "records": 3534625,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "batch3",
+        "files": 224,
+        "records": 11917793,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "pool1/node1/data",
+        "files": 46,
+        "records": 673553,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "pool1/node2/data",
+        "files": 121,
+        "records": 1766789,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "pool1/node3/data",
+        "files": 67,
+        "records": 975240,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "pool1/proxmox/data",
+        "files": 440,
+        "records": 6421611,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "pool2/node1/data",
+        "files": 63,
+        "records": 917235,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "pool2/node2/data",
+        "files": 162,
+        "records": 2381725,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "pool2/node3/data",
+        "files": 89,
+        "records": 1330493,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "pool2/proxmox/data",
+        "files": 593,
+        "records": 8743582,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "pool3/node1/data",
+        "files": 122,
+        "records": 1313262,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "pool3/node2/data",
+        "files": 321,
+        "records": 3406010,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "pool3/node3/data",
+        "files": 177,
+        "records": 1876183,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      },
+      {
+        "path": "pool3/proxmox/data",
+        "files": 1150,
+        "records": 12183959,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "flags": "unknown"
+        }
+      }
+    ],
+    "manifests": [],
+    "warning": "the chunks now in these dirs hold 60659313 records but the training log loaded 55321707: the .args file or the dirs changed after this run; treat the dir list as approximate",
+    "datagen_note": "bin/datagen-net3.txt on bawn says: net3 datagen from 14f5928 (for the net-3-scored data used by net 4)"
+  },
+  "trainer": {
+    "commit": "unknown",
+    "binary": "unknown",
+    "args": [
+      "--epochs",
+      "25"
+    ],
+    "defaults_assumed": "lr 0.001, wdl 0.25, batch 16384 per research/nnue/README.md; not confirmed for this run"
+  },
+  "run": {
+    "threads": 12,
+    "cpus": "unknown",
+    "nice": "unknown"
+  },
+  "result": {
+    "wall_s": 1590,
+    "epochs": 25,
+    "final": {
+      "train": 0.005824,
+      "val": 0.005986,
+      "note": "the trainer's own held-out split of that run; not comparable between nets"
+    },
+    "fixed_val": "unknown"
+  }
+}

@@ -90,6 +90,7 @@ jobs:
           python3 bench/test_spsa.py
           python3 bench/test_batch.py
           python3 bench/test_candidate.py
+          python3 research/nnue/test_recipes.py
       - name: Research scripts
         run: |
           cd research/scripts/tests
@@ -98,6 +99,7 @@ jobs:
         run: |
           python3 -m py_compile bench/*.py research/scripts/*.py
           bash -n bench/hooks/pre-push
+          bash -n research/nnue/train.sh
 
   caltrop:
     name: caltrop
