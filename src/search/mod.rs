@@ -2244,6 +2244,56 @@ mod tests {
     }
 
     #[test]
+    fn soft_node_budget_never_starts_an_iteration_past_it() {
+        use std::sync::{Arc, Mutex};
+        let board = Board::starting_position();
+        for soft in [500u64, 1500, 3000, 5000, 12_000] {
+            // (depth, total nodes when the iteration completed) for every reported iteration.
+            let seen: Arc<Mutex<Vec<(u8, u64)>>> = Arc::default();
+            let sink = {
+                let seen = Arc::clone(&seen);
+                InfoSink::new(move |r| seen.lock().unwrap().push((r.depth, r.stats.total_nodes())))
+            };
+            let mut limits = SearchLimits::infinite().with_soft_nodes(soft);
+            limits.info_sink = Some(sink);
+            assert_eq!(limits.max_nodes, Some(soft * 4), "hard cap defaults to 4x");
+
+            let mut engine = SearchEngine::new();
+            let result = engine.search(&board, limits);
+
+            let seen = seen.lock().unwrap();
+            assert!(result.depth > 0 && result.best_move.is_some());
+            // The last iteration that started is the last one that finished: nothing discarded.
+            assert_eq!(
+                result.stats.depth, result.depth,
+                "soft {soft}: unfinished iteration"
+            );
+            assert_eq!(seen.last().map(|x| x.0), Some(result.depth));
+            // An iteration only started below the budget: the one before it finished under it.
+            for w in seen.windows(2) {
+                assert!(
+                    w[0].1 < soft,
+                    "soft {soft}: depth {} started at {} nodes",
+                    w[1].0,
+                    w[0].1
+                );
+            }
+            assert!(result.stats.total_nodes() <= soft * 4);
+        }
+    }
+
+    #[test]
+    fn soft_node_budget_is_deterministic() {
+        let board = Board::starting_position();
+        let run = || {
+            let mut engine = SearchEngine::new();
+            let r = engine.search(&board, SearchLimits::infinite().with_soft_nodes(3000));
+            (r.depth, r.score, r.stats.total_nodes())
+        };
+        assert_eq!(run(), run());
+    }
+
+    #[test]
     fn excluded_move_is_never_searched_or_stored() {
         let board = Board::starting_position();
         let mut engine = SearchEngine::new();

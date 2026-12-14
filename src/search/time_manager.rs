@@ -165,6 +165,9 @@ pub struct SearchLimits {
     pub max_depth: Option<u8>,
     /// Maximum nodes to search (optional).
     pub max_nodes: Option<u64>,
+    /// Soft node budget (optional): no new iteration starts once this many nodes are searched.
+    /// An iteration already running still finishes (up to `max_nodes`, the hard cap).
+    pub soft_nodes: Option<u64>,
     /// Restrict the root search to these moves (UCI `searchmoves`, optional).
     pub root_moves: Option<Vec<Move>>,
     /// Shared stop flag allowing another thread to halt the search
@@ -199,6 +202,7 @@ impl SearchLimits {
             time_control: TimeControl::FixedDepth(depth),
             max_depth: Some(depth),
             max_nodes: None,
+            soft_nodes: None,
             root_moves: None,
             stop_signal: None,
             smp_stop_signal: None,
@@ -216,6 +220,7 @@ impl SearchLimits {
             time_control: TimeControl::FixedTime(Duration::from_millis(time_ms)),
             max_depth: None,
             max_nodes: None,
+            soft_nodes: None,
             root_moves: None,
             stop_signal: None,
             smp_stop_signal: None,
@@ -233,6 +238,7 @@ impl SearchLimits {
             time_control: TimeControl::Infinite,
             max_depth: None,
             max_nodes: None,
+            soft_nodes: None,
             root_moves: None,
             stop_signal: None,
             smp_stop_signal: None,
@@ -254,6 +260,7 @@ impl SearchLimits {
             },
             max_depth: None,
             max_nodes: None,
+            soft_nodes: None,
             root_moves: None,
             stop_signal: None,
             smp_stop_signal: None,
@@ -268,6 +275,17 @@ impl SearchLimits {
     /// Add a node limit to existing limits.
     pub fn with_nodes(mut self, nodes: u64) -> Self {
         self.max_nodes = Some(nodes);
+        self
+    }
+
+    /// Add a soft node budget: the search stops starting iterations once it has searched `nodes`
+    /// nodes, so every iteration it begins is a complete one. `max_nodes` stays a hard cap;
+    /// without one, it is set to 4x the soft budget.
+    pub fn with_soft_nodes(mut self, nodes: u64) -> Self {
+        self.soft_nodes = Some(nodes);
+        if self.max_nodes.is_none() {
+            self.max_nodes = Some(nodes.saturating_mul(4));
+        }
         self
     }
 
@@ -350,6 +368,8 @@ pub struct TimeManager {
     nodes_searched: u64,
     /// Node limit (if any).
     node_limit: Option<u64>,
+    /// Soft node budget (if any): gates starting an iteration, not the running one.
+    soft_node_limit: Option<u64>,
     /// Whether time limits apply (false for depth/infinite).
     use_time_limit: bool,
     /// Whether this is a game-clock search (only these scale the soft limit per iteration).
@@ -410,6 +430,7 @@ impl TimeManager {
             stopped: false,
             nodes_searched: 0,
             node_limit: limits.max_nodes,
+            soft_node_limit: limits.soft_nodes,
             use_time_limit,
             dynamic_soft: matches!(limits.time_control, TimeControl::GameClock { .. }),
             stop_signal: limits.stop_signal.clone(),
@@ -505,6 +526,13 @@ impl TimeManager {
         }
 
         if self.limit_reached() {
+            return false;
+        }
+
+        if self
+            .soft_node_limit
+            .is_some_and(|soft| self.nodes_searched >= soft)
+        {
             return false;
         }
 
@@ -726,6 +754,7 @@ impl Default for TimeManager {
             stopped: false,
             nodes_searched: 0,
             node_limit: None,
+            soft_node_limit: None,
             use_time_limit: false,
             dynamic_soft: false,
             stop_signal: None,
@@ -1074,6 +1103,33 @@ mod tests {
 
         assert_eq!(limits.max_nodes, Some(50000));
         assert!(matches!(limits.time_control, TimeControl::Infinite));
+    }
+
+    #[test]
+    fn soft_nodes_gate_iterations_and_leave_the_hard_cap() {
+        let limits = SearchLimits::infinite().with_soft_nodes(1000);
+        assert_eq!(limits.soft_nodes, Some(1000));
+        assert_eq!(limits.max_nodes, Some(4000));
+        // An explicit hard cap wins, whichever order the builders run in.
+        assert_eq!(
+            SearchLimits::infinite()
+                .with_nodes(2500)
+                .with_soft_nodes(1000)
+                .max_nodes,
+            Some(2500)
+        );
+        let mut tm = TimeManager::new(&limits);
+        tm.start();
+        tm.add_nodes(999);
+        assert!(tm.can_start_iteration() && !tm.should_stop());
+        tm.add_nodes(1);
+        assert!(
+            !tm.can_start_iteration(),
+            "budget reached: no new iteration"
+        );
+        assert!(!tm.should_stop(), "but the running one may finish");
+        tm.add_nodes(3000);
+        assert!(tm.should_stop(), "the hard cap still stops it");
     }
 
     #[test]

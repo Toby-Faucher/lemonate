@@ -25,6 +25,8 @@ struct Config {
     games: u64,
     threads: usize,
     nodes: u64,
+    /// Soft node budget: no new iteration starts past it, and `nodes` stays the hard cap.
+    soft_nodes: Option<u64>,
     seed: u64,
     chunk: u64,
     /// Chunk indices this run produces, half-open (default: all of them).
@@ -33,7 +35,18 @@ struct Config {
     hash_mb: usize,
 }
 
-const USAGE: &str = "usage: datagen --out DIR --games N [--threads 4] [--nodes 5000] [--seed 1] \
+impl Config {
+    /// The limits of one search: a hard node cap, plus the soft budget when `--soft-nodes` is set.
+    fn limits(&self) -> SearchLimits {
+        let limits = SearchLimits::infinite().with_nodes(self.nodes);
+        match self.soft_nodes {
+            Some(soft) => limits.with_soft_nodes(soft),
+            None => limits,
+        }
+    }
+}
+
+const USAGE: &str = "usage: datagen --out DIR --games N [--threads 4] [--nodes 5000] [--soft-nodes N] [--seed 1] \
 [--chunk 200] [--chunks FIRST..END] [--random-plies 8] [--hash 16]";
 
 fn parse_args() -> Result<Config, String> {
@@ -42,6 +55,7 @@ fn parse_args() -> Result<Config, String> {
         games: 0,
         threads: 4,
         nodes: 5000,
+        soft_nodes: None,
         seed: 1,
         chunk: 200,
         chunk_range: None,
@@ -62,6 +76,7 @@ fn parse_args() -> Result<Config, String> {
             "--games" => cfg.games = num()?,
             "--threads" => cfg.threads = num()? as usize,
             "--nodes" => cfg.nodes = num()?,
+            "--soft-nodes" => cfg.soft_nodes = Some(num()?),
             "--seed" => cfg.seed = num()?,
             "--chunk" => cfg.chunk = num()?,
             "--chunks" => {
@@ -142,6 +157,10 @@ struct GameStats {
     positions: u64,
     plies: u64,
     end: End,
+    /// Game searches, and the sum of their completed depths and of their nodes.
+    searches: u64,
+    depth_sum: u64,
+    node_sum: u64,
 }
 
 /// Plays the opening: `plies` random legal moves. `None` if the game ended on the way.
@@ -168,7 +187,7 @@ fn play_game(cfg: &Config, engine: &mut SearchEngine, game: u64, out: &mut Vec<u
     engine.new_game();
     let mut board = loop {
         if let Some(b) = random_opening(&mut rng, cfg.random_plies) {
-            let first = engine.search(&b, SearchLimits::infinite().with_nodes(cfg.nodes));
+            let first = engine.search(&b, cfg.limits());
             if first.score.abs() <= MAX_OPENING_SCORE {
                 break b;
             }
@@ -202,7 +221,10 @@ fn play_game(cfg: &Config, engine: &mut SearchEngine, game: u64, out: &mut Vec<u
             stats.end = End::DrawRule;
             break 1;
         }
-        let result = engine.search(&board, SearchLimits::infinite().with_nodes(cfg.nodes));
+        let result = engine.search(&board, cfg.limits());
+        stats.searches += 1;
+        stats.depth_sum += u64::from(result.depth);
+        stats.node_sum += result.stats.total_nodes();
         let Some(best) = result.best_move else {
             stats.end = End::DrawRule;
             break 1;
@@ -301,13 +323,18 @@ fn main() {
     let positions = AtomicU64::new(0);
     let games_played = AtomicU64::new(0);
     let plies = AtomicU64::new(0);
+    let searches = AtomicU64::new(0);
+    let depth_sum = AtomicU64::new(0);
+    let node_sum = AtomicU64::new(0);
     let ends: [AtomicU64; 6] = Default::default();
     let start = Instant::now();
     eprintln!(
-        "datagen: chunks {first_chunk}..{chunks} of {all_chunks} ({} games, {} per chunk), {} nodes, {} threads, seed {}, into {}",
+        "datagen: chunks {first_chunk}..{chunks} of {all_chunks} ({} games, {} per chunk), {} nodes{}, {} threads, seed {}, into {}",
         cfg.games,
         cfg.chunk,
         cfg.nodes,
+        cfg.soft_nodes
+            .map_or(String::new(), |n| format!(" (soft {n})")),
         cfg.threads,
         cfg.seed,
         cfg.out.display()
@@ -333,6 +360,9 @@ fn main() {
                         let st = play_game(&cfg, &mut engine, game, &mut buf);
                         positions.fetch_add(st.positions, Ordering::Relaxed);
                         plies.fetch_add(st.plies, Ordering::Relaxed);
+                        searches.fetch_add(st.searches, Ordering::Relaxed);
+                        depth_sum.fetch_add(st.depth_sum, Ordering::Relaxed);
+                        node_sum.fetch_add(st.node_sum, Ordering::Relaxed);
                         ends[st.end as usize].fetch_add(1, Ordering::Relaxed);
                         games_played.fetch_add(1, Ordering::Relaxed);
                     }
@@ -367,4 +397,11 @@ fn main() {
         .map(|(n, c)| format!("{n} {}", c.load(Ordering::Relaxed)))
         .collect();
     eprintln!("endings: {}", ends.join(", "));
+    let n = searches.load(Ordering::Relaxed).max(1) as f64;
+    eprintln!(
+        "searches: {} (mean completed depth {:.2}, mean nodes {:.0})",
+        searches.load(Ordering::Relaxed),
+        depth_sum.load(Ordering::Relaxed) as f64 / n,
+        node_sum.load(Ordering::Relaxed) as f64 / n
+    );
 }

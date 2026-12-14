@@ -85,3 +85,19 @@ fn deterministic_and_resumable() {
     let _ = std::fs::remove_dir_all(&a);
     let _ = std::fs::remove_dir_all(&b);
 }
+
+#[test]
+fn soft_nodes_is_deterministic_and_off_by_default() {
+    let soft = ["--nodes", "1600", "--soft-nodes", "400"];
+    let (a, b, c) = (scratch("soft-a"), scratch("soft-b"), scratch("soft-c"));
+    run_with(&a, "1", &soft);
+    run_with(&b, "3", &soft);
+    assert_eq!(chunks(&a), chunks(&b), "thread count changed the data");
+
+    // Without the flag nothing changes: --nodes alone is the old behaviour.
+    run_with(&c, "1", &["--nodes", "1600"]);
+    assert_ne!(chunks(&a), chunks(&c), "--soft-nodes had no effect");
+    for d in [a, b, c] {
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
