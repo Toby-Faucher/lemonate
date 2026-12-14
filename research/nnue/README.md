@@ -191,6 +191,7 @@ After that, the net scores its own self-play data.
 | net 6 (0061) | 69.9M: 30.3M by net 5, 39.6M by net 4 | 25 | 895 / 10682 | **+42.6 ± 16.0, H1 in 976 games** |
 | net 7 (0068) | 97.6M: 60.9M by net 6, 36.8M by net 5 | 25 | 886 / 10705 | **+37.8 ± 15.1, H1 in 1108 games** |
 | net 8 (0099) | 120.9M: 60.8M by net 6 (net 7's set), 60.1M by main with net 7 (5800e2e) | 25 | not run | **+13.6 ± 8.5, H1 in 3114 games** |
+| net 9 (0112), 8 output buckets | 120.9M: the same positions as net 8 | 25 | not run | **+19.3 ± 13.4, H1 in 1100 games** at [0, 10] vs main with net 8 and material scaling |
 
 More data from the same teacher did nothing (net 2a); data scored by the first net did a lot
 (net 3). The net learns its teacher's judgement, so each net should score the data for the next.
