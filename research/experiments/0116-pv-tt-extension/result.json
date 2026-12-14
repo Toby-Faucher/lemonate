@@ -1,0 +1,44 @@
+{
+  "baseline_commit": "5eec48e9867d27164efe97bcfc094307a67e290c",
+  "candidate_commit": "c40f2fbe95b800cbddb585ab92e0d92b69339f05",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "fail"
+  },
+  "sprt": {
+    "games": 1428,
+    "wins": 341,
+    "losses": 350,
+    "draws": 737,
+    "elo": -2.19,
+    "elo_err": 9.62,
+    "llr": -2.9647695883437226,
+    "verdict": "H0",
+    "penta": [
+      10,
+      167,
+      370,
+      156,
+      11
+    ],
+    "nelo": -4.1,
+    "nelo_err": 18.02,
+    "wall_s": 5229,
+    "machine": "proxmox",
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      0.0,
+      10.0
+    ],
+    "game_cap": 16000,
+    "budget": 2500
+  },
+  "status": "rejected",
+  "reason": "H0 at 1428 games, -2.2 +/- 9.6"
+}

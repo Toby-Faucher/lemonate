@@ -322,9 +322,10 @@ negligible learning rate; default loss, `--wdl 0.25`), `val` / `val_result`:
 | net 9 `--init-sparse` | 0.008328 | 0.074207 | -10.6 ± 14.0, H0 (0118) |
 | net 9 `--loss-power 2.4` | 0.008340 | 0.074793 | -7.3 ± 12.6, H0 (0119) |
 | net 9 `--dedupe` | 0.008385 | 0.074271 | -8.0 ± 12.8, H0 (0120) |
+| net 9 `--sam-rho 0.05` (#247) | 0.008344 | 0.074243 | not run: val 1.5% worse than net 9 |
 
 `--dedupe` on net 8's 120,944,067 positions removes 10,704,612 (8.85%) that repeat an earlier board; the 2-5 piece
-bucket loses 57%. None of the three trainer flags or the dedupe helped; the output buckets (net 9) did.
+bucket loses 57%. None of the three trainer flags, the dedupe or SAM helped on validation (SAM was not played); the output buckets (net 9) did.
 
 ## Net recipes (2026-12-14)
 

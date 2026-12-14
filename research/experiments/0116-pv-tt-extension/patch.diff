@@ -1,0 +1,113 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 79f6798..f56fde6 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -320,6 +320,9 @@ pub struct SearchEngine {
+     /// the first move tried at their node (see `next_discrepancies`). Slot `p` is the count for
+     /// the line through the move being searched at ply `p`; the child at `p + 1` reads it.
+     discrepancies: [u8; PV_SIZE + 2],
++    /// Set while searching below a move extended by the PV transposition-table extension, so
++    /// the extension is taken at most once per line.
++    pv_tt_extended: bool,
+     /// MultiPV lines of the last finished iteration.
+     prev_lines: Vec<PvLine>,
+ }
+@@ -351,6 +354,7 @@ impl SearchEngine {
+             multipv: 1,
+             double_exts: [0; PV_SIZE + 2],
+             discrepancies: [0; PV_SIZE + 2],
++            pv_tt_extended: false,
+             prev_lines: Vec::new(),
+         }
+     }
+@@ -1349,9 +1353,33 @@ impl SearchEngine {
+             } else {
+                 0
+             };
++            // PV transposition-table extension: at remaining depth 1 on a full-window line, the
++            // first (hash) move goes to depth 1 instead of 0 when the entry vouches for the line
++            // (positive depth, exact or lower bound, not a mate score). Once per line.
++            let pv_tt_ext = move_count == 1
++                && depth == 1
++                && is_pv
++                && !self.pv_tt_extended
++                && hash_first == Some(mv)
++                && hash_entry.is_some_and(|e| {
++                    e.depth > 0
++                        && matches!(e.entry_type, EntryType::Exact | EntryType::LowerBound)
++                        && !is_mate_score(e.score)
++                });
+             let mut score;
+             if move_count == 1 {
+-                score = -self.negamax(board, depth - 1 + ext, -beta, -alpha, ply + 1, None);
++                self.pv_tt_extended |= pv_tt_ext;
++                score = -self.negamax(
++                    board,
++                    depth - 1 + ext + i32::from(pv_tt_ext),
++                    -beta,
++                    -alpha,
++                    ply + 1,
++                    None,
++                );
++                if pv_tt_ext {
++                    self.pv_tt_extended = false;
++                }
+             } else {
+                 score = -self.negamax(
+                     board,
+@@ -2397,6 +2425,55 @@ mod tests {
+         assert_eq!(score, MATE_SCORE - 7, "probe at ply 6 returned {score}");
+     }
+ 
++    /// The PV transposition-table extension: a chain of cached quiet moves along the first
++    /// line gets exactly one extra step. `pv_tt_extended` preset to true is "no extension"
++    /// (what the flag does below an extended move), so the difference in nodes is the extension.
++    #[test]
++    fn pv_tt_extension_is_taken_once_along_a_cached_chain() {
++        let root = Board::from_fen("4k3/8/8/8/8/8/8/R3K3 w - - 0 1").unwrap();
++        let line = ["a1a2", "e8d8", "a2a3", "d8e8"];
++        // Cache every position of the line (root included) with the next move of the line.
++        let nodes = |extension_off: bool, cached: usize| {
++            let mut engine = SearchEngine::new();
++            engine.time_manager = TimeManager::new(&SearchLimits::infinite());
++            engine.time_manager.start();
++            let mut board = root.clone();
++            board.enable_history();
++            engine.nnue.reset(&board);
++            for (i, m) in line.iter().enumerate().take(cached) {
++                let mv = find_move(&board, m);
++                engine.tt_store(
++                    board.position_hash(),
++                    0,
++                    5,
++                    EntryType::Exact,
++                    Some(mv),
++                    None,
++                );
++                if i + 1 < line.len() {
++                    board.make_move(mv);
++                }
++            }
++            engine.pv_tt_extended = extension_off;
++            let mut b = root.clone();
++            b.enable_history();
++            engine.seed_path(&b);
++            engine.negamax(&mut b, 2, -INFINITY, INFINITY, 0, None);
++            assert!(!engine.pv_tt_extended || extension_off, "flag leaked");
++            engine.stats.nodes
++        };
++        // Root, then the three positions after one, two and three moves of the line cached.
++        assert_eq!(
++            nodes(false, 4),
++            nodes(true, 4) + 1,
++            "exactly one extra step"
++        );
++        // With only the first position cached the extension still happens (one step), and with
++        // none cached there is nothing to extend.
++        assert_eq!(nodes(false, 2), nodes(true, 2) + 1);
++        assert_eq!(nodes(false, 1), nodes(true, 1));
++    }
++
+     #[test]
+     fn test_node_limit_respected() {
+         let board = Board::starting_position();
