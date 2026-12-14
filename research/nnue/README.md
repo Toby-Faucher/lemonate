@@ -148,7 +148,7 @@ zero-padded; bigger ones, other quantisation and unknown versions are rejected.
 `nnue-trainer --stats` prints the positions per bucket; `--init FILE.f32 [--replicate-output]`
 starts from saved float weights (an old one-bucket `.f32` needs `--replicate-output`).
 
-**Recipe flags (untested for strength).** Three options, all off by default; a default run is
+**Recipe flags (untested for strength).** Four options, all off by default; a default run is
 bit-identical to the trainer without them (`tests/nnue_trainer.rs` pins the output hashes of the
 trainer before they existed). Each needs a training run on net 8's data and an SPRT against the
 same recipe without the flag before it is used for a net.
@@ -167,6 +167,17 @@ same recipe without the flag before it is used for a net.
   misses more. The train and val columns of the log are this loss, so they are not comparable
   across different `P`. Adam's step size does not depend on the gradient's scale, so the learning
   rate needs no rescaling.
+- `--sam-rho F`: sharpness-aware minimisation (Foret et al. 2021, "Sharpness-Aware Minimization
+  for Efficiently Improving Generalization"). Per batch: compute the gradient `g`; save the
+  weights; move them by `F * g / ||g||` (`||g||` is the L2 norm over all parameters, summed in
+  f64); compute the gradient again at the moved weights; restore the weights; take the Adam step
+  with the second gradient. It aims for flatter minima that generalise better, at twice the
+  gradient cost per batch (training takes about twice as long). `F = 0`, the default, is off and
+  gives the same bytes as a run without the flag; `F` is a length in weight space, the paper uses
+  0.05 for networks trained with SGD. The train column of the log is the loss at the unmoved
+  weights. A batch whose gradient is zero or not finite takes the plain step. The two gradients
+  use the same thread reduction as a normal run, so a run repeats bit for bit for a given
+  `--threads`, and other thread counts differ only by float rounding of the batch sums.
 
 **Comparable validation and duplicate boards (2026-12-14).** Without `--val` the trainer holds out
 whole games of its own data (`--validation`), so the val loss of two nets trained on different
