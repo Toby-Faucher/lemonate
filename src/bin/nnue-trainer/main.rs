@@ -13,7 +13,9 @@
 //! ```
 
 use lemonate::nnue::data::{ChessBoard, RECORD_SIZE};
-use lemonate::nnue::{BUCKETS, HIDDEN, INPUTS, NetHeader, QA, QB, SCALE, bucket};
+use lemonate::nnue::{
+    BUCKETS, HIDDEN, INPUTS, MAX_OUTPUT_WEIGHT, NetHeader, QA, QB, SCALE, bucket,
+};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -225,6 +227,14 @@ fn replicate_output(p: &mut [f32]) {
     }
 }
 
+/// Error naming the first weight that is NaN or infinite.
+fn check_finite(p: &[f32]) -> Result<(), String> {
+    match p.iter().position(|x| !x.is_finite()) {
+        Some(i) => Err(format!("weight {i} is {} (not finite)", p[i])),
+        None => Ok(()),
+    }
+}
+
 /// Float weights from a `.f32` file written by [`save`]. A file of the one-bucket layout (nets
 /// 1-8) is widened with `replicate`; it is an error without it, so a bucketed run never
 /// starts from a different layout by accident.
@@ -235,6 +245,7 @@ fn load_init(path: &std::path::Path, replicate: bool) -> Result<Vec<f32>, String
         return Err(format!("{}: not a whole number of f32", path.display()));
     }
     let mut w: Vec<f32> = words.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    check_finite(&w).map_err(|e| format!("{}: {e}", path.display()))?;
     match (w.len(), replicate) {
         (PARAMS, false) => Ok(w),
         (V1_PARAMS, true) => {
@@ -370,7 +381,10 @@ fn quantise(p: &[f32]) -> Vec<u8> {
         out.extend_from_slice(&q(w, QA).to_le_bytes());
     }
     for &w in &p[OW..OB] {
-        out.extend_from_slice(&q(w, QB).to_le_bytes());
+        // The engine rejects larger output weights; a warm start can carry weights past CLIP.
+        let max = f32::from(MAX_OUTPUT_WEIGHT);
+        let qw = (w * QB as f32).round().clamp(-max, max) as i16;
+        out.extend_from_slice(&qw.to_le_bytes());
     }
     for &w in &p[OB..] {
         out.extend_from_slice(&q(w, QA * QB).to_le_bytes());
@@ -379,6 +393,10 @@ fn quantise(p: &[f32]) -> Vec<u8> {
 }
 
 fn save(cfg: &Config, p: &[f32], suffix: &str) {
+    if let Err(e) = check_finite(p) {
+        eprintln!("training diverged, not writing the net: {e}");
+        std::process::exit(1);
+    }
     let path = if suffix.is_empty() {
         cfg.out.clone()
     } else {
@@ -633,6 +651,7 @@ mod tests {
         for b in 0..BUCKETS {
             p[OB + b] = 0.01 * b as f32;
             p[OW + b * 2 * H] = 0.1 * b as f32;
+            p[OW + b * 2 * H + 1] = 5.0 * (b as f32 - 3.5); // far past CLIP: clamped, still loads
         }
         let bytes = quantise(&p);
         assert_eq!(bytes.len(), lemonate::nnue::HEADER_SIZE + 2 * PARAMS);
@@ -735,5 +754,32 @@ mod tests {
                 "{fen}: trainer {float} engine {int}"
             );
         }
+    }
+
+    /// NaN or infinite weights are rejected with their index, on load and before saving.
+    #[test]
+    fn non_finite_weights_are_rejected() {
+        let mut w: Vec<f32> = (0..PARAMS).map(|i| (i % 89) as f32 * 0.01).collect();
+        assert_eq!(check_finite(&w), Ok(()));
+        let idx = OB + BUCKETS - 1;
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            w[idx] = bad;
+            let e = check_finite(&w).unwrap_err();
+            assert!(e.starts_with(&format!("weight {idx} is ")), "{e}");
+            let path = write_f32("nan.f32", &w);
+            let e = load_init(&path, false).unwrap_err();
+            std::fs::remove_file(&path).unwrap();
+            assert!(e.contains(&format!("weight {idx} is ")), "{e}");
+        }
+        // The one-bucket layout too, with the bias NaN.
+        let mut old: Vec<f32> = vec![0.1; V1_PARAMS];
+        old[V1_PARAMS - 1] = f32::NAN;
+        let path = write_f32("nan-v1.f32", &old);
+        let e = load_init(&path, true).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            e.contains(&format!("weight {} is NaN", V1_PARAMS - 1)),
+            "{e}"
+        );
     }
 }
