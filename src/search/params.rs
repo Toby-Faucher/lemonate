@@ -99,6 +99,13 @@ tunables! {
     HISTORY_MALUS_MUL = 31, 8, 96, 3.0;
     /// Quiescence delta pruning: slack added to the captured piece's value.
     QS_DELTA_MARGIN = 230, 50, 400, 12.0;
+    /// Material scaling of the static eval: constant term of the scale, out of 1024.
+    MAT_SCALE_BASE = 700, 300, 1000, 40.0;
+    /// Material scaling: the non-pawn material (both sides, N=B=300, R=500, Q=900) is divided
+    /// by this and added to the scale.
+    MAT_SCALE_NPM_DIV = 32, 8, 128, 3.0;
+    /// Material scaling: added to the scale for every pawn on the board.
+    MAT_SCALE_PAWN = 8, 0, 32, 1.0;
 }
 
 /// Read a tunable: the const in a normal build, the live UCI value in a tune build.
