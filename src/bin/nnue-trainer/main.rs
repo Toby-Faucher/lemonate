@@ -23,11 +23,15 @@ use lemonate::nnue::data::{ChessBoard, RECORD_SIZE};
 use lemonate::nnue::{
     BUCKETS, HIDDEN, INPUTS, MAX_OUTPUT_WEIGHT, NetHeader, QA, QB, SCALE, bucket,
 };
+use std::collections::HashMap;
 use std::io::Write;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Instant;
 
 const H: usize = HIDDEN;
+/// Most worker threads `--threads` accepts; each holds a full gradient vector.
+const MAX_THREADS: usize = 256;
 /// Weights are kept within this bound so the quantised i16 values cannot overflow.
 const CLIP: f32 = 1.98;
 
@@ -110,6 +114,9 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             _ => {}
         }
         let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        if v.starts_with("--") {
+            return Err(format!("{flag} needs a value, got the flag {v}"));
+        }
         let bad = format!("{flag}: bad value {v}");
         match flag.as_str() {
             "--data" => cfg.data.push(PathBuf::from(v)),
@@ -128,8 +135,34 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
-    if cfg.data.is_empty() || cfg.threads == 0 || cfg.batch == 0 {
+    if cfg.data.is_empty() {
         return Err("--data is required".into());
+    }
+    if cfg.threads == 0 || cfg.threads > MAX_THREADS {
+        return Err(format!("--threads must be 1 to {MAX_THREADS}"));
+    }
+    if cfg.batch == 0 {
+        return Err("--batch must be at least 1".into());
+    }
+    if cfg.limit == 0 {
+        return Err("--limit must be at least 1".into());
+    }
+    if !cfg.stats {
+        if cfg.epochs == 0 {
+            return Err("--epochs must be at least 1".into());
+        }
+        if !(cfg.lr.is_finite() && cfg.lr > 0.0) {
+            return Err(format!("--lr {} must be a finite number above 0", cfg.lr));
+        }
+        if !(0.0..=1.0).contains(&cfg.wdl) {
+            return Err(format!("--wdl {} must be between 0 and 1", cfg.wdl));
+        }
+        if !(0.0..1.0).contains(&cfg.validation) {
+            return Err(format!(
+                "--validation {} must be at least 0 and below 1 (a fraction of the games)",
+                cfg.validation
+            ));
+        }
     }
     if !cfg.stats && cfg.out.as_os_str().is_empty() {
         return Err("--out is required (or --stats)".into());
@@ -195,33 +228,137 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-fn load(cfg: &Config) -> Vec<ChessBoard> {
+/// The positions of every `.bin` file under the data directories, with the index of the file
+/// each came from (`files[i]` belongs to `boards[i]`).
+struct Loaded {
+    boards: Vec<ChessBoard>,
+    files: Vec<u32>,
+}
+
+/// Reads the `.bin` files of `dirs` in name order, stopping once `limit` positions are in. A
+/// missing directory, a directory without data, a file that is not a whole number of records
+/// (a truncated copy) and a record that is not a position are all errors naming the file.
+fn load_dirs(dirs: &[PathBuf], limit: usize) -> Result<Loaded, String> {
     let mut files = Vec::new();
-    for dir in &cfg.data {
-        for e in std::fs::read_dir(dir).expect("read data dir") {
-            let p = e.expect("dir entry").path();
+    for dir in dirs {
+        let entries =
+            std::fs::read_dir(dir).map_err(|e| format!("data directory {}: {e}", dir.display()))?;
+        let before = files.len();
+        for e in entries {
+            let p = e
+                .map_err(|e| format!("data directory {}: {e}", dir.display()))?
+                .path();
             if p.extension().is_some_and(|x| x == "bin") {
                 files.push(p);
             }
         }
+        if files.len() == before {
+            return Err(format!("no .bin files in {}", dir.display()));
+        }
     }
     files.sort();
-    let mut out = Vec::new();
-    for f in files {
-        let bytes = std::fs::read(&f).expect("read data file");
+    let mut out = Loaded {
+        boards: Vec::new(),
+        files: Vec::new(),
+    };
+    for (index, f) in files.iter().enumerate() {
+        let bytes = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
         let (records, rest) = bytes.as_chunks::<RECORD_SIZE>();
-        assert!(
-            rest.is_empty(),
-            "{} is not a whole number of records",
-            f.display()
-        );
-        out.extend(records.iter().map(ChessBoard::from_bytes));
-        if out.len() >= cfg.limit {
-            out.truncate(cfg.limit);
+        if !rest.is_empty() {
+            return Err(format!(
+                "{} is {} bytes, not a whole number of {RECORD_SIZE}-byte records (truncated?)",
+                f.display(),
+                bytes.len()
+            ));
+        }
+        for (i, rec) in records.iter().enumerate() {
+            let cb = ChessBoard::from_bytes(rec);
+            cb.validate()
+                .map_err(|e| format!("{}: record {i}: {e}", f.display()))?;
+            out.boards.push(cb);
+            out.files.push(index as u32);
+        }
+        if out.boards.len() >= limit {
+            out.boards.truncate(limit);
+            out.files.truncate(limit);
             break;
         }
     }
-    out
+    if out.boards.is_empty() {
+        return Err("the data holds no positions".into());
+    }
+    if u32::try_from(out.boards.len()).is_err() {
+        return Err(format!(
+            "{} positions are more than the trainer indexes (use --limit)",
+            out.boards.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Splits off a validation set made of whole games, so no game has positions on both sides.
+///
+/// A position's game is its file and the game id `datagen` stores in the record (see
+/// `ChessBoard::game_id`). Files from before that hold id 0 throughout, so for them a game is a
+/// whole file: coarser, but still never split. Games are picked in a seeded random order until
+/// about `fraction` of the positions (at most 200,000) are chosen; a game that would take the
+/// set past twice that, or leave nothing to train on, is left out. Returns `(validation, train)`
+/// and the number of games in the validation set.
+fn split_by_game(
+    data: Loaded,
+    fraction: f64,
+    rng: &mut Rng,
+) -> (Vec<ChessBoard>, Vec<ChessBoard>, usize) {
+    let Loaded { mut boards, files } = data;
+    let total = boards.len();
+    let target = ((total as f64 * fraction) as usize).min(200_000);
+    // Games in order of first appearance, each a list of runs of consecutive positions.
+    let mut index: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut games: Vec<(usize, Vec<Range<usize>>)> = Vec::new();
+    let mut start = 0;
+    while start < total {
+        let key = (files[start], boards[start].game_id());
+        let mut end = start + 1;
+        while end < total && (files[end], boards[end].game_id()) == key {
+            end += 1;
+        }
+        let g = *index.entry(key).or_insert_with(|| {
+            games.push((0, Vec::new()));
+            games.len() - 1
+        });
+        games[g].0 += end - start;
+        games[g].1.push(start..end);
+        start = end;
+    }
+    let mut order: Vec<usize> = (0..games.len()).collect();
+    rng.shuffle(&mut order);
+    let mut is_val = vec![false; total];
+    let (mut taken, mut n_games) = (0, 0);
+    for g in order {
+        if taken >= target {
+            break;
+        }
+        let (len, runs) = &games[g];
+        if taken + len > 2 * target || taken + len >= total {
+            continue;
+        }
+        taken += len;
+        n_games += 1;
+        for r in runs {
+            is_val[r.clone()].fill(true);
+        }
+    }
+    let mut val = Vec::with_capacity(taken);
+    let mut i = 0;
+    boards.retain(|b| {
+        let v = is_val[i];
+        i += 1;
+        if v {
+            val.push(*b);
+        }
+        !v
+    });
+    (val, boards, n_games)
 }
 
 /// xorshift64*; drives the shuffles and the initial weights.
@@ -477,33 +614,45 @@ fn lr_at(cfg: &Config, epoch: usize) -> f32 {
 /// The engine's v2 file (see `lemonate::nnue::NetHeader`): the 32-byte header, then little-endian
 /// i16 feature weights `[INPUTS][H]` x QA, feature bias `[H]` x QA, output weights
 /// `[BUCKETS][2H]` x QB, output bias `[BUCKETS]` x QA*QB.
-fn quantise(p: &[f32]) -> Vec<u8> {
-    let q = |x: f32, s: i32| -> i16 { (x * s as f32).round().clamp(-32767.0, 32767.0) as i16 };
+///
+/// A weight that does not fit its quantised range is an error naming it, never a silent clamp:
+/// the clip during training keeps every weight inside, so one outside means a bad warm start
+/// or a diverged run, and a clamped net would play differently from the one trained.
+fn quantise(p: &[f32]) -> Result<Vec<u8>, String> {
+    if p.len() != PARAMS {
+        return Err(format!("{} weights, expected {PARAMS}", p.len()));
+    }
+    check_finite(p)?;
     let mut out = Vec::with_capacity(lemonate::nnue::HEADER_SIZE + 2 * PARAMS);
     out.extend_from_slice(&NetHeader::current().to_bytes());
-    for &w in &p[FW..FB] {
-        out.extend_from_slice(&q(w, QA).to_le_bytes());
-    }
-    for &w in &p[FB..OW] {
-        out.extend_from_slice(&q(w, QA).to_le_bytes());
-    }
-    for &w in &p[OW..OB] {
-        // The engine rejects larger output weights; a warm start can carry weights past CLIP.
-        let max = f32::from(MAX_OUTPUT_WEIGHT);
-        let qw = (w * QB as f32).round().clamp(-max, max) as i16;
-        out.extend_from_slice(&qw.to_le_bytes());
-    }
-    for &w in &p[OB..] {
-        out.extend_from_slice(&q(w, QA * QB).to_le_bytes());
-    }
-    out
+    let mut block = |name: &str, weights: &[f32], scale: i32, max: i16| {
+        for (i, &x) in weights.iter().enumerate() {
+            let v = (x * scale as f32).round();
+            if v.abs() > f32::from(max) {
+                return Err(format!(
+                    "{name} {i} is {x}: x {scale} = {v} is outside the quantised range +-{max}"
+                ));
+            }
+            out.extend_from_slice(&(v as i16).to_le_bytes());
+        }
+        Ok(())
+    };
+    block("feature weight", &p[FW..FB], QA, i16::MAX)?;
+    block("feature bias", &p[FB..OW], QA, i16::MAX)?;
+    block("output weight", &p[OW..OB], QB, MAX_OUTPUT_WEIGHT)?;
+    block("output bias", &p[OB..], QA * QB, i16::MAX)?;
+    // What the engine would do with the file: the only check that covers its whole range
+    // rules (the accumulator sums, not just each weight).
+    lemonate::nnue::Network::from_bytes(&out)
+        .map_err(|e| format!("the engine would not load this net: {e}"))?;
+    Ok(out)
 }
 
 fn save(cfg: &Config, p: &[f32], suffix: &str) {
-    if let Err(e) = check_finite(p) {
-        eprintln!("training diverged, not writing the net: {e}");
+    let net = quantise(p).unwrap_or_else(|e| {
+        eprintln!("not writing the net: {e}");
         std::process::exit(1);
-    }
+    });
     let path = if suffix.is_empty() {
         cfg.out.clone()
     } else {
@@ -511,7 +660,7 @@ fn save(cfg: &Config, p: &[f32], suffix: &str) {
     };
     let tmp = path.with_extension("tmp");
     let mut f = std::fs::File::create(&tmp).expect("create net file");
-    f.write_all(&quantise(p)).expect("write net");
+    f.write_all(&net).expect("write net");
     // The float weights too, to continue training later.
     let raw: Vec<u8> = p.iter().flat_map(|x| x.to_le_bytes()).collect();
     std::fs::write(path.with_extension("f32"), raw).expect("write f32 weights");
@@ -559,23 +708,29 @@ fn main() {
     };
     let t0 = Instant::now();
     let mut rng = Rng(cfg.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let mut boards = load(&cfg);
-    print_bucket_stats(&bucket_counts(&boards));
+    let data = load_dirs(&cfg.data, cfg.limit).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    print_bucket_stats(&bucket_counts(&data.boards));
     if cfg.stats {
         return;
     }
-    rng.shuffle(&mut boards);
-    let samples = boards;
-    let n_val = ((samples.len() as f64 * cfg.validation) as usize).min(200_000);
-    let (val, train) = samples.split_at(n_val);
+    let total = data.boards.len();
+    let (val, train, val_games) = split_by_game(data, cfg.validation, &mut rng);
+    let (val, train) = (&val[..], &train[..]);
     eprintln!(
-        "loaded {} positions ({} train, {} validation) in {:.1} s; hidden {H}, {BUCKETS} buckets, {} threads",
-        samples.len(),
+        "loaded {total} positions ({} train, {} validation from {val_games} whole game(s)) in {:.1} s; hidden {H}, {BUCKETS} buckets, {} threads",
         train.len(),
         val.len(),
         t0.elapsed().as_secs_f64(),
         cfg.threads
     );
+    if val.is_empty() && cfg.validation > 0.0 {
+        eprintln!(
+            "warning: no validation set: the data has too few games (files without game ids count as one game each)"
+        );
+    }
     if train.is_empty() {
         eprintln!("no training data");
         std::process::exit(1);
@@ -1039,9 +1194,9 @@ mod tests {
         for b in 0..BUCKETS {
             p[OB + b] = 0.01 * b as f32;
             p[OW + b * 2 * H] = 0.1 * b as f32;
-            p[OW + b * 2 * H + 1] = 5.0 * (b as f32 - 3.5); // far past CLIP: clamped, still loads
+            p[OW + b * 2 * H + 1] = 1.9 * (b as f32 - 3.5) / 3.5; // within CLIP
         }
-        let bytes = quantise(&p);
+        let bytes = quantise(&p).unwrap();
         assert_eq!(bytes.len(), lemonate::nnue::HEADER_SIZE + 2 * PARAMS);
         let (header, _) = NetHeader::parse(&bytes).unwrap();
         assert_eq!(header, NetHeader::current());
@@ -1120,7 +1275,7 @@ mod tests {
             }
             p[OB + b] = 0.5 * (b as f32 - 3.5);
         }
-        let net = lemonate::nnue::Network::from_bytes(&quantise(&p)).unwrap();
+        let net = lemonate::nnue::Network::from_bytes(&quantise(&p).unwrap()).unwrap();
         let fens = [
             "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
             "4k3/8/8/8/8/8/PP6/3RK1NR w - - 0 1",
@@ -1169,5 +1324,264 @@ mod tests {
             e.contains(&format!("weight {} is NaN", V1_PARAMS - 1)),
             "{e}"
         );
+    }
+
+    /// A weight outside the quantised range is an error naming it, not a silent clamp (the old
+    /// trainer clamped it and wrote a net that differed from the one it trained).
+    #[test]
+    fn quantise_rejects_weights_outside_the_range() {
+        let ok = init(&mut Rng(3), false);
+        quantise(&ok).unwrap();
+        let cases = [
+            (FW + 5, 200.0, "feature weight 5 is 200"),
+            (FB + 2, -200.0, "feature bias 2 is -200"),
+            (OW + 9, 2.0, "output weight 9 is 2"),
+            (OB + 3, 2.5, "output bias 3 is 2.5"),
+        ];
+        for (i, x, want) in cases {
+            let mut p = ok.clone();
+            p[i] = x;
+            let e = quantise(&p).unwrap_err();
+            assert!(e.contains(want), "{e}");
+            assert!(e.contains("quantised range"), "{e}");
+        }
+        // The exact limit of an output weight: 127 / 64 quantises, 128 / 64 does not.
+        let mut p = ok.clone();
+        p[OW + 9] = 127.0 / 64.0;
+        quantise(&p).unwrap();
+        p[OW + 9] = 128.0 / 64.0;
+        assert!(quantise(&p).is_err());
+        // NaN is refused by name too.
+        let mut p = ok;
+        p[FB] = f32::NAN;
+        assert!(quantise(&p).unwrap_err().contains("not finite"));
+    }
+
+    /// Positions with game ids `0..games`, `per` each, in file `file_of(game)`.
+    fn games_data(games: u32, per: usize, file_of: impl Fn(u32) -> u32) -> Loaded {
+        let board =
+            Board::from_fen("r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R b KQkq - 0 1")
+                .unwrap();
+        let mut data = Loaded {
+            boards: Vec::new(),
+            files: Vec::new(),
+        };
+        for g in 0..games {
+            for ply in 0..per {
+                let mut cb = ChessBoard::from_board(&board, ply as i16, 1);
+                cb.set_game_id(u64::from(g));
+                data.boards.push(cb);
+                data.files.push(file_of(g));
+            }
+        }
+        data
+    }
+
+    /// The validation set is whole games: no game id has positions in both sets, and nothing
+    /// is lost or duplicated.
+    #[test]
+    fn validation_split_never_splits_a_game() {
+        let data = games_data(300, 40, |g| g / 100);
+        let total = data.boards.len();
+        let (val, train, val_games) = split_by_game(data, 0.1, &mut Rng(5));
+        assert_eq!(val.len() + train.len(), total);
+        assert!(
+            val_games > 0 && val.len() == val_games * 40,
+            "{val_games} games"
+        );
+        // About 10% of 12,000 positions; whole games of 40 overshoot by less than one game.
+        assert!((1200..1240).contains(&val.len()), "{}", val.len());
+        let ids = |v: &[ChessBoard]| -> std::collections::HashSet<u32> {
+            v.iter().map(ChessBoard::game_id).collect()
+        };
+        assert!(
+            ids(&val).is_disjoint(&ids(&train)),
+            "a game is in both sets"
+        );
+        // Each game that is in a set is in it whole.
+        for set in [&val, &train] {
+            for id in ids(set) {
+                assert_eq!(set.iter().filter(|b| b.game_id() == id).count(), 40);
+            }
+        }
+        // Deterministic for a seed, different for another.
+        let again = split_by_game(games_data(300, 40, |g| g / 100), 0.1, &mut Rng(5));
+        assert_eq!(again.0, val);
+        let other = split_by_game(games_data(300, 40, |g| g / 100), 0.1, &mut Rng(6));
+        assert_ne!(other.0, val);
+    }
+
+    /// The same game id in two files is two games; a game's id repeating after a gap in one file
+    /// (a merged, shuffled file) is still one game.
+    #[test]
+    fn games_are_keyed_by_file_and_id_and_not_by_adjacency() {
+        // Ids 0..20 in files 0 and 1: 40 games of 10.
+        let data = games_data(40, 10, |g| g / 20);
+        let mut data = Loaded {
+            boards: data
+                .boards
+                .iter()
+                .map(|b| {
+                    let mut b = *b;
+                    b.set_game_id(u64::from(b.game_id() % 20));
+                    b
+                })
+                .collect(),
+            files: data.files,
+        };
+        // Interleave the positions of a file so games are no longer adjacent.
+        let n = data.boards.len();
+        let order: Vec<usize> = (0..n).map(|i| (i * 7) % n).collect();
+        data.boards = order.iter().map(|&i| data.boards[i]).collect();
+        data.files = order.iter().map(|&i| data.files[i]).collect();
+        let (val, train, games) = split_by_game(data, 0.2, &mut Rng(2));
+        assert_eq!(games * 10, val.len());
+        // Per (file, id) pair, positions are all in val or all in train: count them per set.
+        let key = |b: &ChessBoard| b.game_id();
+        let mut in_val = std::collections::HashMap::new();
+        for b in &val {
+            *in_val.entry(key(b)).or_insert(0) += 1;
+        }
+        // An id that is in val may also be in train only through the other file's game of that
+        // id, so its val count is a multiple of 10 and at most 20.
+        assert!(in_val.values().all(|&c| c == 10 || c == 20), "{in_val:?}");
+        assert_eq!(val.len() + train.len(), 400);
+    }
+
+    /// Data with no game ids (old files) is split by file; a lone file cannot be split.
+    #[test]
+    fn legacy_files_split_by_file_and_a_lone_file_gets_no_validation() {
+        let legacy = |files: u32| {
+            let mut d = games_data(files, 100, |g| g);
+            d.boards.iter_mut().for_each(|b| b.extra = [0; 3]);
+            d
+        };
+        let (val, train, games) = split_by_game(legacy(10), 0.2, &mut Rng(1));
+        assert_eq!((val.len(), train.len(), games), (200, 800, 2));
+        let (val, train, games) = split_by_game(legacy(1), 0.2, &mut Rng(1));
+        assert_eq!((val.len(), train.len(), games), (0, 100, 0));
+        // A game bigger than twice the target is not taken either.
+        let (val, _, games) = split_by_game(legacy(10), 0.02, &mut Rng(1));
+        assert_eq!((val.len(), games), (0, 0));
+        // Validation 0: no set.
+        assert_eq!(split_by_game(legacy(10), 0.0, &mut Rng(1)).0.len(), 0);
+    }
+
+    fn parse(extra: &[&str]) -> Result<Config, String> {
+        let mut args = vec!["--data", "d", "--out", "o"];
+        args.extend_from_slice(extra);
+        parse_from(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn numeric_flags_are_range_checked() {
+        for (flags, want) in [
+            (&["--epochs", "0"][..], "--epochs must be at least 1"),
+            (&["--threads", "0"], "--threads must be 1 to"),
+            (&["--threads", "100000"], "--threads must be 1 to"),
+            (&["--batch", "0"], "--batch must be at least 1"),
+            (&["--limit", "0"], "--limit must be at least 1"),
+            (&["--lr", "0"], "--lr 0 must be a finite number above 0"),
+            (&["--lr", "-1"], "--lr -1"),
+            (&["--lr", "NaN"], "--lr NaN"),
+            (&["--lr", "inf"], "--lr inf"),
+            (&["--wdl", "1.5"], "--wdl 1.5 must be between 0 and 1"),
+            (&["--wdl", "NaN"], "--wdl NaN"),
+            (&["--validation", "1"], "--validation 1 must be"),
+            (&["--validation", "-0.1"], "--validation -0.1"),
+            (
+                &["--out", "--epochs"],
+                "--out needs a value, got the flag --epochs",
+            ),
+            (&["--epochs"], "--epochs needs a value"),
+        ] {
+            let e = parse(flags).unwrap_err();
+            assert!(e.contains(want), "{flags:?}: {e}");
+        }
+        // The edges that are fine, and --stats needing none of the training numbers.
+        parse(&["--wdl", "0", "--validation", "0", "--lr", "1e-9"]).unwrap();
+        parse(&["--wdl", "1"]).unwrap();
+        let stats = ["--data", "d", "--stats", "--epochs", "0"].map(String::from);
+        parse_from(&stats).unwrap();
+        // No --data.
+        let none = ["--out", "o"].map(String::from);
+        assert_eq!(parse_from(&none).unwrap_err(), "--data is required");
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("nnue-trainer-load-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_records(path: &std::path::Path, records: &[ChessBoard]) {
+        let bytes: Vec<u8> = records.iter().flat_map(|r| r.to_bytes()).collect();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Missing, empty, truncated and corrupt data are errors that name the file, not panics.
+    #[test]
+    fn bad_data_is_an_error_not_a_panic() {
+        let board = Board::from_fen("4k3/8/8/8/8/8/PP6/3RK1NR w - - 0 1").unwrap();
+        let good = ChessBoard::from_board(&board, 10, 1);
+        let dir = scratch_dir("bad");
+        let load =
+            |d: &std::path::Path| load_dirs(&[d.to_path_buf()], usize::MAX).map(|l| l.boards.len());
+
+        let missing = dir.join("nope");
+        assert!(load(&missing).unwrap_err().contains("data directory"));
+        assert!(load(&dir).unwrap_err().contains("no .bin files"));
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        assert!(load(&dir).unwrap_err().contains("no .bin files"));
+
+        write_records(&dir.join("a.bin"), &[good, good]);
+        assert_eq!(load(&dir), Ok(2));
+        // Truncated by one byte: names the file and the size.
+        let mut bytes = std::fs::read(dir.join("a.bin")).unwrap();
+        bytes.pop();
+        std::fs::write(dir.join("a.bin"), &bytes).unwrap();
+        let e = load(&dir).unwrap_err();
+        assert!(
+            e.contains("a.bin") && e.contains("63 bytes") && e.contains("truncated"),
+            "{e}"
+        );
+        // An empty file is no data.
+        std::fs::write(dir.join("a.bin"), []).unwrap();
+        assert!(load(&dir).unwrap_err().contains("no positions"));
+
+        // Corrupt records: each field a trainer indexes with.
+        let mut bad = good;
+        bad.pcs[0] = 0x0F; // piece code 15: colour 1, piece 7
+        write_records(&dir.join("a.bin"), &[good, bad]);
+        let e = load(&dir).unwrap_err();
+        assert!(
+            e.contains("a.bin: record 1:") && e.contains("not a piece"),
+            "{e}"
+        );
+        let mut bad = good;
+        bad.result = 7;
+        write_records(&dir.join("a.bin"), &[bad]);
+        assert!(load(&dir).unwrap_err().contains("result 7"));
+        let mut bad = good;
+        bad.occ = !0; // 64 pieces would overflow the 32-slot sample
+        write_records(&dir.join("a.bin"), &[bad]);
+        assert!(load(&dir).unwrap_err().contains("64 pieces"));
+        // Random bytes.
+        let noise: Vec<u8> = (0..320u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        std::fs::write(dir.join("a.bin"), noise).unwrap();
+        assert!(load(&dir).is_err());
+
+        // --limit keeps the first positions and still validates what it reads.
+        write_records(&dir.join("a.bin"), &[good, good, good]);
+        write_records(&dir.join("b.bin"), &[good]);
+        let l = load_dirs(std::slice::from_ref(&dir), 2).unwrap();
+        assert_eq!((l.boards.len(), l.files.clone()), (2, vec![0, 0]));
+        let l = load_dirs(std::slice::from_ref(&dir), usize::MAX).unwrap();
+        assert_eq!(l.files, vec![0, 0, 0, 1]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

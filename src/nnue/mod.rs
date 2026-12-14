@@ -33,6 +33,14 @@ pub const SCALE: i32 = 400;
 pub const NET_NAME: &str = "lemonate-1.nnue";
 static NET_BYTES: &[u8] = include_bytes!("../../nets/lemonate-1.nnue");
 
+/// FNV-1a 64 of the embedded net's bytes: tells two builds with different nets apart (the data
+/// generator records it in its settings fingerprint).
+pub fn embedded_net_hash() -> u64 {
+    NET_BYTES.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 /// Output bucket of a position with `piece_count` pieces (kings included): `(n - 2) / 4`,
 /// at most `BUCKETS - 1`. So 2-5 pieces share bucket 0 and 30-32 pieces (the start position)
 /// bucket 7. The trainer uses this same function.
@@ -106,6 +114,9 @@ pub enum NetError {
     BadBuckets,
     /// An output weight outside +-MAX_OUTPUT_WEIGHT: its product with an accumulator would wrap i16.
     OutputWeightRange(i16),
+    /// Some position the piece limits allow would sum a hidden neuron past i16, where the
+    /// accumulators silently wrap: the worst-case sum of `neuron` (feature bias plus weights).
+    AccumulatorRange { neuron: usize, sum: i32 },
 }
 
 impl std::fmt::Display for NetError {
@@ -124,6 +135,11 @@ impl std::fmt::Display for NetError {
             NetError::OutputWeightRange(w) => {
                 write!(f, "output weight {w} is outside +-{MAX_OUTPUT_WEIGHT}")
             }
+            NetError::AccumulatorRange { neuron, sum } => write!(
+                f,
+                "hidden neuron {neuron} can sum to {sum}, outside the i16 range of the accumulators \
+                 (feature weights too large for QA = {QA})"
+            ),
         }
     }
 }
@@ -281,12 +297,92 @@ impl Network {
         net.output_bias[..buckets]
             .iter_mut()
             .for_each(|w| *w = next());
+        net.check_accumulator_range(hidden)?;
         if replicate {
             let (row, bias) = (net.output_weights[0], net.output_bias[0]);
             net.output_weights.fill(row);
             net.output_bias.fill(bias);
         }
         Ok(net)
+    }
+
+    /// Rejects a net whose accumulators could wrap. They add and subtract i16 rows with wrapping
+    /// arithmetic, which is right only while the true sum fits i16, so this bounds the sum of
+    /// every hidden neuron over all positions the piece limits allow (see [`neuron_range`]).
+    fn check_accumulator_range(&self, hidden: usize) -> Result<(), NetError> {
+        for neuron in 0..hidden {
+            let (hi, lo) = self.neuron_range(neuron);
+            let sum = if hi > i32::from(i16::MAX) { hi } else { lo };
+            if hi > i32::from(i16::MAX) || lo < i32::from(i16::MIN) {
+                return Err(NetError::AccumulatorRange { neuron, sum });
+            }
+        }
+        Ok(())
+    }
+
+    /// Largest and smallest value hidden neuron `n` can reach, over both perspectives and every
+    /// position with at most one king, 15 other pieces, 8 pawns, 10 knights, bishops or rooks
+    /// and 9 queens per side.
+    fn neuron_range(&self, n: usize) -> (i32, i32) {
+        let bias = i32::from(self.feature_bias[n]);
+        let (mut hi, mut lo) = (i32::MIN, i32::MAX);
+        for persp in [Color::White, Color::Black] {
+            let sum = |sign| {
+                [Color::White, Color::Black]
+                    .iter()
+                    .map(|&side| self.extreme_side_sum(persp, side, n, sign))
+                    .sum::<i32>()
+            };
+            hi = hi.max(bias + sum(1));
+            lo = lo.min(bias + sum(-1));
+        }
+        (hi, lo)
+    }
+
+    /// Largest (or, with `sign = -1`, smallest) total one side's pieces can add to hidden neuron
+    /// `n` seen from `persp`: one king, at most 15 other pieces, at most 8 pawns (ranks 2-7),
+    /// 10 knights, bishops or rooks and 9 queens (promotions). Greedy is exact for these
+    /// per-type caps under one total cap.
+    fn extreme_side_sum(&self, persp: Color, side: Color, n: usize, sign: i32) -> i32 {
+        let piece = |pt| Piece {
+            piece_type: pt,
+            color: side,
+        };
+        let row = |pt, sq: usize| {
+            sign * i32::from(
+                self.feature_weights[feature(persp, piece(pt), Square::from_index(sq))][n],
+            )
+        };
+        let king = (0..64).map(|sq| row(PieceType::King, sq)).max().unwrap();
+        let mut others: Vec<(i32, PieceType)> = Vec::new();
+        for pt in [
+            PieceType::Pawn,
+            PieceType::Knight,
+            PieceType::Bishop,
+            PieceType::Rook,
+            PieceType::Queen,
+        ] {
+            let squares = if pt == PieceType::Pawn { 8..56 } else { 0..64 };
+            others.extend(squares.map(|sq| (row(pt, sq), pt)).filter(|(v, _)| *v > 0));
+        }
+        others.sort_by_key(|(v, _)| std::cmp::Reverse(*v));
+        let cap = |pt| match pt {
+            PieceType::Pawn => 8,
+            PieceType::Queen => 9,
+            _ => 10,
+        };
+        let (mut total, mut taken, mut per_type) = (king, 0, [0; 6]);
+        for (v, pt) in others {
+            if taken == 15 {
+                break;
+            }
+            if per_type[pt as usize] < cap(pt) {
+                per_type[pt as usize] += 1;
+                taken += 1;
+                total += v;
+            }
+        }
+        sign * total
     }
 
     /// The embedded net.
@@ -613,52 +709,6 @@ fn update(net: &Network, prev: &Accumulator, e: &mut Entry) {
 mod tests {
     use super::*;
 
-    /// Largest (or, with `sign = -1`, smallest) total one side's pieces can add to hidden neuron
-    /// `n` seen from `persp`: one king, at most 15 other pieces, at most 8 pawns (ranks 2-7),
-    /// 10 knights, bishops or rooks and 9 queens (promotions). Greedy is exact for these
-    /// per-type caps under one total cap.
-    fn extreme_side_sum(net: &Network, persp: Color, side: Color, n: usize, sign: i32) -> i32 {
-        let piece = |pt| Piece {
-            piece_type: pt,
-            color: side,
-        };
-        let row = |pt, sq: usize| {
-            sign * i32::from(
-                net.feature_weights[feature(persp, piece(pt), Square::from_index(sq))][n],
-            )
-        };
-        let king = (0..64).map(|sq| row(PieceType::King, sq)).max().unwrap();
-        let mut others: Vec<(i32, PieceType)> = Vec::new();
-        for pt in [
-            PieceType::Pawn,
-            PieceType::Knight,
-            PieceType::Bishop,
-            PieceType::Rook,
-            PieceType::Queen,
-        ] {
-            let squares = if pt == PieceType::Pawn { 8..56 } else { 0..64 };
-            others.extend(squares.map(|sq| (row(pt, sq), pt)).filter(|(v, _)| *v > 0));
-        }
-        others.sort_by_key(|(v, _)| std::cmp::Reverse(*v));
-        let cap = |pt| match pt {
-            PieceType::Pawn => 8,
-            PieceType::Queen => 9,
-            _ => 10,
-        };
-        let (mut total, mut taken, mut per_type) = (king, 0, [0; 6]);
-        for (v, pt) in others {
-            if taken == 15 {
-                break;
-            }
-            if per_type[pt as usize] < cap(pt) {
-                per_type[pt as usize] += 1;
-                taken += 1;
-                total += v;
-            }
-        }
-        sign * total
-    }
-
     /// The accumulators add and subtract i16 rows with wrapping arithmetic, which gives the
     /// right answer only when the true sum fits i16. Check that it does for every position the
     /// piece limits allow, for every neuron of the embedded net.
@@ -666,19 +716,15 @@ mod tests {
     fn accumulators_cannot_overflow_i16() {
         let net = Network::embedded();
         let mut worst = (0, 0);
-        for persp in [Color::White, Color::Black] {
-            for n in 0..HIDDEN {
-                let bias = i32::from(net.feature_bias[n]);
-                let side = |c, sign| extreme_side_sum(net, persp, c, n, sign);
-                let hi = bias + side(Color::White, 1) + side(Color::Black, 1);
-                let lo = bias + side(Color::White, -1) + side(Color::Black, -1);
-                worst = (worst.0.max(hi), worst.1.min(lo));
-            }
+        for n in 0..HIDDEN {
+            let (hi, lo) = net.neuron_range(n);
+            worst = (worst.0.max(hi), worst.1.min(lo));
         }
         assert!(
             worst.0 <= i32::from(i16::MAX) && worst.1 >= i32::from(i16::MIN),
             "accumulator range {worst:?} does not fit i16"
         );
+        net.check_accumulator_range(HIDDEN).unwrap();
     }
 
     /// The output layer computes `(c * w) as i16 * c` with `c` in 0..=QA, then sums 2 * HIDDEN
@@ -1041,6 +1087,63 @@ mod tests {
         }
         assert_eq!(uniform_net(42, 0).evaluate(&board), 134_400);
         assert_eq!(uniform_net(65, 0).evaluate(&board), 208_000);
+    }
+
+    /// A v1 net with zero feature weights except `weights` (`[feature][neuron] = w`), feature
+    /// bias `bias` on neuron 0 and zero elsewhere.
+    fn accumulator_net(bias: i16, weights: &[(usize, usize, i16)]) -> Vec<u8> {
+        let mut v = vec![0u8; 2 * (INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN + 1)];
+        for &(feature, neuron, w) in weights {
+            let at = 2 * (feature * HIDDEN + neuron);
+            v[at..at + 2].copy_from_slice(&w.to_le_bytes());
+        }
+        let at = 2 * INPUTS * HIDDEN;
+        v[at..at + 2].copy_from_slice(&bias.to_le_bytes());
+        v
+    }
+
+    /// A net whose accumulators could wrap i16 is rejected on load, naming the neuron; one that
+    /// reaches exactly the i16 limits loads.
+    #[test]
+    fn accumulator_overflow_is_rejected() {
+        // Own king on e1 (feature 5 * 64 + 4) is the only weight: the neuron's top is bias + w.
+        let king = 5 * 64 + 4;
+        Network::from_bytes(&accumulator_net(i16::MAX - 1, &[(king, 0, 1)])).unwrap();
+        assert_eq!(
+            err(&accumulator_net(i16::MAX, &[(king, 0, 1)])),
+            NetError::AccumulatorRange {
+                neuron: 0,
+                sum: 32768
+            }
+        );
+        // The bottom end: the negative sum of the king alone reaches -32768 and still fits.
+        Network::from_bytes(&accumulator_net(i16::MIN + 1, &[(king, 0, -1)])).unwrap();
+        assert_eq!(
+            err(&accumulator_net(i16::MIN, &[(king, 0, -1)])),
+            NetError::AccumulatorRange {
+                neuron: 0,
+                sum: -32769
+            }
+        );
+        // Many small weights add up: each side's 15 non-king pieces could all carry +2000 on
+        // neuron 5, 60,000 in all, though no single weight is out of the ordinary.
+        let mut weights = Vec::new();
+        for base in [0, 384] {
+            for pt in 0..5 {
+                for sq in 0..64 {
+                    weights.push((base + pt * 64 + sq, 5, 2000));
+                }
+            }
+        }
+        let e = err(&accumulator_net(0, &weights));
+        assert!(
+            matches!(e, NetError::AccumulatorRange { neuron: 5, sum } if sum > 32767),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("hidden neuron 5"), "{e}");
+        // Nets that were trained load: the legacy net and the embedded net.
+        Network::from_bytes(LEGACY).unwrap();
+        Network::from_bytes(NET_BYTES).unwrap();
     }
 
     /// Each bucket's output layer is used for positions of its piece count, and the rest of

@@ -70,6 +70,22 @@ nice -n 19 ionice -c3 target/release/datagen --out DIR --games 140000 --threads 
 - **Game ends:** mate, stalemate, fifty moves, dead material, threefold repetition, a 400-ply
   cap, resign (|score| >= 2000 for 4 plies), draw adjudication (from ply 80, |score| <= 10 for
   10 plies). Openings whose first search is beyond +/-1000 are redrawn.
+- **Settings fingerprint:** `DIR/datagen.fingerprint` records the settings that decide a chunk's
+  contents (nodes, soft nodes, seed, chunk size, random plies, resign flags, hash, the embedded
+  net's hash and a probe of what this build's search does). Starting again in a directory whose
+  record differs is refused with the list of differences, so a resume never appends chunks from
+  another recipe. `--threads` and `--chunks` may differ; `--games` may change when the smaller
+  count ends on a chunk boundary. A directory of chunks from before fingerprints needs
+  `--adopt-existing` once, which trusts that they came from the current settings. Truncated
+  chunk files are refused too.
+- **Distinct openings:** no two games of a run start from the same position after the random
+  plies. The openings are planned up front from the seed alone, so the run stays deterministic
+  for any thread count, resume or chunk range, and a game whose first draw was new (nearly all)
+  plays the same opening as before. With too few possible openings for the games asked for
+  (a tiny `--random-plies`), the surplus games repeat and the run says how many.
+- **Game ids:** every record stores its game number (low 24 bits) in the `extra` bytes, which
+  bulletformat leaves unused. The trainer holds out whole games for validation with it (a file
+  without ids counts as one game), so positions of one game are never in both sets.
 
 **A trap found on the way:** the first version ended a game on the first repeated position.
 68% of games then ended as "draws" by repetition (136 of 200), with only 17% of positions
