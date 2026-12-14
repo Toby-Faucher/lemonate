@@ -1,0 +1,137 @@
+diff --git a/research/experiments/0122-passer-lmp-exempt/hypothesis.md b/research/experiments/0122-passer-lmp-exempt/hypothesis.md
+new file mode 100644
+index 0000000..910089a
+--- /dev/null
++++ b/research/experiments/0122-passer-lmp-exempt/hypothesis.md
+@@ -0,0 +1,9 @@
++# Passer LMP exempt: pushes of passed pawns to the 6th/7th rank are not pruned by futility or late move pruning (exp 0122)
++
++A review of the engine's lichess games found it underrates advanced passed pawns in races (2 losses). Futility pruning and late move pruning treat a quiet pawn push like any other quiet move and skip it late in the order, although a passer on the 6th or 7th rank is a threat the static eval does not see. `is_advanced_passer_push` (src/search/mod.rs): a pawn move (never a capture or promotion, those are tactical already) onto the 6th or 7th rank counted from the mover's side, by a pawn with no enemy pawn ahead of it on its own or the adjacent files. Such moves are exempt from `futility_prunable` and `lmp_prunable` in `negamax`; LMR is unchanged.
++
++Hypothesis: searching the race pushes instead of pruning them finds the winning (and avoids the losing) pawn races, for a gain of at least 0 Elo; the cost is a few more nodes in pawn endgames.
++
++Bounds: [0, 10] (gain experiment), logistic Elo, pentanomial, 10+0.1. Base main 1f40a9b.
++
++bench 12 nodes: 1,032,266 -> 971,693. 370 lib tests pass.
+diff --git a/research/experiments/0122-passer-lmp-exempt/trace.md b/research/experiments/0122-passer-lmp-exempt/trace.md
+new file mode 100644
+index 0000000..969e9b1
+--- /dev/null
++++ b/research/experiments/0122-passer-lmp-exempt/trace.md
+@@ -0,0 +1,16 @@
++## Summary
++
++Quiet pushes of passed pawns onto the 6th/7th rank (relative) are no longer skipped by futility pruning or late move pruning, so pawn races are searched.
++
++## Tried
++
++1. "6th/7th rank" read as the destination rank of the push (relative ranks 6 and 7, from a pawn on its 5th or 6th), not the pawn's starting rank.
++2. Unit test `advanced_passer_pushes_are_passed_pawns_reaching_the_6th_or_7th_rank`.
++
++## Dropped
++
++Exempting these moves from LMR too (not asked for; kept for a later experiment). A protected-passer or distance-to-promotion refinement.
++
++## Surprises
++
++`bench 12` nodes go down, not up (the searches that are no longer cut short change the tree elsewhere).
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 79f6798..bfc78b0 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -52,10 +52,11 @@ pub use time_manager::{
+ pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTable};
+ 
+ use crate::Board;
++use crate::bitboard::{ADJACENT_FILES, Bitboard, FILES};
+ use crate::board::BoardState;
+ use crate::board::{Move, MoveType};
+ use crate::nnue::NnueStack;
+-use crate::types::PieceType;
++use crate::types::{Color, PieceType};
+ use correction::CorrectionHistory;
+ use fixed_list::FixedList;
+ use params::tp;
+@@ -131,6 +132,28 @@ fn next_discrepancies(parent: u8, move_count: usize) -> u8 {
+     parent.saturating_add(u8::from(move_count > 1))
+ }
+ 
++/// A quiet pawn push to the 6th or 7th rank (counted from the mover's side) by a passed pawn:
++/// no enemy pawn on its file or the adjacent files stands ahead of it.
++///
++/// Such pushes decide races but look like any other quiet move to the pruning rules, so
++/// futility pruning and late move pruning leave them alone.
++fn is_advanced_passer_push(board: &Board, mv: &Move) -> bool {
++    if mv.piece.piece_type != PieceType::Pawn {
++        return false;
++    }
++    let us = mv.piece.color;
++    let (to_rank, ahead) = match us {
++        Color::White => (mv.to.rank(), !0u64 << (8 * (mv.from.rank() as u32 + 1))),
++        Color::Black => (7 - mv.to.rank(), (1u64 << (8 * mv.from.rank() as u32)) - 1),
++    };
++    if !(5..=6).contains(&to_rank) {
++        return false;
++    }
++    let file = mv.from.file() as usize;
++    let front = Bitboard((FILES[file] | ADJACENT_FILES[file]).0 & ahead);
++    (board.piece_bitboard(us.opposite(), PieceType::Pawn) & front).is_empty()
++}
++
+ /// LMR table entry in 1/1024 ply (`d` <= 128, `m` <= 255).
+ #[inline]
+ fn lmr_lookup(d: usize, m: usize) -> i32 {
+@@ -1300,13 +1323,15 @@ impl SearchEngine {
+                 && move_count > 1
+                 && !is_tactical
+                 && lmr_depth <= tp!(FUTILITY_MAX_DEPTH)
+-                && static_eval + self.futility_margin(lmr_depth) <= alpha;
++                && static_eval + self.futility_margin(lmr_depth) <= alpha
++                && !is_advanced_passer_push(board, &mv);
+             let lmp_prunable = !is_pv
+                 && !in_check
+                 && depth <= tp!(LMP_MAX_DEPTH)
+                 && !is_tactical
+                 && move_count > (tp!(LMP_BASE) + depth * depth) as usize
+-                && best_score > -(MATE_SCORE - MAX_DEPTH as i32);
++                && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
++                && !is_advanced_passer_push(board, &mv);
+             let gives_check =
+                 (futility_prunable || lmp_prunable || lmr_applies).then(|| board.gives_check(&mv));
+             if futility_prunable && gives_check == Some(false) {
+@@ -3068,4 +3093,35 @@ mod tests {
+         );
+         assert!(reductions(&bad).into_iter().any(|(r, t)| r > t));
+     }
++
++    #[test]
++    fn advanced_passer_pushes_are_passed_pawns_reaching_the_6th_or_7th_rank() {
++        let passed = Board::from_fen("4k3/8/8/4P3/8/8/8/4K3 w - - 0 1").unwrap();
++        assert!(is_advanced_passer_push(
++            &passed,
++            &find_move(&passed, "e5e6")
++        ));
++        assert!(!is_advanced_passer_push(
++            &passed,
++            &find_move(&passed, "e1d2")
++        ));
++        // An enemy pawn on an adjacent file ahead of the pawn: not passed.
++        let guarded = Board::from_fen("4k3/3p4/8/4P3/8/8/8/4K3 w - - 0 1").unwrap();
++        assert!(!is_advanced_passer_push(
++            &guarded,
++            &find_move(&guarded, "e5e6")
++        ));
++        // An enemy pawn beside or behind it does not stop it being passed.
++        let behind = Board::from_fen("4k3/8/8/3pP3/3p4/8/8/4K3 w - - 0 1").unwrap();
++        assert!(is_advanced_passer_push(
++            &behind,
++            &find_move(&behind, "e5e6")
++        ));
++        // Only the push onto the 6th or 7th rank counts.
++        let early = Board::from_fen("4k3/8/8/8/4P3/8/8/4K3 w - - 0 1").unwrap();
++        assert!(!is_advanced_passer_push(&early, &find_move(&early, "e4e5")));
++        // Black counts ranks from its own side: e3-e2 is a push to its 7th.
++        let black = Board::from_fen("4k3/8/8/8/8/4p3/8/K7 b - - 0 1").unwrap();
++        assert!(is_advanced_passer_push(&black, &find_move(&black, "e3e2")));
++    }
+ }
