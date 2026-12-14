@@ -978,7 +978,9 @@ mod tests {
         let e = ok(&cfg).unwrap_err();
         assert!(e.contains("nodes:") && e.contains("seed:"), "{e}");
         // A missing key (an older file) is a difference, not a pass.
-        assert!(check_fingerprint(&fingerprint(&base), "seed=1\n", 200).is_err());
+        let e = check_fingerprint(&fingerprint(&base), "seed=1\n", 200).unwrap_err();
+        assert!(e.contains("nodes: not recorded"), "{e}");
+        assert!(!e.contains("seed:"), "{e}");
     }
 
     /// `--games` may grow or shrink when the smaller count ends on a chunk boundary.
@@ -1003,6 +1005,8 @@ mod tests {
         let recorded = render_fingerprint(&fingerprint(&cfg));
         let mut c = cfg;
         c.games = 200;
-        assert!(check_fingerprint(&fingerprint(&c), &recorded, 10).is_err());
+        let e = check_fingerprint(&fingerprint(&c), &recorded, 10).unwrap_err();
+        assert!(e.contains("games: 105 recorded, now 200"), "{e}");
+        assert!(e.contains("chunk boundary"), "{e}");
     }
 }

@@ -1350,7 +1350,8 @@ mod tests {
         p[OW + 9] = 127.0 / 64.0;
         quantise(&p).unwrap();
         p[OW + 9] = 128.0 / 64.0;
-        assert!(quantise(&p).is_err());
+        let e = quantise(&p).unwrap_err();
+        assert!(e.contains("output weight 9 is 2"), "{e}");
         // NaN is refused by name too.
         let mut p = ok;
         p[FB] = f32::NAN;
@@ -1573,7 +1574,8 @@ mod tests {
             .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
             .collect();
         std::fs::write(dir.join("a.bin"), noise).unwrap();
-        assert!(load(&dir).is_err());
+        let e = load(&dir).unwrap_err();
+        assert!(e.contains("a.bin: record 0:"), "{e}");
 
         // --limit keeps the first positions and still validates what it reads.
         write_records(&dir.join("a.bin"), &[good, good, good]);
