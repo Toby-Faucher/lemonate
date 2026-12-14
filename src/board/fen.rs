@@ -84,8 +84,9 @@ impl Board {
                 );
             // Like make_move, keep the square only when a pawn of the side to move can capture
             // onto it, so the hash matches the same position reached by moves.
-            let capturable =
-                valid && board.pawn_beside(Square::from_index(behind), board.side_to_move);
+            let capturable = valid
+                && board.pawn_beside(Square::from_index(behind), board.side_to_move)
+                && board.en_passant_is_legal();
             if !capturable {
                 board.en_passant_square = None;
             }
@@ -359,6 +360,15 @@ mod tests {
         let without_ep =
             Board::from_fen("rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1").unwrap();
         assert_ne!(with_ep.position_hash, without_ep.position_hash);
+    }
+
+    #[test]
+    fn en_passant_square_with_only_an_illegal_capture_is_dropped() {
+        // exd6 would expose b2 to the h8 bishop.
+        let with_ep = Board::from_fen("4k2b/8/8/3pP3/8/8/1K6/8 w - d6 0 2").unwrap();
+        let without_ep = Board::from_fen("4k2b/8/8/3pP3/8/8/1K6/8 w - - 0 2").unwrap();
+        assert_eq!(with_ep.en_passant_square(), None);
+        assert_eq!(with_ep.position_hash, without_ep.position_hash);
     }
 
     #[test]

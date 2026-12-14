@@ -438,6 +438,52 @@ impl Board {
         self.is_legal_with(mv, ctx)
     }
 
+    /// True if the side to move has a legal en passant capture. A pawn beside the double-pushed
+    /// one is not enough: the capture may expose its king (a pinned pawn, or both pawns leaving
+    /// the king's rank).
+    pub(crate) fn en_passant_is_legal(&mut self) -> bool {
+        let Some(ep) = self.en_passant_square else {
+            return false;
+        };
+        let us = self.side_to_move;
+        // The double-pushed pawn stands behind the square, on the capturers' rank.
+        let rank = if us == Color::White {
+            ep.rank() - 1
+        } else {
+            ep.rank() + 1
+        };
+        let pawn = Piece {
+            piece_type: PieceType::Pawn,
+            color: us,
+        };
+        let captured = Piece {
+            piece_type: PieceType::Pawn,
+            color: us.opposite(),
+        };
+        let files = [
+            ep.file().checked_sub(1),
+            (ep.file() < 7).then(|| ep.file() + 1),
+        ];
+        for from in files
+            .into_iter()
+            .flatten()
+            .map(|f| Square::from_coords(f, rank))
+        {
+            if self.piece_at(from) == Some(pawn)
+                && self.is_legal_move_fast(Move {
+                    from,
+                    to: ep,
+                    move_type: MoveType::EnPassant,
+                    piece: pawn,
+                    captured: Some(captured),
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Legality test via do/undo on `self` (no clone). Must agree exactly
     /// with [`Board::is_legal_move`].
     fn is_legal_move_fast(&mut self, mv: Move) -> bool {
