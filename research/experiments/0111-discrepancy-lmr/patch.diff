@@ -1,0 +1,117 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 43cc2aa..79f6798 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -125,6 +125,12 @@ pub(crate) fn rebuild_lmr_table() {
+ /// Search time after which `currmove` and aspiration-bound `info` lines are reported.
+ const INFO_EXTRAS_MS: u128 = 3000;
+ 
++/// Discrepancy count of the line through a move: the parent's count, plus one when the move
++/// was not the first one tried at its node (`move_count` > 1, counted from 1). Saturates.
++fn next_discrepancies(parent: u8, move_count: usize) -> u8 {
++    parent.saturating_add(u8::from(move_count > 1))
++}
++
+ /// LMR table entry in 1/1024 ply (`d` <= 128, `m` <= 255).
+ #[inline]
+ fn lmr_lookup(d: usize, m: usize) -> i32 {
+@@ -310,6 +316,10 @@ pub struct SearchEngine {
+     multipv: usize,
+     /// Double extensions taken along the line down to each ply (see `MAX_DOUBLE_EXTS`).
+     double_exts: [u8; PV_SIZE + 2],
++    /// Discrepancies on the line down to each ply: how many of the moves made so far were not
++    /// the first move tried at their node (see `next_discrepancies`). Slot `p` is the count for
++    /// the line through the move being searched at ply `p`; the child at `p + 1` reads it.
++    discrepancies: [u8; PV_SIZE + 2],
+     /// MultiPV lines of the last finished iteration.
+     prev_lines: Vec<PvLine>,
+ }
+@@ -340,6 +350,7 @@ impl SearchEngine {
+             eval_stack: [NO_EVAL; PV_SIZE + 2],
+             multipv: 1,
+             double_exts: [0; PV_SIZE + 2],
++            discrepancies: [0; PV_SIZE + 2],
+             prev_lines: Vec::new(),
+         }
+     }
+@@ -1063,6 +1074,15 @@ impl SearchEngine {
+             depth -= 1;
+         }
+ 
++        // Discrepancies on the line to this node (the parent's count). Children that are not
++        // reached through the move loop (null move, ProbCut, verification) inherit it.
++        let discrepancies = if ply == 0 {
++            0
++        } else {
++            self.discrepancies[ply as usize - 1]
++        };
++        self.discrepancies[ply as usize] = discrepancies;
++
+         // Null move pruning
+         if !is_pv
+             && excluded.is_none()
+@@ -1264,8 +1284,13 @@ impl SearchEngine {
+                 && depth >= tp!(LMR_MIN_DEPTH)
+                 && !is_tactical
+                 && !in_check;
++            // A non-PV move on a line that has strayed from the first-choice move often is a
++            // worse bet than the table assumes: reduce it a little more.
++            let strayed = !is_pv && discrepancies >= tp!(DISC_LMR_THRESHOLD) as u8;
+             let lmr_reduction = if lmr_applies {
+-                self.late_move_reduction(depth, move_count, &mv, ply) + i32::from(!improving)
++                self.late_move_reduction(depth, move_count, &mv, ply)
++                    + i32::from(!improving)
++                    + if strayed { tp!(DISC_LMR_EXTRA) } else { 0 }
+             } else {
+                 0
+             };
+@@ -1318,6 +1343,7 @@ impl SearchEngine {
+             // re-searched if it turns out to beat alpha. Scouts are non-PV nodes, so the
+             // pruning that is off in PV nodes (TT cutoffs, reverse futility, null move,
+             // futility) applies to them.
++            self.discrepancies[ply as usize] = next_discrepancies(discrepancies, move_count);
+             let ext = if singular_ext != 0 && hash_move.is_some_and(|hm| is_same_move(&hm, &mv)) {
+                 singular_ext
+             } else {
+@@ -2255,6 +2281,25 @@ mod tests {
+         assert_eq!(mate_in(100), None);
+     }
+ 
++    #[test]
++    fn discrepancy_count_grows_only_on_non_first_moves() {
++        assert_eq!(next_discrepancies(0, 1), 0);
++        assert_eq!(next_discrepancies(2, 1), 2);
++        assert_eq!(next_discrepancies(0, 2), 1);
++        assert_eq!(next_discrepancies(2, 40), 3);
++        assert_eq!(next_discrepancies(u8::MAX, 5), u8::MAX);
++    }
++
++    #[test]
++    fn discrepancy_stack_follows_the_line() {
++        // After a finished search the root slot holds the count of the last root move tried
++        // (not the first, so one discrepancy), and a ply-1 slot at most one more.
++        let mut engine = SearchEngine::new();
++        engine.search(&Board::starting_position(), SearchLimits::depth(4));
++        assert_eq!(engine.discrepancies[0], 1);
++        assert!(engine.discrepancies[1] <= 2);
++    }
++
+     #[test]
+     fn test_lmr_table_matches_formula() {
+         // Reference: the floating-point formula at the current LMR_BASE / LMR_DIVISOR.
+diff --git a/src/search/params.rs b/src/search/params.rs
+index 9dc7366..218b00f 100644
+--- a/src/search/params.rs
++++ b/src/search/params.rs
+@@ -63,6 +63,11 @@ tunables! {
+     LMR_DIVISOR = 163, 120, 400, 15.0;
+     /// LMR: shallowest depth at which late moves are reduced.
+     LMR_MIN_DEPTH = 2, 1, 6, 0.5;
++    /// LMR: a non-PV late move whose line has already left the first-choice move this many
++    /// times (the discrepancy count) is reduced `DISC_LMR_EXTRA` more.
++    DISC_LMR_THRESHOLD = 3, 1, 10, 0.5;
++    /// LMR: extra plies of reduction on a line at or past `DISC_LMR_THRESHOLD` discrepancies.
++    DISC_LMR_EXTRA = 1, 0, 3, 0.5;
+     /// LMR: a quiet move's combined history score worth one ply less reduction.
+     HIST_LMR_DIV = 16384, 4096, 49152, 2000.0;
+     /// Null move: base reduction (plus `depth / NULL_MOVE_DEPTH_DIV`).
