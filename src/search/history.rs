@@ -24,16 +24,27 @@ fn gravity(value: &mut i32, bonus: i32) {
 /// Maximum history score before scaling.
 pub const MAX_HISTORY_SCORE: i32 = 16384;
 
-/// History bonus for the cutoff move: `HISTORY_BONUS_MUL * depth^2 / 32` (depth^2 by default).
+/// `mul * depth^2 / 32`, at least 1: at depth 1 both multipliers (29 and 31) truncate to 0 in
+/// integer division, which would leave the depth-1 cutoff move and the quiets it beat
+/// unrewarded and unpunished. Deeper updates are as the formula gives them.
 #[inline]
-fn history_bonus(depth: i32) -> i32 {
-    tp!(HISTORY_BONUS_MUL) * depth * depth / 32
+fn history_step(mul: i32, depth: i32) -> i32 {
+    let step = mul * depth * depth / 32;
+    if depth == 1 { step.max(1) } else { step }
 }
 
-/// History penalty for the quiets tried before it: `HISTORY_MALUS_MUL * depth^2 / 32`.
+/// History bonus for the cutoff move: `HISTORY_BONUS_MUL * depth^2 / 32` (depth^2 by default),
+/// and at least 1 at depth 1.
+#[inline]
+fn history_bonus(depth: i32) -> i32 {
+    history_step(tp!(HISTORY_BONUS_MUL), depth)
+}
+
+/// History penalty for the quiets tried before it: `HISTORY_MALUS_MUL * depth^2 / 32`, and at
+/// least 1 at depth 1.
 #[inline]
 fn history_malus(depth: i32) -> i32 {
-    tp!(HISTORY_MALUS_MUL) * depth * depth / 32
+    history_step(tp!(HISTORY_MALUS_MUL), depth)
 }
 
 /// History table for quiet move ordering.
@@ -283,6 +294,41 @@ mod tests {
             score
         );
         assert_eq!(score, history_bonus(5)); // HISTORY_BONUS_MUL * 5 * 5 / 32
+    }
+
+    #[test]
+    fn a_depth_one_success_and_failure_move_their_entries_in_opposite_directions() {
+        let mut history = HistoryTable::new();
+        let good = make_move("e2", "e4", PieceType::Pawn);
+        let bad = make_move("d2", "d4", PieceType::Pawn);
+        history.update(Color::White, &good, &[bad], 1);
+        assert_eq!(history.get(Color::White, &good), 1);
+        assert_eq!(history.get(Color::White, &bad), -1);
+
+        // The same for the continuation history, where a reply is judged against the last move.
+        let prev = PieceTo::of(&make_move("e7", "e5", PieceType::Pawn));
+        let mut continuation = ContinuationHistory::new();
+        continuation.update(prev, &good, &[bad], 1);
+        assert_eq!(continuation.row(prev)[PieceTo::of(&good).index()], 1);
+        assert_eq!(continuation.row(prev)[PieceTo::of(&bad).index()], -1);
+    }
+
+    #[test]
+    fn deeper_updates_are_as_the_formula_gives_them() {
+        // From an empty entry the new value is the step itself: mul * depth^2 / 32.
+        for depth in 2..=16 {
+            let mut history = HistoryTable::new();
+            let good = make_move("e2", "e4", PieceType::Pawn);
+            let bad = make_move("d2", "d4", PieceType::Pawn);
+            history.update(Color::White, &good, &[bad], depth);
+            let bonus = tp!(HISTORY_BONUS_MUL) * depth * depth / 32;
+            let malus = tp!(HISTORY_MALUS_MUL) * depth * depth / 32;
+            assert!(bonus >= 3 && malus >= 3, "depth {depth} was never zero");
+            assert_eq!(history.get(Color::White, &good), bonus, "depth {depth}");
+            assert_eq!(history.get(Color::White, &bad), -malus, "depth {depth}");
+        }
+        assert_eq!(history_bonus(12), 130);
+        assert_eq!(history_malus(12), 139);
     }
 
     #[test]
