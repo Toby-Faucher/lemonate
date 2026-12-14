@@ -276,6 +276,18 @@ impl Board {
     /// Legality test via do/undo on `self` (no clone). Must agree exactly
     /// with [`Board::is_legal_move`].
     fn is_legal_move_fast(&mut self, mv: Move) -> bool {
+        if mv.piece.piece_type == PieceType::King && mv.move_type != MoveType::Castle {
+            // A king move is legal when the destination is not attacked once the king has left
+            // its square (it must not hide a slider's ray); nothing else moves, so the move
+            // needs no make/unmake. Castling (the rook moves too) still takes the general path.
+            let mut occupancy = self.all_pieces;
+            occupancy.clear(mv.from);
+            return !self.is_square_attacked_with_occupancy(
+                mv.to,
+                mv.piece.color.opposite(),
+                occupancy,
+            );
+        }
         let state = self.do_move(mv);
 
         let our_color = mv.piece.color;
@@ -904,7 +916,21 @@ impl Board {
     }
 
     /// Check if a square is attacked by a given color
+    #[inline]
     pub fn is_square_attacked(&self, square: Square, by_color: Color) -> bool {
+        self.is_square_attacked_with_occupancy(square, by_color, self.all_pieces)
+    }
+
+    /// [`Board::is_square_attacked`] with the sliders' rays blocked by `occupancy` instead of
+    /// the board's own pieces. A king stepping away from a slider's line is still attacked
+    /// along it, so king-move tests clear the king's own square from the occupancy.
+    #[inline]
+    fn is_square_attacked_with_occupancy(
+        &self,
+        square: Square,
+        by_color: Color,
+        occupancy: Bitboard,
+    ) -> bool {
         // Check for pawn attacks
         let pawn_attacks = ATTACK_TABLE.pawn_attacks(square, by_color.opposite());
         let enemy_pawns = self.piece_bitboards[by_color as usize][PieceType::Pawn as usize];
@@ -924,7 +950,7 @@ impl Board {
         let enemy_bishops = self.piece_bitboards[by_color as usize][PieceType::Bishop as usize];
         let enemy_queens = self.piece_bitboards[by_color as usize][PieceType::Queen as usize];
         if !(enemy_bishops | enemy_queens).is_empty() {
-            let bishop_attacks = ATTACK_TABLE.bishop_attacks(square, self.all_pieces);
+            let bishop_attacks = ATTACK_TABLE.bishop_attacks(square, occupancy);
             if !(bishop_attacks & (enemy_bishops | enemy_queens)).is_empty() {
                 return true;
             }
@@ -934,7 +960,7 @@ impl Board {
         // entirely when the enemy has no straight sliders.
         let enemy_rooks = self.piece_bitboards[by_color as usize][PieceType::Rook as usize];
         if !(enemy_rooks | enemy_queens).is_empty() {
-            let rook_attacks = ATTACK_TABLE.rook_attacks(square, self.all_pieces);
+            let rook_attacks = ATTACK_TABLE.rook_attacks(square, occupancy);
             if !(rook_attacks & (enemy_rooks | enemy_queens)).is_empty() {
                 return true;
             }
