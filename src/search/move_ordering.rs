@@ -10,14 +10,13 @@
 //! 4. Quiet moves ordered by history heuristic
 //! 5. Bad captures (losing exchanges)
 
-use std::mem::MaybeUninit;
-
 use crate::Board;
 use crate::bitboard::Bitboard;
 use crate::board::{Move, MoveType};
 use crate::magic::ATTACK_TABLE;
 use crate::types::{Color, PieceType, Square};
 
+use super::fixed_list::FixedList;
 use super::history::{HistoryTable, PieceTo, PieceToScores};
 use super::killer_moves::KILLERS_PER_PLY;
 
@@ -64,6 +63,9 @@ pub const MVV_LVA: [[i32; 6]; 6] = [
     /* K */ [100, 200, 300, 400, 500, 600],
 ];
 
+/// Scored moves of one node; the list writes only the slots it holds.
+pub type ScoredMoves = FixedList<ScoredMove, MAX_MOVES>;
+
 /// A move with an associated score for sorting.
 #[derive(Clone, Copy, Debug)]
 pub struct ScoredMove {
@@ -91,10 +93,8 @@ impl ScoredMove {
 /// history scores are folded into `score` eagerly), so the search loop can
 /// freely use `&mut` board and tables while iterating.
 pub struct MoveOrderer {
-    /// Scored moves (only `..len` entries are valid).
-    moves: [MaybeUninit<ScoredMove>; MAX_MOVES],
-    /// Number of valid entries in `moves`.
-    len: usize,
+    /// Scored moves: only as many slots as there are moves are ever written.
+    moves: ScoredMoves,
     /// Current index in the move list.
     current: usize,
     /// Hash move to prioritize.
@@ -124,25 +124,17 @@ impl MoveOrderer {
     ) -> Self {
         debug_assert!(moves.len() <= MAX_MOVES);
         let mut orderer = Self {
-            moves: [const { MaybeUninit::uninit() }; MAX_MOVES],
-            len: moves.len().min(MAX_MOVES),
+            moves: ScoredMoves::new(),
             current: 0,
             hash_move,
             killers,
         };
-        for (i, mv) in moves.iter().take(MAX_MOVES).enumerate() {
-            orderer.moves[i].write(ScoredMove::new(*mv, 0));
+        for mv in moves.iter().take(MAX_MOVES) {
+            let pushed = orderer.moves.push(ScoredMove::new(*mv, 0));
+            debug_assert!(pushed);
         }
         orderer.score_moves(board, history, continuations);
         orderer
-    }
-
-    /// The initialized prefix `..len` of the move buffer.
-    #[inline(always)]
-    fn live(moves: &mut [MaybeUninit<ScoredMove>; MAX_MOVES], len: usize) -> &mut [ScoredMove] {
-        // SAFETY: `new` writes every slot below `len` before anything reads them, and
-        // `MaybeUninit<T>` has the same layout as `T`.
-        unsafe { std::slice::from_raw_parts_mut(moves.as_mut_ptr().cast::<ScoredMove>(), len) }
     }
 
     /// Score all moves for ordering.
@@ -155,7 +147,7 @@ impl MoveOrderer {
         let color = board.side_to_move();
         let killers = self.killers;
         let hash_move = self.hash_move;
-        let moves = Self::live(&mut self.moves, self.len);
+        let moves = self.moves.as_mut_slice();
 
         for sm in moves.iter_mut() {
             let mv = sm.mv;
@@ -210,12 +202,11 @@ impl MoveOrderer {
     /// until selected; their SEE is computed on first selection and the
     /// scan repeats, yielding exactly the eager-scoring order.
     pub fn next(&mut self, board: &Board) -> Option<Move> {
-        if self.current >= self.len {
+        let current = self.current;
+        let moves = self.moves.as_mut_slice();
+        if current >= moves.len() {
             return None;
         }
-
-        let current = self.current;
-        let moves = Self::live(&mut self.moves, self.len);
         loop {
             // Find the best move from current position onwards.
             let mut best_idx = current;
@@ -255,12 +246,12 @@ impl MoveOrderer {
 
     /// Check if there are more moves to try.
     pub fn has_moves(&self) -> bool {
-        self.current < self.len
+        self.current < self.moves.len()
     }
 
     /// Get the number of remaining moves.
     pub fn remaining(&self) -> usize {
-        self.len - self.current
+        self.moves.len() - self.current
     }
 }
 
@@ -441,14 +432,17 @@ pub fn is_good_capture(board: &Board, mv: &Move) -> bool {
     see(board, mv) >= 0
 }
 
-/// Score captures for quiescence search into a stack buffer.
+/// Score captures for quiescence search into `list` (cleared first).
 ///
-/// Uses MVV-LVA ordering without killer/history heuristics.
-/// Returns the number of valid entries. Same score formula as before;
-/// selection order is the caller's job (selection-sort like `MoveOrderer`).
-pub fn order_captures_into(captures: &[Move], buf: &mut [ScoredMove; MAX_MOVES]) -> usize {
-    let n = captures.len().min(MAX_MOVES);
-    for (i, mv) in captures.iter().take(MAX_MOVES).enumerate() {
+/// Uses MVV-LVA ordering without killer/history heuristics. Returns the scored moves, and only
+/// those: a node with three captures writes three slots, not the whole buffer. Same score
+/// formula as before; selection order is the caller's job (see [`take_best`]).
+pub fn order_captures_into<'a>(
+    captures: &[Move],
+    list: &'a mut ScoredMoves,
+) -> &'a mut [ScoredMove] {
+    list.clear();
+    for mv in captures {
         let score = if let Some(captured) = mv.captured {
             mvv_lva_score(mv.piece.piece_type, captured.piece_type)
         } else {
@@ -459,9 +453,32 @@ pub fn order_captures_into(captures: &[Move], buf: &mut [ScoredMove; MAX_MOVES])
                 0
             }
         };
-        buf[i] = ScoredMove::new(*mv, score);
+        // The list holds MAX_MOVES, more than any position has legal moves.
+        if !list.push(ScoredMove::new(*mv, score)) {
+            break;
+        }
     }
-    n
+    list.as_mut_slice()
+}
+
+/// Move the best-scored entry of `moves[done..]` to `moves[done]` and return it.
+///
+/// A rotation, not a swap: tied scores keep their relative order, exactly as a stable full
+/// sort would leave them. The earliest of equal scores wins.
+#[inline]
+pub fn take_best(moves: &mut [ScoredMove], done: usize) -> ScoredMove {
+    let mut best = done;
+    for i in done + 1..moves.len() {
+        if moves[i].score > moves[best].score {
+            best = i;
+        }
+    }
+    let sm = moves[best];
+    for i in (done..best).rev() {
+        moves[i + 1] = moves[i];
+    }
+    moves[done] = sm;
+    sm
 }
 
 #[cfg(test)]
@@ -636,6 +653,123 @@ mod tests {
         assert_eq!(orderer.next(&board), None);
     }
 
+    /// `n` distinct moves with the given scores (the move is only a label).
+    fn scored(scores: &[i32]) -> Vec<ScoredMove> {
+        scores
+            .iter()
+            .enumerate()
+            .map(|(i, &score)| {
+                let mut mv = Move::NONE;
+                mv.from = Square::from_index(i % 64);
+                ScoredMove::new(mv, score)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn capture_scorer_returns_only_the_moves_it_scored() {
+        let mut list = ScoredMoves::new();
+        assert!(order_captures_into(&[], &mut list).is_empty());
+
+        let one = [make_capture(
+            "e4",
+            "d5",
+            PieceType::Pawn,
+            PieceType::Knight,
+            Color::White,
+        )];
+        let scored = order_captures_into(&one, &mut list);
+        assert_eq!(scored.len(), 1);
+        assert_eq!(scored[0].mv, one[0]);
+        assert_eq!(
+            scored[0].score,
+            mvv_lva_score(PieceType::Pawn, PieceType::Knight)
+        );
+
+        // The list is reused: the next call starts from empty.
+        assert!(order_captures_into(&[], &mut list).is_empty());
+    }
+
+    #[test]
+    fn capture_scorer_fills_a_capacity_sized_list_and_stops_there() {
+        let mv = make_capture("e4", "d5", PieceType::Pawn, PieceType::Pawn, Color::White);
+        let mut list = ScoredMoves::new();
+        let full = vec![mv; MAX_MOVES];
+        assert_eq!(order_captures_into(&full, &mut list).len(), MAX_MOVES);
+        let over = vec![mv; MAX_MOVES + 5];
+        assert_eq!(order_captures_into(&over, &mut list).len(), MAX_MOVES);
+    }
+
+    #[test]
+    fn capture_scorer_keeps_every_check_evasion() {
+        // White is in check from the queen; quiescence searches every legal reply, not only captures.
+        let board = Board::from_fen("4k3/8/8/8/8/8/4q3/R3K3 w - - 0 1").unwrap();
+        let evasions = board.generate_legal_moves();
+        assert!(!evasions.is_empty());
+        let mut list = ScoredMoves::new();
+        let scored = order_captures_into(&evasions, &mut list);
+        let kept: Vec<Move> = scored.iter().map(|sm| sm.mv).collect();
+        assert_eq!(kept, evasions);
+    }
+
+    #[test]
+    fn take_best_on_a_single_move() {
+        let mut one = scored(&[5]);
+        assert_eq!(take_best(&mut one, 0).score, 5);
+        assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn take_best_keeps_equal_scores_in_their_original_order() {
+        let mut moves = scored(&[10, 30, 10, 30, 20, 10]);
+        let labels: Vec<u8> = moves.iter().map(|m| m.mv.from.index() as u8).collect();
+        let mut order = Vec::new();
+        for done in 0..moves.len() {
+            let best = take_best(&mut moves, done);
+            order.push((best.score, best.mv.from.index() as u8));
+        }
+        // A stable descending sort of the same list.
+        let mut expected: Vec<(i32, u8)> =
+            [10, 30, 10, 30, 20, 10].into_iter().zip(labels).collect();
+        expected.sort_by_key(|e| std::cmp::Reverse(e.0));
+        assert_eq!(order, expected);
+        assert_eq!(order[0], (30, 1));
+        assert_eq!(order[1], (30, 3));
+    }
+
+    #[test]
+    fn take_best_matches_a_stable_sort_on_many_lists_up_to_capacity() {
+        // A small deterministic generator; few distinct scores force many ties.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for len in [2usize, 3, 7, 40, 218, MAX_MOVES] {
+            for _ in 0..20 {
+                let raw: Vec<i32> = (0..len).map(|_| (next() % 6) as i32 * 100).collect();
+                let mut list = scored(&raw);
+                let labels: Vec<usize> = (0..len).collect();
+                let mut got = Vec::new();
+                for done in 0..len {
+                    let sm = take_best(&mut list, done);
+                    got.push(sm.score);
+                    // The remaining entries are never lost or duplicated.
+                    assert_eq!(list.len(), len);
+                }
+                let mut expected: Vec<(i32, usize)> = raw.iter().copied().zip(labels).collect();
+                expected.sort_by_key(|e| std::cmp::Reverse(e.0));
+                let want: Vec<i32> = expected.iter().map(|e| e.0).collect();
+                assert_eq!(got, want);
+                // And the whole list ends up in the stable order (ties by original index).
+                let seq: Vec<i32> = list.iter().map(|m| m.score).collect();
+                assert_eq!(seq, want);
+            }
+        }
+    }
+
     #[test]
     fn test_order_captures_mvv_lva() {
         let captures = vec![
@@ -644,8 +778,9 @@ mod tests {
             make_capture("e4", "d5", PieceType::Pawn, PieceType::Queen, Color::White),
         ];
 
-        let mut buf = [ScoredMove::new(Move::NONE, 0); MAX_MOVES];
-        let n = order_captures_into(&captures, &mut buf);
+        let mut list = ScoredMoves::new();
+        let buf = order_captures_into(&captures, &mut list);
+        let n = buf.len();
         assert_eq!(n, 3);
         // Selection-sort into a Vec to check the resulting order.
         let mut ordered = Vec::new();

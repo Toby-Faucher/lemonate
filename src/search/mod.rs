@@ -27,6 +27,7 @@
 //! ```
 
 mod correction;
+mod fixed_list;
 mod history;
 mod killer_moves;
 mod large_buffer;
@@ -39,7 +40,8 @@ mod transposition;
 pub use history::{ContinuationHistory, HistoryTable, PieceTo};
 pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{
-    MAX_MOVES, MoveOrderer, ScoredMove, is_good_capture, order_captures_into, see,
+    MAX_MOVES, MoveOrderer, ScoredMove, ScoredMoves, is_good_capture, order_captures_into, see,
+    take_best,
 };
 pub use smp::{MAX_THREADS, parallel_search};
 pub use time_manager::{
@@ -54,6 +56,7 @@ use crate::board::{Move, MoveType};
 use crate::nnue::NnueStack;
 use crate::types::PieceType;
 use correction::CorrectionHistory;
+use fixed_list::FixedList;
 use params::tp;
 use std::sync::Arc;
 
@@ -1150,11 +1153,10 @@ impl SearchEngine {
         let mut best_score = -INFINITY;
         let mut best_move = None;
         let mut move_count = 0;
-        // Failed quiets for history updates (stack buffer). Sized at
-        // MAX_MOVES so the cap can never bind (legal moves <= 218):
+        // Failed quiets for history updates (stack buffer, only the slots used are written).
+        // Sized at MAX_MOVES so the cap can never bind (legal moves <= 218):
         // behavior is identical to the unbounded Vec.
-        let mut quiets_tried = [Move::NONE; MAX_MOVES];
-        let mut quiets_len = 0usize;
+        let mut quiets_tried: FixedList<Move, MAX_MOVES> = FixedList::new();
 
         // Search moves.
         loop {
@@ -1333,11 +1335,8 @@ impl SearchEngine {
 
             // Track quiet moves for history updates.
             if !is_capture && score <= alpha {
-                debug_assert!(quiets_len < quiets_tried.len());
-                if quiets_len < quiets_tried.len() {
-                    quiets_tried[quiets_len] = mv;
-                    quiets_len += 1;
-                }
+                let pushed = quiets_tried.push(mv);
+                debug_assert!(pushed);
             }
 
             // Update best score.
@@ -1376,7 +1375,7 @@ impl SearchEngine {
                                 &mv,
                                 depth,
                                 ply,
-                                &quiets_tried[..quiets_len],
+                                quiets_tried.as_slice(),
                             );
                         }
 
@@ -1541,28 +1540,14 @@ impl SearchEngine {
         // best-first with selection sort (early cutoffs skip the tail).
         // The buffer already holds exactly the searched set (full evasions
         // in check, tacticals otherwise), so no intermediate Vec remains.
-        let mut cap_buf = [ScoredMove::new(Move::NONE, 0); MAX_MOVES];
-        let n_caps = {
-            let buf = &self.move_buffers[ply as usize];
-            order_captures_into(buf, &mut cap_buf)
-        };
+        let mut cap_list = ScoredMoves::new();
+        let caps = order_captures_into(&self.move_buffers[ply as usize], &mut cap_list);
         let mut caps_done = 0;
-        while caps_done < n_caps {
+        while caps_done < caps.len() {
             // Selection-sort next best. Rotation (not swap) preserves the
             // relative order of tied scores, exactly matching the previous
             // stable full sort.
-            let mut best = caps_done;
-            for i in caps_done + 1..n_caps {
-                if cap_buf[i].score > cap_buf[best].score {
-                    best = i;
-                }
-            }
-            let sm = cap_buf[best];
-            for i in (caps_done..best).rev() {
-                cap_buf[i + 1] = cap_buf[i];
-            }
-            cap_buf[caps_done] = sm;
-            let mv = sm.mv;
+            let mv = take_best(caps, caps_done).mv;
             caps_done += 1;
             // Delta pruning - skip captures that can't raise alpha.
             if !in_check && let Some(captured) = mv.captured {
