@@ -579,8 +579,11 @@ impl SearchEngine {
                 (score, best_move)
             };
 
-            // Check if search was stopped.
-            if self.should_stop_now() && depth > 1 {
+            // Check if search was stopped (a fresh clock read at an iteration boundary). An
+            // interrupted iteration is dropped, except a first one that finished at least one root
+            // move: its score and move are real, and the search has nothing better. One that
+            // finished none has no score (-INFINITY).
+            if self.should_stop_now() && (depth > 1 || self.pv_first_move().is_none()) {
                 break;
             }
 
@@ -632,7 +635,13 @@ impl SearchEngine {
         // the game is over and the score from the search stands.
         if result.best_move.is_none() {
             let hash_move = self.get_hash_move(&board);
-            let legal = board.generate_legal_moves();
+            let mut legal = board.generate_legal_moves();
+            // Within `searchmoves`, if any of them is legal (as the search itself does).
+            if let Some(r) = &self.root_moves
+                && legal.iter().any(|m| r.iter().any(|rm| is_same_move(rm, m)))
+            {
+                legal.retain(|m| r.iter().any(|rm| is_same_move(rm, m)));
+            }
             let fallback = hash_move
                 .filter(|m| legal.contains(m))
                 .or_else(|| legal.first().copied());
@@ -661,10 +670,13 @@ impl SearchEngine {
         let previous = std::mem::take(&mut self.prev_lines);
         let base = self.root_moves.clone();
         let mut candidates = board.generate_legal_moves();
-        if let Some(r) = &base
-            && candidates
+        let restricted = base.as_ref().is_some_and(|r| {
+            candidates
                 .iter()
                 .any(|mv| r.iter().any(|rm| is_same_move(rm, mv)))
+        });
+        if let Some(r) = &base
+            && restricted
         {
             candidates.retain(|mv| r.iter().any(|rm| is_same_move(rm, mv)));
         }
@@ -735,10 +747,16 @@ impl SearchEngine {
                 }
             }
         }
-        // The root entry now holds the last line's move; put line 1 back for the next iteration.
+        // Put line 1's move back in the root entry for the next iteration. Under `searchmoves`
+        // its score is only a lower bound of the position.
         if let Some(mv) = best.best_move {
             let hash = board.position_hash();
-            self.tt_store(hash, best.score, depth, EntryType::Exact, Some(mv), None);
+            let bound = if restricted {
+                EntryType::LowerBound
+            } else {
+                EntryType::Exact
+            };
+            self.tt_store(hash, best.score, depth, bound, Some(mv), None);
         }
         self.prev_lines = lines.clone();
         lines
@@ -1416,12 +1434,25 @@ impl SearchEngine {
             EntryType::Exact
         };
 
-        if excluded.is_none() {
+        // A root searched over a subset of its moves (`searchmoves`, MultiPV lines 2..) only
+        // knows a lower bound of the position, the best of the subset: an exact score is stored
+        // as that bound, and an upper bound (which says nothing of the moves left out) is
+        // neither stored nor learned from.
+        let entry_type = match entry_type {
+            _ if !restriction_active => Some(entry_type),
+            EntryType::Exact => Some(EntryType::LowerBound),
+            _ => None,
+        };
+
+        if excluded.is_none()
+            && let Some(entry_type) = entry_type
+        {
             // Learn from a result whose bound points the right way: an exact score, or an
             // upper bound below the eval. Not when a capture was best (the eval of a position
             // with a capture pending says little about its pawn structure).
             let quiet_best = best_move.is_none_or(|m| !self.is_tactical(&m));
-            let consistent = entry_type == EntryType::Exact || best_score < static_eval;
+            let consistent = entry_type == EntryType::Exact
+                || (entry_type == EntryType::UpperBound && best_score < static_eval);
             if !in_check && quiet_best && consistent && best_score > -INFINITY {
                 self.correction.update(board, depth, best_score, raw_eval);
             }
@@ -2366,6 +2397,61 @@ mod tests {
 
         assert_eq!(best.from, only_e4.from);
         assert_eq!(best.to, only_e4.to);
+    }
+
+    #[test]
+    fn a_search_stopped_at_once_keeps_to_searchmoves() {
+        // `go nodes 1 searchmoves e2e4`: no root move is finished, and the fallback move must
+        // still be e2e4.
+        let board = Board::starting_position();
+        let e4 = find_move(&board, "e2e4");
+        let result = SearchEngine::new().search(
+            &board,
+            SearchLimits::infinite()
+                .with_nodes(1)
+                .with_root_moves(vec![e4]),
+        );
+        assert_eq!(result.best_move, Some(e4));
+    }
+
+    #[test]
+    fn an_unfinished_first_iteration_reports_no_score() {
+        // With one node, depth 1 finishes no root move: it has no score (-INFINITY) and must
+        // not be streamed, or the GUI reads it as a mate.
+        let board = Board::starting_position();
+        let scores = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_scores = Arc::clone(&scores);
+        let sink = InfoSink::with_events(move |event| {
+            if let InfoEvent::Iteration(r) = event {
+                sink_scores.lock().unwrap().push(r.score);
+            }
+        });
+        let result = SearchEngine::new().search(
+            &board,
+            SearchLimits::infinite().with_nodes(1).with_info_sink(sink),
+        );
+        let scores = scores.lock().unwrap().clone();
+        assert!(
+            scores.iter().all(|&s| s > -INFINITY),
+            "streamed iteration scores {scores:?}"
+        );
+        assert!(result.score > -INFINITY && result.best_move.is_some());
+    }
+
+    #[test]
+    fn a_restricted_root_stores_only_a_lower_bound() {
+        // Searched over a2a3 only, the root's score is the best of that subset: a lower bound
+        // of the position, not its exact score.
+        let board = Board::starting_position();
+        let a3 = find_move(&board, "a2a3");
+        let mut engine = SearchEngine::new();
+        engine.search(&board, SearchLimits::depth(6).with_root_moves(vec![a3]));
+        let entry = engine.tt_probe(board.position_hash(), &board);
+        assert!(
+            entry.is_none_or(|e| e.entry_type == EntryType::LowerBound),
+            "restricted root stored {:?}",
+            entry.map(|e| (e.entry_type, e.score))
+        );
     }
 
     #[test]
