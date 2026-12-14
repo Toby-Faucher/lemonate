@@ -461,6 +461,8 @@ For `go wtime ... btime ...` the engine budgets this move as:
 
 ```text
 base = remaining / 30 + remaining * 0.05   (+ 0.9 * increment)
+base *= 0.6 .. 1.0                         // opening ramp: x0.6 on move 1, linear to x1.0 on move 13
+                                           // (only without `movestogo`)
 hard limit = min(base, 25% of remaining)     // never exceed
 soft limit = 60% of the hard limit           // don't start a new depth after this
 ```
