@@ -88,6 +88,8 @@ jobs:
           python3 bench/test_bench.py
           python3 bench/test_sprt.py
           python3 bench/test_spsa.py
+          python3 bench/test_batch.py
+          python3 bench/test_candidate.py
       - name: Research scripts
         run: |
           cd research/scripts/tests
