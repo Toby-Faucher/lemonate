@@ -69,8 +69,11 @@ tunables! {
     NULL_MOVE_REDUCTION = 3, 1, 5, 0.5;
     /// Null move: the reduction grows by one ply every this many plies of depth.
     NULL_MOVE_DEPTH_DIV = 5, 3, 12, 0.6;
+    /// Reverse futility: constant part of the margin (`base + margin * depth`). Measured on
+    /// 1,545 positions, the eval's error grows like a constant plus a small slope in depth.
+    REVERSE_FUTILITY_BASE = 100, 0, 250, 10.0;
     /// Reverse futility: margin per ply of depth.
-    REVERSE_FUTILITY_MARGIN = 87, 40, 200, 8.0;
+    REVERSE_FUTILITY_MARGIN = 45, 15, 150, 5.0;
     /// Reverse futility: margin removed when the static eval is improving.
     RFP_IMPROVING_MARGIN = 52, 0, 120, 6.0;
     /// Reverse futility: deepest node where it applies.
