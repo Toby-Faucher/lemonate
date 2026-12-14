@@ -99,6 +99,13 @@ tunables! {
     HISTORY_MALUS_MUL = 31, 8, 96, 3.0;
     /// Quiescence delta pruning: slack added to the captured piece's value.
     QS_DELTA_MARGIN = 230, 50, 400, 12.0;
+    /// Endgame class map: factor (per mille) on the static eval with no pawns on the board.
+    EGC_NO_PAWN = 500, 200, 1000, 40.0;
+    /// Endgame class map: factor (per mille) with 1-3 pawns and at most 9 men.
+    EGC_THIN_PAWNS = 800, 300, 1000, 40.0;
+    /// Endgame class map: factor (per mille) for a thin ending of opposite-coloured bishops
+    /// only (the smaller of this and `EGC_THIN_PAWNS` applies).
+    EGC_OCB = 800, 300, 1000, 40.0;
 }
 
 /// Read a tunable: the const in a normal build, the live UCI value in a tune build.
