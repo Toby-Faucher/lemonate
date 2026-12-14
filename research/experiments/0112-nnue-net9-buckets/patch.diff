@@ -1,0 +1,1421 @@
+diff --git a/docs/development.md b/docs/development.md
+index fa5e177..ea15481 100644
+--- a/docs/development.md
++++ b/docs/development.md
+@@ -8,7 +8,7 @@ New to the code? Start with [`GUIDE.md`](GUIDE.md), a guided tour in learning or
+ |---|---|---|
+ | Board, move generation | `src/board`, `src/magic`, `src/bitboard` | Magic bitboards, Zobrist hashing, FEN, make/unmake |
+ | Search | `src/search` | Iterative deepening, aspiration windows, principal variation search, transposition table (also in quiescence), null move, ProbCut, reverse futility and futility pruning, late move pruning, late move reductions, the improving heuristic, singular extensions, internal iterative reduction, killers and history, quiescence with SEE, draw detection (repetition, 50-move, dead material), time management that adapts to best-move stability, Lazy SMP |
+-| Evaluation | `src/nnue`, `nets/` | NNUE: a `(768 -> 256) x 2 -> 1` SCReLU net, i16, embedded from `nets/`, updated incrementally along the search line, AVX2 when the build enables it; drawn material scores 0. Trained by `src/bin/nnue-trainer` on self-play data from `src/bin/datagen`; see [`research/nnue/README.md`](../research/nnue/README.md) |
++| Evaluation | `src/nnue`, `nets/` | NNUE: a `(768 -> 256) x 2 -> 1` SCReLU net with 8 output buckets by piece count, i16, embedded from `nets/`, updated incrementally along the search line, AVX2 when the build enables it; drawn material scores 0. Trained by `src/bin/nnue-trainer` on self-play data from `src/bin/datagen`; see [`research/nnue/README.md`](../research/nnue/README.md) |
+ | Hand-crafted evaluation | `src/eval` | Tapered material and piece-square tables, pawn structure, king safety (pawn shield, open files, king attack), mobility, bishop pair, rooks; no longer used by the search, kept for the tuner and as the first data generator's evaluation |
+ | UCI | `src/uci` | Search runs on a worker thread so `stop` works at any time; see [`uci.md`](uci.md) |
+ | Opening book | `src/book` | Polyglot reader and hashing, used when `OwnBook` is on and `BookFile` is set |
+diff --git a/nets/lemonate-1.nnue b/nets/lemonate-1.nnue
+index 5fc9b5a..7486425 100644
+Binary files a/nets/lemonate-1.nnue and b/nets/lemonate-1.nnue differ
+diff --git a/research/nnue/README.md b/research/nnue/README.md
+index b2ecb19..18da3fd 100644
+--- a/research/nnue/README.md
++++ b/research/nnue/README.md
+@@ -120,8 +120,20 @@ nice -n 19 target/release/nnue-trainer --data DIR [--data DIR ...] --out net.nnu
+ Measured on bawn: **1.1M positions per second** on 4 threads at `nice 19` while an SPRT used the
+ P-cores, four times the plan's estimate. 8.5M positions x 20 epochs took 158 s.
+ 
++**Net file format and output buckets (2026-12-14).** The trainer writes v2 files: a 32-byte header
++(`LMNN`, version 2, inputs 768, hidden, buckets, qa 255, qb 64, scale 400, bucket scheme, zero
++padding; `NetHeader` in `src/nnue/mod.rs`), then i16 feature weights `[768][H]`, feature bias
++`[H]`, output weights `[8][2H]`, output bias `[8]`. The output layer used for a position is
++`(pieces - 2) / 4`, at most 7, where `pieces` counts both kings (`lemonate::nnue::bucket`, shared
++by engine and trainer). A file without the magic is the old headerless format (394,754 bytes at
++H = 256, nets 1-8): it loads with its output layer copied into all buckets, so it evaluates
++exactly as before (`tests/nnue_legacy.rs`, `bench 12` nodes unchanged). Smaller hidden sizes load
++zero-padded; bigger ones, other quantisation and unknown versions are rejected.
++`nnue-trainer --stats` prints the positions per bucket; `--init FILE.f32 [--replicate-output]`
++starts from saved float weights (an old one-bucket `.f32` needs `--replicate-output`).
++
+ **Inference** (`src/nnue/mod.rs`): the net is embedded with `include_bytes!` from
+-`nets/lemonate-1.nnue` (394,754 bytes; a compile-time assert checks the size). The search keeps a
++`nets/lemonate-1.nnue` (394,754 bytes while it is a headerless v1 net; a unit test checks that it loads). The search keeps a
+ stack of accumulators (`NnueStack`): making a move only records it, and evaluating brings the
+ stack up to date from the last fresh entry, so the moves that futility pruning and late move
+ pruning make and take back at once cost nothing. The output layer's SCReLU dot product has an
+diff --git a/src/bin/nnue-trainer/main.rs b/src/bin/nnue-trainer/main.rs
+index 1cdcf06..06b54fb 100644
+--- a/src/bin/nnue-trainer/main.rs
++++ b/src/bin/nnue-trainer/main.rs
+@@ -1,4 +1,5 @@
+-//! CPU trainer for the `(768 -> H) x 2 -> 1` SCReLU network in `lemonate::nnue`.
++//! CPU trainer for the `(768 -> H) x 2 -> 1` SCReLU network with piece-count output buckets in
++//! `lemonate::nnue`.
+ //!
+ //! Reads bulletformat `ChessBoard` files (from `datagen`), trains in f32 with Adam on the
+ //! mean squared error between `sigmoid(out)` and a blend of `sigmoid(score / 400)` and the game
+@@ -7,10 +8,14 @@
+ //!
+ //! ```text
+ //! nnue-trainer --data DIR [--data DIR2] --out net.nnue [--epochs 40] [--threads 4]
++//! nnue-trainer --data DIR [--data DIR2] --stats [--limit N]   # positions per output bucket
++//! nnue-trainer ... --init old.f32 --replicate-output --lr 0.0003   # warm start from a one-bucket net
+ //! ```
+ 
+ use lemonate::nnue::data::{ChessBoard, RECORD_SIZE};
+-use lemonate::nnue::{HIDDEN, INPUTS, QA, QB, SCALE};
++use lemonate::nnue::{
++    BUCKETS, HIDDEN, INPUTS, MAX_OUTPUT_WEIGHT, NetHeader, QA, QB, SCALE, bucket,
++};
+ use std::io::Write;
+ use std::path::PathBuf;
+ use std::time::Instant;
+@@ -30,10 +35,18 @@ struct Config {
+     seed: u64,
+     validation: f64,
+     limit: usize,
++    /// Print the bucket histogram of the data and exit.
++    stats: bool,
++    /// Float weights (`.f32`) to start from instead of a random net.
++    init: Option<PathBuf>,
++    /// `init` is a one-bucket net: copy its output layer into every bucket.
++    replicate_output: bool,
+ }
+ 
+ const USAGE: &str = "usage: nnue-trainer --data DIR [--data DIR ...] --out FILE [--epochs 40] \
+-[--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N]";
++[--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N] \
++[--init FILE.f32 [--replicate-output]]
++       nnue-trainer --data DIR [--data DIR ...] --stats [--limit N]";
+ 
+ fn parse_args() -> Result<Config, String> {
+     let mut cfg = Config {
+@@ -47,10 +60,24 @@ fn parse_args() -> Result<Config, String> {
+         seed: 1,
+         validation: 0.01,
+         limit: usize::MAX,
++        stats: false,
++        init: None,
++        replicate_output: false,
+     };
+     let args: Vec<String> = std::env::args().skip(1).collect();
+     let mut it = args.iter();
+     while let Some(flag) = it.next() {
++        match flag.as_str() {
++            "--stats" => {
++                cfg.stats = true;
++                continue;
++            }
++            "--replicate-output" => {
++                cfg.replicate_output = true;
++                continue;
++            }
++            _ => {}
++        }
+         let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+         let bad = format!("{flag}: bad value {v}");
+         match flag.as_str() {
+@@ -64,11 +91,18 @@ fn parse_args() -> Result<Config, String> {
+             "--seed" => cfg.seed = v.parse().map_err(|_| bad.clone())?,
+             "--validation" => cfg.validation = v.parse().map_err(|_| bad.clone())?,
+             "--limit" => cfg.limit = v.parse().map_err(|_| bad.clone())?,
++            "--init" => cfg.init = Some(PathBuf::from(v)),
+             _ => return Err(format!("unknown flag {flag}")),
+         }
+     }
+-    if cfg.data.is_empty() || cfg.out.as_os_str().is_empty() || cfg.threads == 0 || cfg.batch == 0 {
+-        return Err("--data and --out are required".into());
++    if cfg.data.is_empty() || cfg.threads == 0 || cfg.batch == 0 {
++        return Err("--data is required".into());
++    }
++    if !cfg.stats && cfg.out.as_os_str().is_empty() {
++        return Err("--out is required (or --stats)".into());
++    }
++    if cfg.replicate_output && cfg.init.is_none() {
++        return Err("--replicate-output needs --init".into());
+     }
+     Ok(cfg)
+ }
+@@ -79,6 +113,8 @@ struct Sample {
+     stm: [u16; 32],
+     ntm: [u16; 32],
+     len: usize,
++    /// Output bucket, from the piece count.
++    bucket: usize,
+     target: f32,
+ }
+ 
+@@ -87,6 +123,7 @@ fn decode(cb: &ChessBoard, wdl: f32) -> Sample {
+         stm: [0; 32],
+         ntm: [0; 32],
+         len: 0,
++        bucket: bucket(cb.occ.count_ones()),
+         target: 0.0,
+     };
+     for (pc, sq) in cb.pieces() {
+@@ -158,12 +195,14 @@ impl Rng {
+ }
+ 
+ /// All trainable parameters, flat: feature weights `[INPUTS][H]`, feature bias `[H]`,
+-/// output weights `[2H]` (side to move first), output bias.
++/// output weights `[BUCKETS][2H]` (side to move first), output bias `[BUCKETS]`.
+ const FW: usize = 0;
+ const FB: usize = FW + INPUTS * H;
+ const OW: usize = FB + H;
+-const OB: usize = OW + 2 * H;
+-const PARAMS: usize = OB + 1;
++const OB: usize = OW + BUCKETS * 2 * H;
++const PARAMS: usize = OB + BUCKETS;
++/// Parameters of the one-bucket (v1) layout, the `.f32` files of nets 1-8.
++const V1_PARAMS: usize = OW + 2 * H + 1;
+ 
+ fn init(rng: &mut Rng) -> Vec<f32> {
+     let mut p = vec![0f32; PARAMS];
+@@ -173,12 +212,65 @@ fn init(rng: &mut Rng) -> Vec<f32> {
+         *w = (rng.uniform() * 2.0 - 1.0) * a;
+     }
+     let b = 1.0 / ((2 * H) as f32).sqrt();
+-    for w in &mut p[OW..OB] {
++    for w in &mut p[OW..OW + 2 * H] {
+         *w = (rng.uniform() * 2.0 - 1.0) * b;
+     }
++    replicate_output(&mut p);
+     p
+ }
+ 
++/// Copy bucket 0's output row and bias into every other bucket.
++fn replicate_output(p: &mut [f32]) {
++    for b in 1..BUCKETS {
++        p.copy_within(OW..OW + 2 * H, OW + b * 2 * H);
++        p[OB + b] = p[OB];
++    }
++}
++
++/// Error naming the first weight that is NaN or infinite.
++fn check_finite(p: &[f32]) -> Result<(), String> {
++    match p.iter().position(|x| !x.is_finite()) {
++        Some(i) => Err(format!("weight {i} is {} (not finite)", p[i])),
++        None => Ok(()),
++    }
++}
++
++/// Float weights from a `.f32` file written by [`save`]. A file of the one-bucket layout (nets
++/// 1-8) is widened with `replicate`; it is an error without it, so a bucketed run never
++/// starts from a different layout by accident.
++fn load_init(path: &std::path::Path, replicate: bool) -> Result<Vec<f32>, String> {
++    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
++    let (words, rest) = bytes.as_chunks::<4>();
++    if !rest.is_empty() {
++        return Err(format!("{}: not a whole number of f32", path.display()));
++    }
++    let mut w: Vec<f32> = words.iter().map(|b| f32::from_le_bytes(*b)).collect();
++    check_finite(&w).map_err(|e| format!("{}: {e}", path.display()))?;
++    match (w.len(), replicate) {
++        (PARAMS, false) => Ok(w),
++        (V1_PARAMS, true) => {
++            let old_bias = w[V1_PARAMS - 1];
++            w.truncate(OW + 2 * H);
++            w.resize(PARAMS, 0.0);
++            w[OB] = old_bias;
++            replicate_output(&mut w);
++            Ok(w)
++        }
++        (V1_PARAMS, false) => Err(format!(
++            "{} has one output layer; pass --replicate-output to copy it into all {BUCKETS} buckets",
++            path.display()
++        )),
++        (PARAMS, true) => Err(format!(
++            "{} already has {BUCKETS} buckets; drop --replicate-output",
++            path.display()
++        )),
++        (n, _) => Err(format!(
++            "{}: {n} weights, expected {PARAMS} (or {V1_PARAMS} for one bucket) at hidden {H}",
++            path.display()
++        )),
++    }
++}
++
+ fn screlu(x: f32) -> f32 {
+     let c = x.clamp(0.0, 1.0);
+     c * c
+@@ -197,8 +289,8 @@ fn forward(p: &[f32], s: &Sample, acc: &mut [f32; 2 * H]) -> f32 {
+         let row = &p[FW + f as usize * H..][..H];
+         them.iter_mut().zip(row).for_each(|(a, w)| *a += w);
+     }
+-    let ow = &p[OW..OB];
+-    let mut out = p[OB];
++    let ow = &p[OW + s.bucket * 2 * H..][..2 * H];
++    let mut out = p[OB + s.bucket];
+     for i in 0..2 * H {
+         out += screlu(acc[i]) * ow[i];
+     }
+@@ -211,12 +303,13 @@ fn backward(p: &[f32], s: &Sample, g: &mut [f32], acc: &mut [f32; 2 * H]) -> f32
+     let pred = sigmoid(out);
+     let err = pred - s.target;
+     let d_out = 2.0 * err * pred * (1.0 - pred);
+-    g[OB] += d_out;
+-    let ow = &p[OW..OB];
++    g[OB + s.bucket] += d_out;
++    let ow = &p[OW + s.bucket * 2 * H..][..2 * H];
++    let g_ow = &mut g[OW + s.bucket * 2 * H..][..2 * H];
+     let mut d_acc = [0f32; 2 * H];
+     for i in 0..2 * H {
+         let x = acc[i];
+-        g[OW + i] += d_out * screlu(x);
++        g_ow[i] += d_out * screlu(x);
+         d_acc[i] = if x > 0.0 && x < 1.0 {
+             d_out * ow[i] * 2.0 * x
+         } else {
+@@ -274,11 +367,13 @@ fn lr_at(cfg: &Config, epoch: usize) -> f32 {
+     cfg.lr * 0.3f32.powi(drops as i32)
+ }
+ 
+-/// The engine's file layout (see `lemonate::nnue::Network`): little-endian i16 feature weights
+-/// `[INPUTS][H]` x QA, feature bias `[H]` x QA, output weights `[2H]` x QB, output bias x QA*QB.
++/// The engine's v2 file (see `lemonate::nnue::NetHeader`): the 32-byte header, then little-endian
++/// i16 feature weights `[INPUTS][H]` x QA, feature bias `[H]` x QA, output weights
++/// `[BUCKETS][2H]` x QB, output bias `[BUCKETS]` x QA*QB.
+ fn quantise(p: &[f32]) -> Vec<u8> {
+     let q = |x: f32, s: i32| -> i16 { (x * s as f32).round().clamp(-32767.0, 32767.0) as i16 };
+-    let mut out = Vec::with_capacity(2 * PARAMS);
++    let mut out = Vec::with_capacity(lemonate::nnue::HEADER_SIZE + 2 * PARAMS);
++    out.extend_from_slice(&NetHeader::current().to_bytes());
+     for &w in &p[FW..FB] {
+         out.extend_from_slice(&q(w, QA).to_le_bytes());
+     }
+@@ -286,13 +381,22 @@ fn quantise(p: &[f32]) -> Vec<u8> {
+         out.extend_from_slice(&q(w, QA).to_le_bytes());
+     }
+     for &w in &p[OW..OB] {
+-        out.extend_from_slice(&q(w, QB).to_le_bytes());
++        // The engine rejects larger output weights; a warm start can carry weights past CLIP.
++        let max = f32::from(MAX_OUTPUT_WEIGHT);
++        let qw = (w * QB as f32).round().clamp(-max, max) as i16;
++        out.extend_from_slice(&qw.to_le_bytes());
++    }
++    for &w in &p[OB..] {
++        out.extend_from_slice(&q(w, QA * QB).to_le_bytes());
+     }
+-    out.extend_from_slice(&q(p[OB], QA * QB).to_le_bytes());
+     out
+ }
+ 
+ fn save(cfg: &Config, p: &[f32], suffix: &str) {
++    if let Err(e) = check_finite(p) {
++        eprintln!("training diverged, not writing the net: {e}");
++        std::process::exit(1);
++    }
+     let path = if suffix.is_empty() {
+         cfg.out.clone()
+     } else {
+@@ -307,6 +411,37 @@ fn save(cfg: &Config, p: &[f32], suffix: &str) {
+     std::fs::rename(&tmp, &path).expect("rename net file");
+ }
+ 
++/// Positions per output bucket.
++fn bucket_counts(boards: &[ChessBoard]) -> [u64; BUCKETS] {
++    let mut n = [0u64; BUCKETS];
++    for b in boards {
++        n[bucket(b.occ.count_ones())] += 1;
++    }
++    n
++}
++
++fn print_bucket_stats(counts: &[u64; BUCKETS]) {
++    let total: u64 = counts.iter().sum();
++    eprintln!("positions per output bucket (pieces, kings included):");
++    for (b, &n) in counts.iter().enumerate() {
++        let lo = 2 + 4 * b;
++        let range = if b == BUCKETS - 1 {
++            format!("{lo}+")
++        } else {
++            format!("{lo}-{}", lo + 3)
++        };
++        eprintln!(
++            "  bucket {b} ({range:>5} pieces) {n:>12} {:>6.2}%",
++            100.0 * n as f64 / total.max(1) as f64
++        );
++    }
++    if total > 0 && (counts[0] as f64) < 0.003 * total as f64 {
++        eprintln!(
++            "  warning: bucket 0 holds under 0.3% of the positions; its output row may be noisy"
++        );
++    }
++}
++
+ fn main() {
+     let cfg = match parse_args() {
+         Ok(c) => c,
+@@ -318,13 +453,17 @@ fn main() {
+     let t0 = Instant::now();
+     let mut rng = Rng(cfg.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+     let mut boards = load(&cfg);
++    print_bucket_stats(&bucket_counts(&boards));
++    if cfg.stats {
++        return;
++    }
+     rng.shuffle(&mut boards);
+     let samples = boards;
+     let n_val = ((samples.len() as f64 * cfg.validation) as usize).min(200_000);
+     let (val, train) = samples.split_at(n_val);
+     let wdl = cfg.wdl;
+     eprintln!(
+-        "loaded {} positions ({} train, {} validation) in {:.1} s; hidden {H}, {} threads",
++        "loaded {} positions ({} train, {} validation) in {:.1} s; hidden {H}, {BUCKETS} buckets, {} threads",
+         samples.len(),
+         train.len(),
+         val.len(),
+@@ -336,7 +475,13 @@ fn main() {
+         std::process::exit(1);
+     }
+ 
+-    let mut p = init(&mut rng);
++    let mut p = match &cfg.init {
++        Some(path) => load_init(path, cfg.replicate_output).unwrap_or_else(|e| {
++            eprintln!("{e}");
++            std::process::exit(2);
++        }),
++        None => init(&mut rng),
++    };
+     let mut adam = Adam {
+         m: vec![0.0; PARAMS],
+         v: vec![0.0; PARAMS],
+@@ -434,9 +579,9 @@ mod tests {
+             FW + s.stm[3] as usize * H + 7,
+             FW + s.ntm[5] as usize * H + 100,
+             FB + 11,
+-            OW + 3,
+-            OW + H + 40,
+-            OB,
++            OW + s.bucket * 2 * H + 3,
++            OW + s.bucket * 2 * H + H + 40,
++            OB + s.bucket,
+         ];
+         assert!(
+             checks.iter().all(|&i| g[i] != 0.0),
+@@ -460,10 +605,181 @@ mod tests {
+     }
+ 
+     /// The quantised file has the size and layout the engine expects.
++    /// Only the position's own bucket receives output-layer gradient.
++    #[test]
++    fn other_buckets_get_no_gradient() {
++        let mut rng = Rng(5);
++        let mut p = init(&mut rng);
++        p[FB..OW]
++            .iter_mut()
++            .for_each(|b| *b = 0.3 + 0.4 * rng.uniform());
++        let board = Board::from_fen("r3k2r/pp2p1pp/8/8/8/8/PPP2PP1/RN1QK1NR b - - 0 1").unwrap();
++        let s = decode(&ChessBoard::from_board(&board, 85, 2), 0.25);
++        assert_eq!(s.bucket, bucket(board.all_pieces().count_pieces()));
++        assert_eq!(s.bucket, 4);
++        let mut g = vec![0f32; PARAMS];
++        backward(&p, &s, &mut g, &mut [0f32; 2 * H]);
++        for b in 0..BUCKETS {
++            let row = &g[OW + b * 2 * H..][..2 * H];
++            let active = row.iter().any(|&x| x != 0.0) && g[OB + b] != 0.0;
++            let silent = row.iter().all(|&x| x == 0.0) && g[OB + b] == 0.0;
++            assert!(if b == s.bucket { active } else { silent }, "bucket {b}");
++        }
++    }
++
++    #[test]
++    fn stats_count_each_bucket() {
++        let fens = [
++            "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
++            "4k3/8/8/8/8/8/PP6/3RK1NR w - - 0 1",
++            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
++            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1",
++        ];
++        let boards: Vec<ChessBoard> = fens
++            .iter()
++            .map(|f| ChessBoard::from_board(&Board::from_fen(f).unwrap(), 0, 1))
++            .collect();
++        assert_eq!(bucket_counts(&boards), [1, 1, 0, 0, 0, 0, 0, 2]);
++    }
++
++    /// The quantised file has the header, size and layout the engine expects, and the
++    /// engine's bucket rows are the trainer's.
+     #[test]
+     fn quantised_net_loads() {
+-        let p = init(&mut Rng(7));
++        let mut p = init(&mut Rng(7));
++        // Distinct rows per bucket.
++        for b in 0..BUCKETS {
++            p[OB + b] = 0.01 * b as f32;
++            p[OW + b * 2 * H] = 0.1 * b as f32;
++            p[OW + b * 2 * H + 1] = 5.0 * (b as f32 - 3.5); // far past CLIP: clamped, still loads
++        }
+         let bytes = quantise(&p);
+-        assert!(lemonate::nnue::Network::from_bytes(&bytes).is_some());
++        assert_eq!(bytes.len(), lemonate::nnue::HEADER_SIZE + 2 * PARAMS);
++        let (header, _) = NetHeader::parse(&bytes).unwrap();
++        assert_eq!(header, NetHeader::current());
++        assert_eq!(
++            (header.hidden as usize, header.buckets as usize),
++            (H, BUCKETS)
++        );
++        lemonate::nnue::Network::from_bytes(&bytes).unwrap();
++        // Bucket rows are in order: the last output bias word is bucket BUCKETS - 1's.
++        let tail = &bytes[bytes.len() - 2..];
++        let expect = (0.01 * (BUCKETS - 1) as f32 * (QA * QB) as f32).round() as i16;
++        assert_eq!(i16::from_le_bytes([tail[0], tail[1]]), expect);
++    }
++
++    fn write_f32(name: &str, w: &[f32]) -> PathBuf {
++        let path =
++            std::env::temp_dir().join(format!("nnue-trainer-test-{}-{name}", std::process::id()));
++        std::fs::write(
++            &path,
++            w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
++        )
++        .unwrap();
++        path
++    }
++
++    /// A one-bucket `.f32` (nets 1-8) warm-starts every bucket with the same output layer.
++    #[test]
++    fn init_replicates_one_bucket_weights() {
++        let old: Vec<f32> = (0..V1_PARAMS).map(|i| (i % 97) as f32 * 0.01).collect();
++        let path = write_f32("v1.f32", &old);
++        assert!(
++            load_init(&path, false)
++                .unwrap_err()
++                .contains("--replicate-output")
++        );
++        let p = load_init(&path, true).unwrap();
++        std::fs::remove_file(&path).unwrap();
++        assert_eq!(p.len(), PARAMS);
++        assert_eq!(p[..OW + 2 * H], old[..OW + 2 * H]);
++        for b in 0..BUCKETS {
++            assert_eq!(p[OW + b * 2 * H..][..2 * H], old[OW..OW + 2 * H]);
++            assert_eq!(p[OB + b], old[V1_PARAMS - 1]);
++        }
++    }
++
++    #[test]
++    fn init_loads_bucketed_weights_as_they_are() {
++        let w: Vec<f32> = (0..PARAMS).map(|i| (i % 89) as f32 * 0.01).collect();
++        let path = write_f32("v2.f32", &w);
++        assert_eq!(load_init(&path, false).unwrap(), w);
++        assert!(
++            load_init(&path, true)
++                .unwrap_err()
++                .contains("drop --replicate-output")
++        );
++        std::fs::remove_file(&path).unwrap();
++        let bad = write_f32("bad.f32", &w[..100]);
++        assert!(load_init(&bad, false).unwrap_err().contains("100 weights"));
++        std::fs::remove_file(&bad).unwrap();
++    }
++
++    /// The engine reading the quantised file agrees with the trainer's float forward pass in
++    /// every bucket (within quantisation error, which the coarse output weights make a few %;
++    /// adjacent buckets differ by 200 cp here), so both pick the same output layer.
++    #[test]
++    fn engine_matches_trainer_in_every_bucket() {
++        let mut rng = Rng(11);
++        let mut p = init(&mut rng);
++        p[FB..OW]
++            .iter_mut()
++            .for_each(|b| *b = 0.3 + 0.4 * rng.uniform());
++        // A clearly different output layer per bucket.
++        for b in 0..BUCKETS {
++            for w in &mut p[OW + b * 2 * H..][..2 * H] {
++                *w = (rng.uniform() * 2.0 - 1.0) * 0.15;
++            }
++            p[OB + b] = 0.5 * (b as f32 - 3.5);
++        }
++        let net = lemonate::nnue::Network::from_bytes(&quantise(&p)).unwrap();
++        let fens = [
++            "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
++            "4k3/8/8/8/8/8/PP6/3RK1NR w - - 0 1",
++            "4k3/pp6/8/8/8/8/PPP5/RN2K1NR b - - 0 1",
++            "r3k3/pp2p3/8/8/8/8/PPP2P2/RN2K1NR w - - 0 1",
++            "r3k2r/pp2p1pp/8/8/8/8/PPP2PP1/RN1QK1NR b - - 0 1",
++            "rn2k2r/pp2p1pp/8/8/8/8/PPP2PPP/RNBQK1NR w - - 0 1",
++            "rnbqk1nr/pp2p1pp/8/8/8/8/PPP2PPP/RNBQKBNR b - - 0 1",
++            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
++        ];
++        for (b, fen) in fens.iter().enumerate() {
++            let board = Board::from_fen(fen).unwrap();
++            let s = decode(&ChessBoard::from_board(&board, 0, 1), 0.25);
++            assert_eq!(s.bucket, b, "{fen}");
++            let float = forward(&p, &s, &mut [0f32; 2 * H]) * SCALE as f32;
++            let int = net.evaluate(&board) as f32;
++            assert!(
++                (float - int).abs() < 10.0 + 0.1 * float.abs(),
++                "{fen}: trainer {float} engine {int}"
++            );
++        }
++    }
++
++    /// NaN or infinite weights are rejected with their index, on load and before saving.
++    #[test]
++    fn non_finite_weights_are_rejected() {
++        let mut w: Vec<f32> = (0..PARAMS).map(|i| (i % 89) as f32 * 0.01).collect();
++        assert_eq!(check_finite(&w), Ok(()));
++        let idx = OB + BUCKETS - 1;
++        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
++            w[idx] = bad;
++            let e = check_finite(&w).unwrap_err();
++            assert!(e.starts_with(&format!("weight {idx} is ")), "{e}");
++            let path = write_f32("nan.f32", &w);
++            let e = load_init(&path, false).unwrap_err();
++            std::fs::remove_file(&path).unwrap();
++            assert!(e.contains(&format!("weight {idx} is ")), "{e}");
++        }
++        // The one-bucket layout too, with the bias NaN.
++        let mut old: Vec<f32> = vec![0.1; V1_PARAMS];
++        old[V1_PARAMS - 1] = f32::NAN;
++        let path = write_f32("nan-v1.f32", &old);
++        let e = load_init(&path, true).unwrap_err();
++        std::fs::remove_file(&path).unwrap();
++        assert!(
++            e.contains(&format!("weight {} is NaN", V1_PARAMS - 1)),
++            "{e}"
++        );
+     }
+ }
+diff --git a/src/nnue/mod.rs b/src/nnue/mod.rs
+index 5d7ae82..c0d508c 100644
+--- a/src/nnue/mod.rs
++++ b/src/nnue/mod.rs
+@@ -1,4 +1,5 @@
+-//! NNUE evaluation: a `(768 -> HIDDEN) x 2 -> 1` network with SCReLU activation.
++//! NNUE evaluation: a `(768 -> HIDDEN) x 2 -> 1` network with SCReLU activation and
++//! [`BUCKETS`] output layers, chosen by the number of pieces on the board.
+ //!
+ //! Each side has an accumulator: the hidden layer's input sums, seen from that side (its own
+ //! pieces first, the board mirrored for Black). A move changes only a few input features, so
+@@ -19,6 +20,8 @@ use std::sync::LazyLock;
+ pub const INPUTS: usize = 768;
+ /// Hidden neurons per side.
+ pub const HIDDEN: usize = 256;
++/// Output layers; the one used for a position depends on its piece count, see [`bucket`].
++pub const BUCKETS: usize = 8;
+ /// Quantisation of the feature weights and accumulators: 1.0 is stored as QA.
+ pub const QA: i32 = 255;
+ /// Quantisation of the output weights.
+@@ -29,62 +32,279 @@ pub const SCALE: i32 = 400;
+ /// File name of the embedded net, under `nets/`.
+ pub const NET_NAME: &str = "lemonate-1.nnue";
+ static NET_BYTES: &[u8] = include_bytes!("../../nets/lemonate-1.nnue");
+-const NET_SIZE: usize = 2 * (INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN + 1);
+-const _: () = assert!(
+-    NET_BYTES.len() == NET_SIZE,
+-    "net file does not match the architecture"
+-);
+-
+-/// The quantised network. File layout (little-endian i16, in this order): feature weights
+-/// `[INPUTS][HIDDEN]` x QA, feature bias `[HIDDEN]` x QA, output weights `[2 * HIDDEN]` x QB
+-/// (side to move first), output bias x QA*QB.
++
++/// Output bucket of a position with `piece_count` pieces (kings included): `(n - 2) / 4`,
++/// at most `BUCKETS - 1`. So 2-5 pieces share bucket 0 and 30-32 pieces (the start position)
++/// bucket 7. The trainer uses this same function.
++#[inline(always)]
++pub const fn bucket(piece_count: u32) -> usize {
++    let b = (piece_count.saturating_sub(2) / 4) as usize;
++    if b >= BUCKETS { BUCKETS - 1 } else { b }
++}
++
++/// Bucket of `board`.
++#[inline(always)]
++fn board_bucket(board: &Board) -> usize {
++    bucket(board.all_pieces().count_pieces())
++}
++
++/// Size of the header of a versioned net file.
++pub const HEADER_SIZE: usize = 32;
++const MAGIC: [u8; 4] = *b"LMNN";
++/// The only versioned format so far. Files without the magic are the headerless v1 format.
++pub const VERSION: u16 = 2;
++/// `bucket_scheme` value: one output layer for every position.
++pub const SCHEME_NONE: u8 = 0;
++/// `bucket_scheme` value: `(piece count - 2) / 4`, see [`bucket`].
++pub const SCHEME_MATERIAL: u8 = 1;
++/// Hidden neurons of the headerless v1 format (nets 1-8).
++const V1_HIDDEN: usize = 256;
++/// i16 words in a v1 file: `INPUTS * h + h + 2h + 1` at `h = V1_HIDDEN`.
++const V1_WORDS: usize = INPUTS * V1_HIDDEN + 3 * V1_HIDDEN + 1;
++/// Largest output weight magnitude a net may hold: `QA * w` must fit i16, and a half's
++/// dot product of `HIDDEN` terms must fit i32. The trainer's clip gives at most 127.
++pub const MAX_OUTPUT_WEIGHT: i16 = 127;
++
++/// The 32-byte header of a net file, little-endian:
++///
++/// ```text
++///  0  magic "LMNN"        4  version u16 = 2      6  inputs u16 = 768
++///  8  hidden u16         10  buckets u16         12  qa i16, qb i16, scale i16
++/// 18  bucket_scheme u8   19  reserved [u8; 13] = 0
++/// ```
++///
++/// The payload follows as i16 words: feature weights `[inputs][hidden]`, feature bias
++/// `[hidden]`, output weights `[buckets][2 * hidden]` (side to move first), output bias
++/// `[buckets]`. A file without the magic is a v1 net: no header, one bucket, and a size that
++/// is 256 hidden (394,754 bytes); other widths need v2.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct NetHeader {
++    pub version: u16,
++    pub inputs: u16,
++    pub hidden: u16,
++    pub buckets: u16,
++    pub qa: i16,
++    pub qb: i16,
++    pub scale: i16,
++    pub bucket_scheme: u8,
++}
++
++/// Why a net file was not loaded.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum NetError {
++    /// Shorter than the header, or the payload size does not match the header.
++    BadSize,
++    /// Headerless and of a size that is no v1 net.
++    UnknownFormat,
++    /// A version this engine does not read.
++    BadVersion(u16),
++    /// The input count, quantisation or reserved bytes differ from this engine's.
++    BadParameters,
++    /// More hidden neurons than this build has.
++    HiddenTooLarge(usize),
++    /// A bucket count or scheme this build cannot use.
++    BadBuckets,
++    /// An output weight outside +-MAX_OUTPUT_WEIGHT: its product with an accumulator would wrap i16.
++    OutputWeightRange(i16),
++}
++
++impl std::fmt::Display for NetError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            NetError::BadSize => write!(f, "net file has the wrong size"),
++            NetError::UnknownFormat => write!(f, "net file has no header and no v1 size"),
++            NetError::BadVersion(v) => write!(f, "unsupported net version {v}"),
++            NetError::BadParameters => {
++                write!(f, "net inputs or quantisation differ from the engine")
++            }
++            NetError::HiddenTooLarge(h) => {
++                write!(f, "net has {h} hidden neurons, this build has {HIDDEN}")
++            }
++            NetError::BadBuckets => write!(f, "unsupported output bucket count or scheme"),
++            NetError::OutputWeightRange(w) => {
++                write!(f, "output weight {w} is outside +-{MAX_OUTPUT_WEIGHT}")
++            }
++        }
++    }
++}
++
++impl std::error::Error for NetError {}
++
++impl NetHeader {
++    /// The header of a net in this build's architecture.
++    pub const fn current() -> NetHeader {
++        NetHeader {
++            version: VERSION,
++            inputs: INPUTS as u16,
++            hidden: HIDDEN as u16,
++            buckets: BUCKETS as u16,
++            qa: QA as i16,
++            qb: QB as i16,
++            scale: SCALE as i16,
++            bucket_scheme: SCHEME_MATERIAL,
++        }
++    }
++
++    pub fn to_bytes(&self) -> [u8; HEADER_SIZE] {
++        let mut b = [0u8; HEADER_SIZE];
++        b[0..4].copy_from_slice(&MAGIC);
++        b[4..6].copy_from_slice(&self.version.to_le_bytes());
++        b[6..8].copy_from_slice(&self.inputs.to_le_bytes());
++        b[8..10].copy_from_slice(&self.hidden.to_le_bytes());
++        b[10..12].copy_from_slice(&self.buckets.to_le_bytes());
++        b[12..14].copy_from_slice(&self.qa.to_le_bytes());
++        b[14..16].copy_from_slice(&self.qb.to_le_bytes());
++        b[16..18].copy_from_slice(&self.scale.to_le_bytes());
++        b[18] = self.bucket_scheme;
++        b
++    }
++
++    /// Number of i16 words in the payload of a net with this header (u64: no overflow on 32-bit
++    /// targets, whatever the header claims).
++    pub fn payload_words(&self) -> u64 {
++        let (i, h, b) = (
++            u64::from(self.inputs),
++            u64::from(self.hidden),
++            u64::from(self.buckets),
++        );
++        i * h + h + b * 2 * h + b
++    }
++
++    /// Split `bytes` into its header and payload. A file without the magic is read as v1:
++    /// the size must be that of a one-bucket net, and the header returned describes it.
++    pub fn parse(bytes: &[u8]) -> Result<(NetHeader, &[u8]), NetError> {
++        if !bytes.starts_with(&MAGIC) {
++            // v1: no header, 256 hidden neurons, one bucket. Any other width needs a v2 header,
++            // so a truncated or padded file is never mistaken for a net of another width.
++            if bytes.len() != 2 * V1_WORDS {
++                return Err(NetError::UnknownFormat);
++            }
++            let header = NetHeader {
++                version: 1,
++                hidden: V1_HIDDEN as u16,
++                buckets: 1,
++                bucket_scheme: SCHEME_NONE,
++                ..NetHeader::current()
++            };
++            return Ok((header, bytes));
++        }
++        if bytes.len() < HEADER_SIZE {
++            return Err(NetError::BadSize);
++        }
++        let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
++        let header = NetHeader {
++            version: u16_at(4),
++            inputs: u16_at(6),
++            hidden: u16_at(8),
++            buckets: u16_at(10),
++            qa: u16_at(12) as i16,
++            qb: u16_at(14) as i16,
++            scale: u16_at(16) as i16,
++            bucket_scheme: bytes[18],
++        };
++        if header.version != VERSION {
++            return Err(NetError::BadVersion(header.version));
++        }
++        let current = NetHeader::current();
++        if header.inputs != current.inputs
++            || header.qa != current.qa
++            || header.qb != current.qb
++            || header.scale != current.scale
++            || bytes[19..HEADER_SIZE].iter().any(|&b| b != 0)
++        {
++            return Err(NetError::BadParameters);
++        }
++        let payload = &bytes[HEADER_SIZE..];
++        if header.hidden == 0
++            || header.buckets == 0
++            || payload.len() as u64 != 2 * header.payload_words()
++        {
++            return Err(NetError::BadSize);
++        }
++        Ok((header, payload))
++    }
++}
++
++/// The quantised network. File layout: see [`NetHeader`]. Smaller or older nets are widened on
++/// load, exactly: zero-padded hidden neurons add nothing, and a one-bucket net's output layer
++/// is copied into every bucket.
+ #[repr(C, align(64))]
+ pub struct Network {
+     feature_weights: [[i16; HIDDEN]; INPUTS],
+     feature_bias: [i16; HIDDEN],
+-    output_weights: [i16; 2 * HIDDEN],
+-    output_bias: i16,
++    output_weights: [[i16; 2 * HIDDEN]; BUCKETS],
++    output_bias: [i16; BUCKETS],
+ }
+ 
+ impl Network {
+-    /// Parse a net file. `None` if the size is wrong.
+-    pub fn from_bytes(bytes: &[u8]) -> Option<Box<Network>> {
+-        if bytes.len() != NET_SIZE {
+-            return None;
++    /// Parse a net file (v2 with header, or headerless v1).
++    pub fn from_bytes(bytes: &[u8]) -> Result<Box<Network>, NetError> {
++        let (header, payload) = NetHeader::parse(bytes)?;
++        let hidden = usize::from(header.hidden);
++        if hidden > HIDDEN {
++            return Err(NetError::HiddenTooLarge(hidden));
+         }
+-        let mut words = bytes
++        let buckets = usize::from(header.buckets);
++        let replicate = match (header.bucket_scheme, buckets) {
++            (SCHEME_NONE, 1) => true,
++            (SCHEME_MATERIAL, BUCKETS) => false,
++            _ => return Err(NetError::BadBuckets),
++        };
++        let mut words = payload
+             .as_chunks::<2>()
+             .0
+             .iter()
+             .map(|b| i16::from_le_bytes(*b));
++        let mut next = move || words.next().expect("payload size checked");
+         // SAFETY: Network is plain i16 arrays, for which all-zero bits are a valid value.
+         let mut net: Box<Network> = unsafe { Box::new_zeroed().assume_init() };
+         for row in net.feature_weights.iter_mut() {
+-            row.iter_mut().for_each(|w| *w = words.next().unwrap());
++            row[..hidden].iter_mut().for_each(|w| *w = next());
+         }
+-        net.feature_bias
++        net.feature_bias[..hidden]
+             .iter_mut()
+-            .for_each(|w| *w = words.next().unwrap());
+-        net.output_weights
++            .for_each(|w| *w = next());
++        for row in net.output_weights[..buckets].iter_mut() {
++            row[..hidden].iter_mut().for_each(|w| *w = next());
++            row[HIDDEN..HIDDEN + hidden]
++                .iter_mut()
++                .for_each(|w| *w = next());
++        }
++        if let Some(&w) = net
++            .output_weights
++            .iter()
++            .flatten()
++            .find(|w| w.unsigned_abs() > MAX_OUTPUT_WEIGHT.unsigned_abs())
++        {
++            return Err(NetError::OutputWeightRange(w));
++        }
++        net.output_bias[..buckets]
+             .iter_mut()
+-            .for_each(|w| *w = words.next().unwrap());
+-        net.output_bias = words.next().unwrap();
+-        Some(net)
++            .for_each(|w| *w = next());
++        if replicate {
++            let (row, bias) = (net.output_weights[0], net.output_bias[0]);
++            net.output_weights.fill(row);
++            net.output_bias.fill(bias);
++        }
++        Ok(net)
+     }
+ 
+     /// The embedded net.
+     pub fn embedded() -> &'static Network {
+         static NET: LazyLock<Box<Network>> = LazyLock::new(|| {
+-            Network::from_bytes(NET_BYTES).expect("embedded net size checked at compile time")
++            Network::from_bytes(NET_BYTES).expect("the embedded net does not load")
+         });
+         &NET
+     }
+ 
+-    /// Output in centipawns for the side whose accumulator is `us`.
+-    pub fn output(&self, us: &[i16; HIDDEN], them: &[i16; HIDDEN]) -> i32 {
+-        let (w_us, w_them) = self.output_weights.split_at(HIDDEN);
+-        let sum = screlu_dot(us, w_us) + screlu_dot(them, w_them);
+-        (sum / QA + i32::from(self.output_bias)) * SCALE / (QA * QB)
++    /// Output in centipawns for the side whose accumulator is `us`, from output layer `bucket`.
++    pub fn output(&self, us: &[i16; HIDDEN], them: &[i16; HIDDEN], bucket: usize) -> i32 {
++        let (w_us, w_them) = self.output_weights[bucket].split_at(HIDDEN);
++        // Each half fits i32 (|w| <= MAX_OUTPUT_WEIGHT), their sum and the scaling may not: i64.
++        let sum = i64::from(screlu_dot(us, w_us)) + i64::from(screlu_dot(them, w_them));
++        let cp = (sum / i64::from(QA) + i64::from(self.output_bias[bucket])) * i64::from(SCALE)
++            / i64::from(QA * QB);
++        cp as i32
+     }
+ 
+     /// Accumulators computed from scratch, indexed by perspective colour.
+@@ -111,7 +331,8 @@ impl Network {
+ 
+     /// Evaluation of `board` from scratch, in centipawns for the side to move.
+     pub fn evaluate(&self, board: &Board) -> i32 {
+-        self.refresh(board).evaluate(self, board.side_to_move())
++        self.refresh(board)
++            .evaluate(self, board.side_to_move(), board_bucket(board))
+     }
+ }
+ 
+@@ -144,8 +365,12 @@ pub struct Accumulator {
+ }
+ 
+ impl Accumulator {
+-    pub fn evaluate(&self, net: &Network, stm: Color) -> i32 {
+-        net.output(&self.v[stm as usize], &self.v[stm.opposite() as usize])
++    pub fn evaluate(&self, net: &Network, stm: Color, bucket: usize) -> i32 {
++        net.output(
++            &self.v[stm as usize],
++            &self.v[stm.opposite() as usize],
++            bucket,
++        )
+     }
+ }
+ 
+@@ -327,7 +552,7 @@ impl NnueStack {
+             },
+             "incremental accumulator differs from a refresh"
+         );
+-        acc.evaluate(self.net, board.side_to_move())
++        acc.evaluate(self.net, board.side_to_move(), board_bucket(board))
+     }
+ }
+ 
+@@ -461,26 +686,22 @@ mod tests {
+     #[test]
+     fn output_layer_cannot_overflow() {
+         let net = Network::embedded();
+-        let max_w = net
+-            .output_weights
+-            .iter()
+-            .map(|w| i32::from(*w).abs())
+-            .max()
+-            .unwrap();
+-        assert!(
+-            QA * max_w <= i32::from(i16::MAX),
+-            "QA * |w| = {} overflows i16",
+-            QA * max_w
+-        );
+-        let worst: i64 = net
+-            .output_weights
+-            .iter()
+-            .map(|w| i64::from(QA * QA) * i64::from(*w).abs())
+-            .sum();
+-        assert!(
+-            worst <= i64::from(i32::MAX),
+-            "the output sum can reach {worst}"
+-        );
++        for (b, row) in net.output_weights.iter().enumerate() {
++            let max_w = row.iter().map(|w| i32::from(*w).abs()).max().unwrap();
++            assert!(
++                QA * max_w <= i32::from(i16::MAX),
++                "bucket {b}: QA * |w| = {} overflows i16",
++                QA * max_w
++            );
++            let worst: i64 = row
++                .iter()
++                .map(|w| i64::from(QA * QA) * i64::from(*w).abs())
++                .sum();
++            assert!(
++                worst <= i64::from(i32::MAX),
++                "bucket {b}: the output sum can reach {worst}"
++            );
++        }
+     }
+ 
+     #[test]
+@@ -562,4 +783,296 @@ mod tests {
+             }
+         }
+     }
++
++    #[test]
++    fn bucket_edges() {
++        assert_eq!(bucket(0), 0);
++        assert_eq!(bucket(2), 0);
++        assert_eq!(bucket(5), 0);
++        assert_eq!(bucket(6), 1);
++        assert_eq!(bucket(9), 1);
++        assert_eq!(bucket(10), 2);
++        assert_eq!(bucket(29), 6);
++        assert_eq!(bucket(30), 7);
++        assert_eq!(bucket(32), 7);
++        assert_eq!(bucket(64), BUCKETS - 1);
++        let start = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
++        assert_eq!(board_bucket(&start.unwrap()), 7);
++        let kk = Board::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
++        assert_eq!(board_bucket(&kk.unwrap()), 0);
++    }
++
++    /// A headerless v1 net (the one embedded at 5800e2e). The tests below that need v1 bytes
++    /// use this, not the shipped net, which may be v2.
++    static LEGACY: &[u8] = include_bytes!("../../tests/data/legacy-v1.nnue");
++
++    /// The legacy payload: feature part, output row, output bias.
++    fn legacy_parts() -> (&'static [u8], &'static [u8], &'static [u8]) {
++        let fixed = 2 * (INPUTS * HIDDEN + HIDDEN);
++        let (feat, rest) = LEGACY.split_at(fixed);
++        let (ow, ob) = rest.split_at(2 * 2 * HIDDEN);
++        (feat, ow, ob)
++    }
++
++    fn scaled(ow: &[u8], num: i16) -> Vec<u8> {
++        ow.as_chunks::<2>()
++            .0
++            .iter()
++            .flat_map(|b| (i16::from_le_bytes(*b) * num / 8).to_le_bytes())
++            .collect()
++    }
++
++    /// A v2 net built from the legacy net with a different output row and bias per bucket.
++    fn bucketed_bytes() -> Vec<u8> {
++        let (feat, ow, ob) = legacy_parts();
++        let mut v = NetHeader::current().to_bytes().to_vec();
++        v.extend_from_slice(feat);
++        for b in 0..BUCKETS {
++            v.extend(scaled(ow, b as i16 + 1));
++        }
++        let ob0 = i16::from_le_bytes([ob[0], ob[1]]);
++        for b in 0..BUCKETS {
++            v.extend_from_slice(&(ob0 + 100 * b as i16).to_le_bytes());
++        }
++        v
++    }
++
++    /// Byte offset of output weight `k` of bucket 0 in `bucketed_bytes()`.
++    const V2_OW: usize = HEADER_SIZE + 2 * (INPUTS * HIDDEN + HIDDEN);
++    /// ... and in the legacy file.
++    const V1_OW: usize = 2 * (INPUTS * HIDDEN + HIDDEN);
++
++    fn patched(bytes: &[u8], at: usize, v: &[u8]) -> Vec<u8> {
++        let mut b = bytes.to_vec();
++        b[at..at + v.len()].copy_from_slice(v);
++        b
++    }
++
++    fn err(bytes: &[u8]) -> NetError {
++        Network::from_bytes(bytes).err().unwrap()
++    }
++
++    #[test]
++    fn legacy_net_loads_as_one_bucket() {
++        let (header, payload) = NetHeader::parse(LEGACY).unwrap();
++        assert_eq!((header.version, header.hidden, header.buckets), (1, 256, 1));
++        assert_eq!(payload.len(), LEGACY.len());
++        assert_eq!(LEGACY.len(), 394_754);
++        let net = Network::from_bytes(LEGACY).unwrap();
++        for b in 1..BUCKETS {
++            assert_eq!(net.output_weights[b], net.output_weights[0]);
++            assert_eq!(net.output_bias[b], net.output_bias[0]);
++        }
++    }
++
++    /// Whatever net ships (v1 or v2) parses, matches this build and has valid output rows.
++    #[test]
++    fn shipped_net_loads_and_every_row_is_valid() {
++        let (header, payload) = NetHeader::parse(NET_BYTES).unwrap();
++        assert_eq!(usize::from(header.hidden), HIDDEN);
++        if header.version == VERSION {
++            assert_eq!(header, NetHeader::current());
++            assert_eq!(NET_BYTES.len(), HEADER_SIZE + payload.len());
++        } else {
++            assert_eq!((header.version, header.buckets), (1, 1));
++            assert_eq!(payload.len(), NET_BYTES.len());
++        }
++        let net = Network::embedded();
++        for (b, row) in net.output_weights.iter().enumerate() {
++            let widest = row.iter().map(|w| w.unsigned_abs()).max().unwrap();
++            assert!(widest <= MAX_OUTPUT_WEIGHT.unsigned_abs(), "bucket {b}");
++        }
++    }
++
++    #[test]
++    fn header_round_trips() {
++        let h = NetHeader::current();
++        let mut bytes = h.to_bytes().to_vec();
++        assert_eq!(&bytes[..4], b"LMNN");
++        bytes.resize(HEADER_SIZE + 2 * h.payload_words() as usize, 0);
++        assert_eq!(NetHeader::parse(&bytes).unwrap().0, h);
++        Network::from_bytes(&bytes).unwrap();
++    }
++
++    #[test]
++    fn bad_nets_are_rejected() {
++        let good = bucketed_bytes();
++        Network::from_bytes(&good).unwrap();
++        assert_eq!(err(&good[..good.len() - 2]), NetError::BadSize);
++        assert_eq!(err(&good[..10]), NetError::BadSize);
++        assert_eq!(err(&[1, 2, 3]), NetError::UnknownFormat);
++        assert_eq!(err(&LEGACY[..LEGACY.len() - 2]), NetError::UnknownFormat);
++        assert_eq!(err(&patched(&good, 4, &[3, 0])), NetError::BadVersion(3));
++        assert_eq!(err(&patched(&good, 6, &[0, 4])), NetError::BadParameters);
++        assert_eq!(err(&patched(&good, 12, &[254, 0])), NetError::BadParameters);
++        assert_eq!(err(&patched(&good, 25, &[1])), NetError::BadParameters);
++        assert_eq!(
++            err(&patched(&good, 18, &[SCHEME_NONE])),
++            NetError::BadBuckets
++        );
++        // Wrong payload size for the claimed hidden size.
++        assert_eq!(err(&patched(&good, 8, &[128, 0])), NetError::BadSize);
++        // A v2 header with more hidden neurons than this build has.
++        let mut wide = NetHeader {
++            hidden: 512,
++            ..NetHeader::current()
++        };
++        let mut bytes = wide.to_bytes().to_vec();
++        bytes.resize(HEADER_SIZE + 2 * wide.payload_words() as usize, 0);
++        assert_eq!(err(&bytes), NetError::HiddenTooLarge(512));
++        wide.hidden = 0;
++        assert_eq!(err(&wide.to_bytes()), NetError::BadSize);
++    }
++
++    /// Headerless files are 256 hidden neurons or nothing: a file cut by one hidden neuron's
++    /// worth of weights (771 words) must not load as a 255-wide net.
++    #[test]
++    fn headerless_files_are_only_256_wide() {
++        let stride = 2 * (INPUTS + 3);
++        assert_eq!(stride, 1542);
++        for cut in [1, 2, stride, 2 * stride, 128 * stride] {
++            assert_eq!(
++                err(&LEGACY[..LEGACY.len() - cut]),
++                NetError::UnknownFormat,
++                "cut {cut}"
++            );
++        }
++        // Padded by a stride, or a 512-wide headerless file (0056).
++        let mut longer = LEGACY.to_vec();
++        longer.resize(LEGACY.len() + stride, 0);
++        assert_eq!(err(&longer), NetError::UnknownFormat);
++        assert_eq!(
++            err(&vec![0u8; 2 * (INPUTS * 512 + 3 * 512 + 1)]),
++            NetError::UnknownFormat
++        );
++        assert_eq!(
++            NetHeader::parse(LEGACY).unwrap().0.hidden,
++            256,
++            "the real v1 size still loads"
++        );
++    }
++
++    /// Output weights beyond +-127 would wrap the i16 product in the output layer.
++    #[test]
++    fn out_of_range_output_weights_are_rejected() {
++        let v2 = bucketed_bytes();
++        for (at, base) in [(V2_OW, &v2), (V1_OW, &LEGACY.to_vec())] {
++            // The last weight of the bucket-0 row and of the HIDDEN-th ("them") half.
++            for k in [0, HIDDEN, 2 * HIDDEN - 1] {
++                let at = at + 2 * k;
++                for ok in [127i16, -127, 0] {
++                    Network::from_bytes(&patched(base, at, &ok.to_le_bytes())).unwrap();
++                }
++                for bad in [128i16, -128, 129, 1000, i16::MAX, i16::MIN] {
++                    assert_eq!(
++                        err(&patched(base, at, &bad.to_le_bytes())),
++                        NetError::OutputWeightRange(bad),
++                        "weight {bad}"
++                    );
++                }
++            }
++        }
++        // Another bucket's row is checked too.
++        let at = V2_OW + 2 * (2 * HIDDEN) * 5 + 2 * 17;
++        assert_eq!(
++            err(&patched(&v2, at, &(-200i16).to_le_bytes())),
++            NetError::OutputWeightRange(-200)
++        );
++    }
++
++    /// Header size arithmetic cannot overflow, even for the largest dimensions a header can say
++    /// (on a 32-bit target `usize` would).
++    #[test]
++    fn huge_header_dimensions_are_rejected_not_overflowed() {
++        let h = NetHeader {
++            hidden: u16::MAX,
++            buckets: u16::MAX,
++            ..NetHeader::current()
++        };
++        let (i, hid, b) = (768u128, u128::from(u16::MAX), u128::from(u16::MAX));
++        assert_eq!(
++            u128::from(h.payload_words()),
++            i * hid + hid + b * 2 * hid + b
++        );
++        let mut bytes = h.to_bytes().to_vec();
++        assert_eq!(err(&bytes), NetError::BadSize);
++        bytes.resize(HEADER_SIZE + 4096, 0);
++        assert_eq!(err(&bytes), NetError::BadSize);
++        let half = NetHeader {
++            hidden: 32768,
++            buckets: 32768,
++            ..NetHeader::current()
++        };
++        assert_eq!(err(&half.to_bytes()), NetError::BadSize);
++    }
++
++    /// A v1 net with zero feature weights, every feature bias 1.0 (so every hidden neuron is at
++    /// QA) and every output weight `w`, with the given output bias.
++    fn uniform_net(w: i16, ob: i16) -> Box<Network> {
++        let mut v = vec![0u8; 2 * INPUTS * HIDDEN];
++        v.extend((0..HIDDEN).flat_map(|_| (QA as i16).to_le_bytes()));
++        v.extend((0..2 * HIDDEN).flat_map(|_| w.to_le_bytes()));
++        v.extend_from_slice(&ob.to_le_bytes());
++        Network::from_bytes(&v).unwrap()
++    }
++
++    /// The output layer in wide integers, written from the definition: the sum over both
++    /// halves of `QA * QA * w` per active neuron, then the same two truncating divisions.
++    fn wide_output(w: i128, ob: i128) -> i128 {
++        let (qa, qb, scale) = (i128::from(QA), i128::from(QB), i128::from(SCALE));
++        let sum = 2 * HIDDEN as i128 * qa * qa * w;
++        (sum / qa + ob) * scale / (qa * qb)
++    }
++
++    /// The sum of both halves and the scaling multiply both pass 2^31 for large weights; the
++    /// result must still be exact.
++    #[test]
++    fn output_layer_is_exact_where_i32_would_overflow() {
++        let board = Board::from_fen("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1").unwrap();
++        let other = Board::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
++        // 42: the scale multiply (2,193,408,000) passes i32; 65: the two halves' sum does.
++        for w in [-127i16, -65, -42, -1, 0, 1, 42, 65, 100, 127] {
++            for ob in [0i16, 1000, -1000, i16::MAX] {
++                let net = uniform_net(w, ob);
++                let want = wide_output(i128::from(w), i128::from(ob));
++                assert_eq!(i128::from(net.evaluate(&board)), want, "w {w} ob {ob}");
++                assert_eq!(i128::from(net.evaluate(&other)), want, "w {w} ob {ob}");
++            }
++        }
++        assert_eq!(uniform_net(42, 0).evaluate(&board), 134_400);
++        assert_eq!(uniform_net(65, 0).evaluate(&board), 208_000);
++    }
++
++    /// Each bucket's output layer is used for positions of its piece count, and the rest of
++    /// the net is shared: a bucketed net evaluates like a one-bucket net holding that row.
++    #[test]
++    fn bucket_selects_its_output_row() {
++        let net = Network::from_bytes(&bucketed_bytes()).unwrap();
++        let (feat, ow, ob) = legacy_parts();
++        let ob0 = i16::from_le_bytes([ob[0], ob[1]]);
++        // One position per bucket: kings plus 0, 4, 8, ... extra pieces.
++        let fens = [
++            "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
++            "4k3/8/8/8/8/8/PP6/3RK1NR w - - 0 1",
++            "4k3/pp6/8/8/8/8/PPP5/RN2K1NR b - - 0 1",
++            "r3k3/pp2p3/8/8/8/8/PPP2P2/RN2K1NR w - - 0 1",
++            "r3k2r/pp2p1pp/8/8/8/8/PPP2PP1/RN1QK1NR b - - 0 1",
++            "rn2k2r/pp2p1pp/8/8/8/8/PPP2PPP/RNBQK1NR w - - 0 1",
++            "rnbqk1nr/pp2p1pp/8/8/8/8/PPP2PPP/RNBQKBNR b - - 0 1",
++            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
++        ];
++        for (b, fen) in fens.iter().enumerate() {
++            let board = Board::from_fen(fen).unwrap();
++            assert_eq!(board_bucket(&board), b, "{fen}");
++            let mut v1 = feat.to_vec();
++            v1.extend(scaled(ow, b as i16 + 1));
++            v1.extend_from_slice(&(ob0 + 100 * b as i16).to_le_bytes());
++            let one = Network::from_bytes(&v1).unwrap();
++            assert_eq!(net.evaluate(&board), one.evaluate(&board), "{fen}");
++        }
++        // The rows really differ, so the test can fail.
++        let start = Board::from_fen(fens[7]).unwrap();
++        let legacy = Network::from_bytes(LEGACY).unwrap();
++        assert_ne!(net.evaluate(&start), legacy.evaluate(&start));
++    }
+ }
+diff --git a/tests/data/legacy-v1.nnue b/tests/data/legacy-v1.nnue
+new file mode 100644
+index 0000000..491ac57
+Binary files /dev/null and b/tests/data/legacy-v1.nnue differ
+diff --git a/tests/nnue_legacy.rs b/tests/nnue_legacy.rs
+new file mode 100644
+index 0000000..76334c8
+--- /dev/null
++++ b/tests/nnue_legacy.rs
+@@ -0,0 +1,132 @@
++//! A headerless (v1) net must load into the bucketed engine and evaluate exactly as it did
++//! before output buckets existed. `tests/data/legacy-v1.nnue` is the net embedded at 5800e2e
++//! (the current net); `GOLDEN` was printed by `examples/nnue_eval` built from that commit.
++
++use lemonate::Board;
++use lemonate::nnue::{NetHeader, Network};
++
++static LEGACY: &[u8] = include_bytes!("data/legacy-v1.nnue");
++
++/// (evaluation for the side to move in centipawns, FEN)
++const GOLDEN: &[(i32, &str)] = &[
++    (
++        48,
++        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
++    ),
++    (
++        -158,
++        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
++    ),
++    (130, "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"),
++    (
++        -53,
++        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
++    ),
++    (
++        -249,
++        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
++    ),
++    (
++        13,
++        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
++    ),
++    (
++        -91,
++        "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4",
++    ),
++    (
++        100,
++        "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1",
++    ),
++    (42, "8/8/4k3/8/2p5/8/B2K4/8 w - - 0 1"),
++    (392, "4k3/8/8/8/8/8/4P3/4K3 w - - 0 1"),
++    (1979, "8/5pk1/6p1/8/8/6P1/5PK1/3R4 w - - 0 1"),
++    (
++        105,
++        "r2q1rk1/pp2ppbp/2np1np1/2pP4/4P1b1/2N1BN2/PPP1BPPP/R2Q1RK1 w - - 0 9",
++    ),
++    (621, "3r2k1/pp3ppp/2p5/8/3P4/2P2N2/PP3PPP/6K1 b - - 0 1"),
++    (
++        -63,
++        "r1b2rk1/2q1bppp/p2p1n2/np2p3/3NP3/1BN1BP2/PPP3PP/R2Q1RK1 w - - 0 12",
++    ),
++    (-1, "4k3/8/8/8/8/8/8/4K3 w - - 0 1"),
++    (1119, "4k3/8/8/8/8/8/8/3QK3 w - - 0 1"),
++    (-1106, "4k3/8/8/8/8/8/8/3QK3 b - - 0 1"),
++    (7, "4k3/4p3/8/8/8/8/4P3/4K3 b - - 0 1"),
++    (2219, "4k3/8/8/8/8/8/PPPP4/4K3 w - - 0 1"),
++    (-492, "4k3/pppp4/8/8/8/8/8/4K2R b K - 0 1"),
++    (62, "8/5k2/8/3Pp3/8/8/2K5/8 w - - 0 1"),
++    (62, "8/2k5/8/8/3pP3/8/5K2/8 b - - 0 1"),
++    (3, "4k2r/8/8/8/8/8/8/R3K3 w Qk - 0 1"),
++    (-3, "4kb2/8/8/8/8/8/8/2B1K3 w - - 0 1"),
++    (462, "4k3/8/8/8/8/8/3NN3/4K3 w - - 0 1"),
++    (15, "r3k3/8/8/8/8/8/8/4K2R w Kq - 0 1"),
++    (3209, "2k5/8/8/8/8/8/PPP5/1K1R4 w - - 0 1"),
++    (22, "2kr4/ppp5/8/8/8/8/PPP5/2KR4 b - - 0 1"),
++    (42, "2kr3r/ppp5/8/8/8/8/PPP5/2KR3R w - - 0 1"),
++    (
++        -117,
++        "r1bq1rk1/ppp2ppp/2n2n2/3pp3/1bPP4/2N1PN2/PP3PPP/R1BQKB1R w KQ - 0 7",
++    ),
++    (
++        -782,
++        "r2qkb1r/pp2pppp/2p2n2/3p1b2/3P1B2/2N1PN2/PPP2PPP/R2QKB1R b KQkq - 0 7",
++    ),
++    (
++        37,
++        "rnbqk2r/pppp1ppp/5n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4",
++    ),
++    (
++        39,
++        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3",
++    ),
++    (
++        21,
++        "rnbqkbnr/ppp2ppp/8/3pp3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 3",
++    ),
++    (
++        119,
++        "r4rk1/pp3ppp/2n1b3/q1pp4/3P4/P1P1PN2/1B3PPP/R2Q1RK1 b - - 0 15",
++    ),
++    (
++        -188,
++        "2r2rk1/pp2bppp/4p3/q2n4/3P4/2N1B3/PP2QPPP/2R2RK1 w - - 0 18",
++    ),
++    (2361, "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1"),
++    (-2427, "6k1/5ppp/8/8/8/8/5PPP/3r2K1 w - - 0 1"),
++    (532, "8/8/8/4k3/8/4K3/4P3/8 w - - 0 1"),
++    (383, "8/8/8/4k3/8/4K3/4p3/8 b - - 0 1"),
++    (-1341, "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"),
++    (-56, "8/p7/8/1P6/K1k5/8/8/8 w - - 0 1"),
++    (152, "4k3/8/8/8/8/2n5/8/R3K3 w - - 0 1"),
++    (
++        149,
++        "rnb1kbnr/pppp1ppp/8/4p3/4P1q1/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3",
++    ),
++    (
++        60,
++        "r3r1k1/ppq2ppp/2p5/3pP3/3Pn3/2P2N2/P1Q2PPP/R3R1K1 w - - 0 20",
++    ),
++    (405, "5rk1/pp3ppp/2p5/8/3P4/1P2P3/P4PPP/3R2K1 w - - 0 25"),
++    (7, "3q2k1/5ppp/8/8/8/8/5PPP/3Q2K1 w - - 0 1"),
++    (-1699, "1k6/8/8/8/8/8/6pp/4K3 w - - 0 1"),
++    (991, "4k3/1P6/8/8/8/8/8/4K3 w - - 0 1"),
++    (991, "4k3/8/8/8/8/8/1p6/4K3 b - - 0 1"),
++    (
++        -35,
++        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
++    ),
++    (1225, "8/8/3k4/8/8/3K4/3P4/3B4 w - - 0 1"),
++];
++
++#[test]
++fn legacy_net_gives_identical_evals() {
++    let (header, _) = NetHeader::parse(LEGACY).unwrap();
++    assert_eq!((header.version, header.hidden, header.buckets), (1, 256, 1));
++    let net = Network::from_bytes(LEGACY).unwrap();
++    for (expected, fen) in GOLDEN {
++        let board = Board::from_fen(fen).unwrap();
++        assert_eq!(net.evaluate(&board), *expected, "{fen}");
++    }
++}

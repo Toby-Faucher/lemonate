@@ -120,8 +120,20 @@ nice -n 19 target/release/nnue-trainer --data DIR [--data DIR ...] --out net.nnu
 Measured on bawn: **1.1M positions per second** on 4 threads at `nice 19` while an SPRT used the
 P-cores, four times the plan's estimate. 8.5M positions x 20 epochs took 158 s.
 
+**Net file format and output buckets (2026-12-14).** The trainer writes v2 files: a 32-byte header
+(`LMNN`, version 2, inputs 768, hidden, buckets, qa 255, qb 64, scale 400, bucket scheme, zero
+padding; `NetHeader` in `src/nnue/mod.rs`), then i16 feature weights `[768][H]`, feature bias
+`[H]`, output weights `[8][2H]`, output bias `[8]`. The output layer used for a position is
+`(pieces - 2) / 4`, at most 7, where `pieces` counts both kings (`lemonate::nnue::bucket`, shared
+by engine and trainer). A file without the magic is the old headerless format (394,754 bytes at
+H = 256, nets 1-8): it loads with its output layer copied into all buckets, so it evaluates
+exactly as before (`tests/nnue_legacy.rs`, `bench 12` nodes unchanged). Smaller hidden sizes load
+zero-padded; bigger ones, other quantisation and unknown versions are rejected.
+`nnue-trainer --stats` prints the positions per bucket; `--init FILE.f32 [--replicate-output]`
+starts from saved float weights (an old one-bucket `.f32` needs `--replicate-output`).
+
 **Inference** (`src/nnue/mod.rs`): the net is embedded with `include_bytes!` from
-`nets/lemonate-1.nnue` (394,754 bytes; a compile-time assert checks the size). The search keeps a
+`nets/lemonate-1.nnue` (394,754 bytes while it is a headerless v1 net; a unit test checks that it loads). The search keeps a
 stack of accumulators (`NnueStack`): making a move only records it, and evaluating brings the
 stack up to date from the last fresh entry, so the moves that futility pruning and late move
 pruning make and take back at once cost nothing. The output layer's SCReLU dot product has an
@@ -179,6 +191,7 @@ After that, the net scores its own self-play data.
 | net 6 (0061) | 69.9M: 30.3M by net 5, 39.6M by net 4 | 25 | 895 / 10682 | **+42.6 ± 16.0, H1 in 976 games** |
 | net 7 (0068) | 97.6M: 60.9M by net 6, 36.8M by net 5 | 25 | 886 / 10705 | **+37.8 ± 15.1, H1 in 1108 games** |
 | net 8 (0099) | 120.9M: 60.8M by net 6 (net 7's set), 60.1M by main with net 7 (5800e2e) | 25 | not run | **+13.6 ± 8.5, H1 in 3114 games** |
+| net 9 (0112), 8 output buckets | 120.9M: the same positions as net 8 | 25 | not run | **+19.3 ± 13.4, H1 in 1100 games** at [0, 10] vs main with net 8 and material scaling |
 
 More data from the same teacher did nothing (net 2a); data scored by the first net did a lot
 (net 3). The net learns its teacher's judgement, so each net should score the data for the next.

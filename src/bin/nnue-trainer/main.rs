@@ -1,4 +1,5 @@
-//! CPU trainer for the `(768 -> H) x 2 -> 1` SCReLU network in `lemonate::nnue`.
+//! CPU trainer for the `(768 -> H) x 2 -> 1` SCReLU network with piece-count output buckets in
+//! `lemonate::nnue`.
 //!
 //! Reads bulletformat `ChessBoard` files (from `datagen`), trains in f32 with Adam on the
 //! mean squared error between `sigmoid(out)` and a blend of `sigmoid(score / 400)` and the game
@@ -7,10 +8,14 @@
 //!
 //! ```text
 //! nnue-trainer --data DIR [--data DIR2] --out net.nnue [--epochs 40] [--threads 4]
+//! nnue-trainer --data DIR [--data DIR2] --stats [--limit N]   # positions per output bucket
+//! nnue-trainer ... --init old.f32 --replicate-output --lr 0.0003   # warm start from a one-bucket net
 //! ```
 
 use lemonate::nnue::data::{ChessBoard, RECORD_SIZE};
-use lemonate::nnue::{HIDDEN, INPUTS, QA, QB, SCALE};
+use lemonate::nnue::{
+    BUCKETS, HIDDEN, INPUTS, MAX_OUTPUT_WEIGHT, NetHeader, QA, QB, SCALE, bucket,
+};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -30,10 +35,18 @@ struct Config {
     seed: u64,
     validation: f64,
     limit: usize,
+    /// Print the bucket histogram of the data and exit.
+    stats: bool,
+    /// Float weights (`.f32`) to start from instead of a random net.
+    init: Option<PathBuf>,
+    /// `init` is a one-bucket net: copy its output layer into every bucket.
+    replicate_output: bool,
 }
 
 const USAGE: &str = "usage: nnue-trainer --data DIR [--data DIR ...] --out FILE [--epochs 40] \
-[--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N]";
+[--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N] \
+[--init FILE.f32 [--replicate-output]]
+       nnue-trainer --data DIR [--data DIR ...] --stats [--limit N]";
 
 fn parse_args() -> Result<Config, String> {
     let mut cfg = Config {
@@ -47,10 +60,24 @@ fn parse_args() -> Result<Config, String> {
         seed: 1,
         validation: 0.01,
         limit: usize::MAX,
+        stats: false,
+        init: None,
+        replicate_output: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--stats" => {
+                cfg.stats = true;
+                continue;
+            }
+            "--replicate-output" => {
+                cfg.replicate_output = true;
+                continue;
+            }
+            _ => {}
+        }
         let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         let bad = format!("{flag}: bad value {v}");
         match flag.as_str() {
@@ -64,11 +91,18 @@ fn parse_args() -> Result<Config, String> {
             "--seed" => cfg.seed = v.parse().map_err(|_| bad.clone())?,
             "--validation" => cfg.validation = v.parse().map_err(|_| bad.clone())?,
             "--limit" => cfg.limit = v.parse().map_err(|_| bad.clone())?,
+            "--init" => cfg.init = Some(PathBuf::from(v)),
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
-    if cfg.data.is_empty() || cfg.out.as_os_str().is_empty() || cfg.threads == 0 || cfg.batch == 0 {
-        return Err("--data and --out are required".into());
+    if cfg.data.is_empty() || cfg.threads == 0 || cfg.batch == 0 {
+        return Err("--data is required".into());
+    }
+    if !cfg.stats && cfg.out.as_os_str().is_empty() {
+        return Err("--out is required (or --stats)".into());
+    }
+    if cfg.replicate_output && cfg.init.is_none() {
+        return Err("--replicate-output needs --init".into());
     }
     Ok(cfg)
 }
@@ -79,6 +113,8 @@ struct Sample {
     stm: [u16; 32],
     ntm: [u16; 32],
     len: usize,
+    /// Output bucket, from the piece count.
+    bucket: usize,
     target: f32,
 }
 
@@ -87,6 +123,7 @@ fn decode(cb: &ChessBoard, wdl: f32) -> Sample {
         stm: [0; 32],
         ntm: [0; 32],
         len: 0,
+        bucket: bucket(cb.occ.count_ones()),
         target: 0.0,
     };
     for (pc, sq) in cb.pieces() {
@@ -158,12 +195,14 @@ impl Rng {
 }
 
 /// All trainable parameters, flat: feature weights `[INPUTS][H]`, feature bias `[H]`,
-/// output weights `[2H]` (side to move first), output bias.
+/// output weights `[BUCKETS][2H]` (side to move first), output bias `[BUCKETS]`.
 const FW: usize = 0;
 const FB: usize = FW + INPUTS * H;
 const OW: usize = FB + H;
-const OB: usize = OW + 2 * H;
-const PARAMS: usize = OB + 1;
+const OB: usize = OW + BUCKETS * 2 * H;
+const PARAMS: usize = OB + BUCKETS;
+/// Parameters of the one-bucket (v1) layout, the `.f32` files of nets 1-8.
+const V1_PARAMS: usize = OW + 2 * H + 1;
 
 fn init(rng: &mut Rng) -> Vec<f32> {
     let mut p = vec![0f32; PARAMS];
@@ -173,10 +212,63 @@ fn init(rng: &mut Rng) -> Vec<f32> {
         *w = (rng.uniform() * 2.0 - 1.0) * a;
     }
     let b = 1.0 / ((2 * H) as f32).sqrt();
-    for w in &mut p[OW..OB] {
+    for w in &mut p[OW..OW + 2 * H] {
         *w = (rng.uniform() * 2.0 - 1.0) * b;
     }
+    replicate_output(&mut p);
     p
+}
+
+/// Copy bucket 0's output row and bias into every other bucket.
+fn replicate_output(p: &mut [f32]) {
+    for b in 1..BUCKETS {
+        p.copy_within(OW..OW + 2 * H, OW + b * 2 * H);
+        p[OB + b] = p[OB];
+    }
+}
+
+/// Error naming the first weight that is NaN or infinite.
+fn check_finite(p: &[f32]) -> Result<(), String> {
+    match p.iter().position(|x| !x.is_finite()) {
+        Some(i) => Err(format!("weight {i} is {} (not finite)", p[i])),
+        None => Ok(()),
+    }
+}
+
+/// Float weights from a `.f32` file written by [`save`]. A file of the one-bucket layout (nets
+/// 1-8) is widened with `replicate`; it is an error without it, so a bucketed run never
+/// starts from a different layout by accident.
+fn load_init(path: &std::path::Path, replicate: bool) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (words, rest) = bytes.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err(format!("{}: not a whole number of f32", path.display()));
+    }
+    let mut w: Vec<f32> = words.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    check_finite(&w).map_err(|e| format!("{}: {e}", path.display()))?;
+    match (w.len(), replicate) {
+        (PARAMS, false) => Ok(w),
+        (V1_PARAMS, true) => {
+            let old_bias = w[V1_PARAMS - 1];
+            w.truncate(OW + 2 * H);
+            w.resize(PARAMS, 0.0);
+            w[OB] = old_bias;
+            replicate_output(&mut w);
+            Ok(w)
+        }
+        (V1_PARAMS, false) => Err(format!(
+            "{} has one output layer; pass --replicate-output to copy it into all {BUCKETS} buckets",
+            path.display()
+        )),
+        (PARAMS, true) => Err(format!(
+            "{} already has {BUCKETS} buckets; drop --replicate-output",
+            path.display()
+        )),
+        (n, _) => Err(format!(
+            "{}: {n} weights, expected {PARAMS} (or {V1_PARAMS} for one bucket) at hidden {H}",
+            path.display()
+        )),
+    }
 }
 
 fn screlu(x: f32) -> f32 {
@@ -197,8 +289,8 @@ fn forward(p: &[f32], s: &Sample, acc: &mut [f32; 2 * H]) -> f32 {
         let row = &p[FW + f as usize * H..][..H];
         them.iter_mut().zip(row).for_each(|(a, w)| *a += w);
     }
-    let ow = &p[OW..OB];
-    let mut out = p[OB];
+    let ow = &p[OW + s.bucket * 2 * H..][..2 * H];
+    let mut out = p[OB + s.bucket];
     for i in 0..2 * H {
         out += screlu(acc[i]) * ow[i];
     }
@@ -211,12 +303,13 @@ fn backward(p: &[f32], s: &Sample, g: &mut [f32], acc: &mut [f32; 2 * H]) -> f32
     let pred = sigmoid(out);
     let err = pred - s.target;
     let d_out = 2.0 * err * pred * (1.0 - pred);
-    g[OB] += d_out;
-    let ow = &p[OW..OB];
+    g[OB + s.bucket] += d_out;
+    let ow = &p[OW + s.bucket * 2 * H..][..2 * H];
+    let g_ow = &mut g[OW + s.bucket * 2 * H..][..2 * H];
     let mut d_acc = [0f32; 2 * H];
     for i in 0..2 * H {
         let x = acc[i];
-        g[OW + i] += d_out * screlu(x);
+        g_ow[i] += d_out * screlu(x);
         d_acc[i] = if x > 0.0 && x < 1.0 {
             d_out * ow[i] * 2.0 * x
         } else {
@@ -274,11 +367,13 @@ fn lr_at(cfg: &Config, epoch: usize) -> f32 {
     cfg.lr * 0.3f32.powi(drops as i32)
 }
 
-/// The engine's file layout (see `lemonate::nnue::Network`): little-endian i16 feature weights
-/// `[INPUTS][H]` x QA, feature bias `[H]` x QA, output weights `[2H]` x QB, output bias x QA*QB.
+/// The engine's v2 file (see `lemonate::nnue::NetHeader`): the 32-byte header, then little-endian
+/// i16 feature weights `[INPUTS][H]` x QA, feature bias `[H]` x QA, output weights
+/// `[BUCKETS][2H]` x QB, output bias `[BUCKETS]` x QA*QB.
 fn quantise(p: &[f32]) -> Vec<u8> {
     let q = |x: f32, s: i32| -> i16 { (x * s as f32).round().clamp(-32767.0, 32767.0) as i16 };
-    let mut out = Vec::with_capacity(2 * PARAMS);
+    let mut out = Vec::with_capacity(lemonate::nnue::HEADER_SIZE + 2 * PARAMS);
+    out.extend_from_slice(&NetHeader::current().to_bytes());
     for &w in &p[FW..FB] {
         out.extend_from_slice(&q(w, QA).to_le_bytes());
     }
@@ -286,13 +381,22 @@ fn quantise(p: &[f32]) -> Vec<u8> {
         out.extend_from_slice(&q(w, QA).to_le_bytes());
     }
     for &w in &p[OW..OB] {
-        out.extend_from_slice(&q(w, QB).to_le_bytes());
+        // The engine rejects larger output weights; a warm start can carry weights past CLIP.
+        let max = f32::from(MAX_OUTPUT_WEIGHT);
+        let qw = (w * QB as f32).round().clamp(-max, max) as i16;
+        out.extend_from_slice(&qw.to_le_bytes());
     }
-    out.extend_from_slice(&q(p[OB], QA * QB).to_le_bytes());
+    for &w in &p[OB..] {
+        out.extend_from_slice(&q(w, QA * QB).to_le_bytes());
+    }
     out
 }
 
 fn save(cfg: &Config, p: &[f32], suffix: &str) {
+    if let Err(e) = check_finite(p) {
+        eprintln!("training diverged, not writing the net: {e}");
+        std::process::exit(1);
+    }
     let path = if suffix.is_empty() {
         cfg.out.clone()
     } else {
@@ -307,6 +411,37 @@ fn save(cfg: &Config, p: &[f32], suffix: &str) {
     std::fs::rename(&tmp, &path).expect("rename net file");
 }
 
+/// Positions per output bucket.
+fn bucket_counts(boards: &[ChessBoard]) -> [u64; BUCKETS] {
+    let mut n = [0u64; BUCKETS];
+    for b in boards {
+        n[bucket(b.occ.count_ones())] += 1;
+    }
+    n
+}
+
+fn print_bucket_stats(counts: &[u64; BUCKETS]) {
+    let total: u64 = counts.iter().sum();
+    eprintln!("positions per output bucket (pieces, kings included):");
+    for (b, &n) in counts.iter().enumerate() {
+        let lo = 2 + 4 * b;
+        let range = if b == BUCKETS - 1 {
+            format!("{lo}+")
+        } else {
+            format!("{lo}-{}", lo + 3)
+        };
+        eprintln!(
+            "  bucket {b} ({range:>5} pieces) {n:>12} {:>6.2}%",
+            100.0 * n as f64 / total.max(1) as f64
+        );
+    }
+    if total > 0 && (counts[0] as f64) < 0.003 * total as f64 {
+        eprintln!(
+            "  warning: bucket 0 holds under 0.3% of the positions; its output row may be noisy"
+        );
+    }
+}
+
 fn main() {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -318,13 +453,17 @@ fn main() {
     let t0 = Instant::now();
     let mut rng = Rng(cfg.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut boards = load(&cfg);
+    print_bucket_stats(&bucket_counts(&boards));
+    if cfg.stats {
+        return;
+    }
     rng.shuffle(&mut boards);
     let samples = boards;
     let n_val = ((samples.len() as f64 * cfg.validation) as usize).min(200_000);
     let (val, train) = samples.split_at(n_val);
     let wdl = cfg.wdl;
     eprintln!(
-        "loaded {} positions ({} train, {} validation) in {:.1} s; hidden {H}, {} threads",
+        "loaded {} positions ({} train, {} validation) in {:.1} s; hidden {H}, {BUCKETS} buckets, {} threads",
         samples.len(),
         train.len(),
         val.len(),
@@ -336,7 +475,13 @@ fn main() {
         std::process::exit(1);
     }
 
-    let mut p = init(&mut rng);
+    let mut p = match &cfg.init {
+        Some(path) => load_init(path, cfg.replicate_output).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }),
+        None => init(&mut rng),
+    };
     let mut adam = Adam {
         m: vec![0.0; PARAMS],
         v: vec![0.0; PARAMS],
@@ -434,9 +579,9 @@ mod tests {
             FW + s.stm[3] as usize * H + 7,
             FW + s.ntm[5] as usize * H + 100,
             FB + 11,
-            OW + 3,
-            OW + H + 40,
-            OB,
+            OW + s.bucket * 2 * H + 3,
+            OW + s.bucket * 2 * H + H + 40,
+            OB + s.bucket,
         ];
         assert!(
             checks.iter().all(|&i| g[i] != 0.0),
@@ -460,10 +605,181 @@ mod tests {
     }
 
     /// The quantised file has the size and layout the engine expects.
+    /// Only the position's own bucket receives output-layer gradient.
+    #[test]
+    fn other_buckets_get_no_gradient() {
+        let mut rng = Rng(5);
+        let mut p = init(&mut rng);
+        p[FB..OW]
+            .iter_mut()
+            .for_each(|b| *b = 0.3 + 0.4 * rng.uniform());
+        let board = Board::from_fen("r3k2r/pp2p1pp/8/8/8/8/PPP2PP1/RN1QK1NR b - - 0 1").unwrap();
+        let s = decode(&ChessBoard::from_board(&board, 85, 2), 0.25);
+        assert_eq!(s.bucket, bucket(board.all_pieces().count_pieces()));
+        assert_eq!(s.bucket, 4);
+        let mut g = vec![0f32; PARAMS];
+        backward(&p, &s, &mut g, &mut [0f32; 2 * H]);
+        for b in 0..BUCKETS {
+            let row = &g[OW + b * 2 * H..][..2 * H];
+            let active = row.iter().any(|&x| x != 0.0) && g[OB + b] != 0.0;
+            let silent = row.iter().all(|&x| x == 0.0) && g[OB + b] == 0.0;
+            assert!(if b == s.bucket { active } else { silent }, "bucket {b}");
+        }
+    }
+
+    #[test]
+    fn stats_count_each_bucket() {
+        let fens = [
+            "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+            "4k3/8/8/8/8/8/PP6/3RK1NR w - - 0 1",
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1",
+        ];
+        let boards: Vec<ChessBoard> = fens
+            .iter()
+            .map(|f| ChessBoard::from_board(&Board::from_fen(f).unwrap(), 0, 1))
+            .collect();
+        assert_eq!(bucket_counts(&boards), [1, 1, 0, 0, 0, 0, 0, 2]);
+    }
+
+    /// The quantised file has the header, size and layout the engine expects, and the
+    /// engine's bucket rows are the trainer's.
     #[test]
     fn quantised_net_loads() {
-        let p = init(&mut Rng(7));
+        let mut p = init(&mut Rng(7));
+        // Distinct rows per bucket.
+        for b in 0..BUCKETS {
+            p[OB + b] = 0.01 * b as f32;
+            p[OW + b * 2 * H] = 0.1 * b as f32;
+            p[OW + b * 2 * H + 1] = 5.0 * (b as f32 - 3.5); // far past CLIP: clamped, still loads
+        }
         let bytes = quantise(&p);
-        assert!(lemonate::nnue::Network::from_bytes(&bytes).is_some());
+        assert_eq!(bytes.len(), lemonate::nnue::HEADER_SIZE + 2 * PARAMS);
+        let (header, _) = NetHeader::parse(&bytes).unwrap();
+        assert_eq!(header, NetHeader::current());
+        assert_eq!(
+            (header.hidden as usize, header.buckets as usize),
+            (H, BUCKETS)
+        );
+        lemonate::nnue::Network::from_bytes(&bytes).unwrap();
+        // Bucket rows are in order: the last output bias word is bucket BUCKETS - 1's.
+        let tail = &bytes[bytes.len() - 2..];
+        let expect = (0.01 * (BUCKETS - 1) as f32 * (QA * QB) as f32).round() as i16;
+        assert_eq!(i16::from_le_bytes([tail[0], tail[1]]), expect);
+    }
+
+    fn write_f32(name: &str, w: &[f32]) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("nnue-trainer-test-{}-{name}", std::process::id()));
+        std::fs::write(
+            &path,
+            w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        path
+    }
+
+    /// A one-bucket `.f32` (nets 1-8) warm-starts every bucket with the same output layer.
+    #[test]
+    fn init_replicates_one_bucket_weights() {
+        let old: Vec<f32> = (0..V1_PARAMS).map(|i| (i % 97) as f32 * 0.01).collect();
+        let path = write_f32("v1.f32", &old);
+        assert!(
+            load_init(&path, false)
+                .unwrap_err()
+                .contains("--replicate-output")
+        );
+        let p = load_init(&path, true).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(p.len(), PARAMS);
+        assert_eq!(p[..OW + 2 * H], old[..OW + 2 * H]);
+        for b in 0..BUCKETS {
+            assert_eq!(p[OW + b * 2 * H..][..2 * H], old[OW..OW + 2 * H]);
+            assert_eq!(p[OB + b], old[V1_PARAMS - 1]);
+        }
+    }
+
+    #[test]
+    fn init_loads_bucketed_weights_as_they_are() {
+        let w: Vec<f32> = (0..PARAMS).map(|i| (i % 89) as f32 * 0.01).collect();
+        let path = write_f32("v2.f32", &w);
+        assert_eq!(load_init(&path, false).unwrap(), w);
+        assert!(
+            load_init(&path, true)
+                .unwrap_err()
+                .contains("drop --replicate-output")
+        );
+        std::fs::remove_file(&path).unwrap();
+        let bad = write_f32("bad.f32", &w[..100]);
+        assert!(load_init(&bad, false).unwrap_err().contains("100 weights"));
+        std::fs::remove_file(&bad).unwrap();
+    }
+
+    /// The engine reading the quantised file agrees with the trainer's float forward pass in
+    /// every bucket (within quantisation error, which the coarse output weights make a few %;
+    /// adjacent buckets differ by 200 cp here), so both pick the same output layer.
+    #[test]
+    fn engine_matches_trainer_in_every_bucket() {
+        let mut rng = Rng(11);
+        let mut p = init(&mut rng);
+        p[FB..OW]
+            .iter_mut()
+            .for_each(|b| *b = 0.3 + 0.4 * rng.uniform());
+        // A clearly different output layer per bucket.
+        for b in 0..BUCKETS {
+            for w in &mut p[OW + b * 2 * H..][..2 * H] {
+                *w = (rng.uniform() * 2.0 - 1.0) * 0.15;
+            }
+            p[OB + b] = 0.5 * (b as f32 - 3.5);
+        }
+        let net = lemonate::nnue::Network::from_bytes(&quantise(&p)).unwrap();
+        let fens = [
+            "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+            "4k3/8/8/8/8/8/PP6/3RK1NR w - - 0 1",
+            "4k3/pp6/8/8/8/8/PPP5/RN2K1NR b - - 0 1",
+            "r3k3/pp2p3/8/8/8/8/PPP2P2/RN2K1NR w - - 0 1",
+            "r3k2r/pp2p1pp/8/8/8/8/PPP2PP1/RN1QK1NR b - - 0 1",
+            "rn2k2r/pp2p1pp/8/8/8/8/PPP2PPP/RNBQK1NR w - - 0 1",
+            "rnbqk1nr/pp2p1pp/8/8/8/8/PPP2PPP/RNBQKBNR b - - 0 1",
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        ];
+        for (b, fen) in fens.iter().enumerate() {
+            let board = Board::from_fen(fen).unwrap();
+            let s = decode(&ChessBoard::from_board(&board, 0, 1), 0.25);
+            assert_eq!(s.bucket, b, "{fen}");
+            let float = forward(&p, &s, &mut [0f32; 2 * H]) * SCALE as f32;
+            let int = net.evaluate(&board) as f32;
+            assert!(
+                (float - int).abs() < 10.0 + 0.1 * float.abs(),
+                "{fen}: trainer {float} engine {int}"
+            );
+        }
+    }
+
+    /// NaN or infinite weights are rejected with their index, on load and before saving.
+    #[test]
+    fn non_finite_weights_are_rejected() {
+        let mut w: Vec<f32> = (0..PARAMS).map(|i| (i % 89) as f32 * 0.01).collect();
+        assert_eq!(check_finite(&w), Ok(()));
+        let idx = OB + BUCKETS - 1;
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            w[idx] = bad;
+            let e = check_finite(&w).unwrap_err();
+            assert!(e.starts_with(&format!("weight {idx} is ")), "{e}");
+            let path = write_f32("nan.f32", &w);
+            let e = load_init(&path, false).unwrap_err();
+            std::fs::remove_file(&path).unwrap();
+            assert!(e.contains(&format!("weight {idx} is ")), "{e}");
+        }
+        // The one-bucket layout too, with the bias NaN.
+        let mut old: Vec<f32> = vec![0.1; V1_PARAMS];
+        old[V1_PARAMS - 1] = f32::NAN;
+        let path = write_f32("nan-v1.f32", &old);
+        let e = load_init(&path, true).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            e.contains(&format!("weight {} is NaN", V1_PARAMS - 1)),
+            "{e}"
+        );
     }
 }
