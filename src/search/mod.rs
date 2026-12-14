@@ -27,6 +27,7 @@
 //! ```
 
 mod correction;
+mod eval_scale;
 mod fixed_list;
 mod history;
 mod killer_moves;
@@ -1906,13 +1907,15 @@ impl SearchEngine {
     }
 
     /// Static evaluation of `board`, the current position of the searched line, for the side
-    /// to move. Material that cannot force mate is a draw whatever the net says.
+    /// to move. Material that cannot force mate is a draw whatever the net says; otherwise the
+    /// net's score is scaled by how much material is left (thin endings are drawier than the
+    /// net thinks). The correction history then learns on the scaled score.
     #[inline]
     fn static_eval(&mut self, board: &Board) -> i32 {
         if board.is_drawn_material() {
             return 0;
         }
-        self.nnue.evaluate(board)
+        eval_scale::scale_material(board, self.nnue.evaluate(board))
     }
 
     /// `raw` (the static eval of `board`) with the correction history applied. Drawn material
@@ -2288,7 +2291,8 @@ mod tests {
         // almost as high as the queen.)
         let mut board = Board::from_fen("8/1k2P3/8/8/8/8/8/4K3 w - - 1 2").unwrap();
         let net = crate::nnue::Network::embedded();
-        let queened = -net.evaluate(&Board::from_fen("4Q3/1k6/8/8/8/8/8/4K3 b - - 0 2").unwrap());
+        let after = Board::from_fen("4Q3/1k6/8/8/8/8/8/4K3 b - - 0 2").unwrap();
+        let queened = -eval_scale::scale_material(&after, net.evaluate(&after));
         let mut engine = SearchEngine::new();
         engine.nnue.reset(&board);
 
