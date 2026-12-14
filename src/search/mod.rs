@@ -1304,11 +1304,16 @@ impl SearchEngine {
                 && !is_tactical
                 && lmr_depth <= tp!(FUTILITY_MAX_DEPTH)
                 && static_eval + self.futility_margin(lmr_depth) <= alpha;
+            // Late move pruning allows half as many quiets when the eval is not rising.
+            let lmp_limit = {
+                let limit = (tp!(LMP_BASE) + depth * depth) as usize;
+                if improving { limit } else { limit / 2 }
+            };
             let lmp_prunable = !is_pv
                 && !in_check
                 && depth <= tp!(LMP_MAX_DEPTH)
                 && !is_tactical
-                && move_count > (tp!(LMP_BASE) + depth * depth) as usize
+                && move_count > lmp_limit
                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32);
             let gives_check =
                 (futility_prunable || lmp_prunable || lmr_applies).then(|| board.gives_check(&mv));
