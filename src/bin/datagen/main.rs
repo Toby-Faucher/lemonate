@@ -32,6 +32,9 @@ struct Config {
     /// Chunk indices this run produces, half-open (default: all of them).
     chunk_range: Option<(u64, u64)>,
     random_plies: u32,
+    /// A side resigns after `resign_plies` plies in a row scored at or beyond `resign_score`.
+    resign_score: i32,
+    resign_plies: u32,
     hash_mb: usize,
 }
 
@@ -47,7 +50,7 @@ impl Config {
 }
 
 const USAGE: &str = "usage: datagen --out DIR --games N [--threads 4] [--nodes 5000] [--soft-nodes N] [--seed 1] \
-[--chunk 200] [--chunks FIRST..END] [--random-plies 8] [--hash 16]";
+[--chunk 200] [--chunks FIRST..END] [--random-plies 8] [--resign-score 2000] [--resign-plies 4] [--hash 16]";
 
 fn parse_args() -> Result<Config, String> {
     let mut cfg = Config {
@@ -60,6 +63,8 @@ fn parse_args() -> Result<Config, String> {
         chunk: 200,
         chunk_range: None,
         random_plies: 8,
+        resign_score: RESIGN_SCORE,
+        resign_plies: RESIGN_PLIES,
         hash_mb: 16,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -88,12 +93,25 @@ fn parse_args() -> Result<Config, String> {
                 cfg.chunk_range = Some((parse(a)?, parse(b)?));
             }
             "--random-plies" => cfg.random_plies = num()? as u32,
+            "--resign-score" => {
+                cfg.resign_score =
+                    i32::try_from(num()?).map_err(|_| format!("{flag}: too large: {value}"))?
+            }
+            "--resign-plies" => cfg.resign_plies = num()? as u32,
             "--hash" => cfg.hash_mb = num()? as usize,
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
-    if cfg.out.as_os_str().is_empty() || cfg.games == 0 || cfg.threads == 0 || cfg.chunk == 0 {
-        return Err("--out and --games are required; --threads and --chunk must be > 0".into());
+    if cfg.out.as_os_str().is_empty()
+        || cfg.games == 0
+        || cfg.threads == 0
+        || cfg.chunk == 0
+        || cfg.resign_plies == 0
+    {
+        return Err(
+            "--out and --games are required; --threads, --chunk and --resign-plies must be > 0"
+                .into(),
+        );
     }
     Ok(cfg)
 }
@@ -119,7 +137,8 @@ impl Rng {
     }
 }
 
-/// Adjudication: a side is lost after this many plies in a row at or beyond the margin.
+/// Adjudication defaults (`--resign-score`, `--resign-plies`): a side is lost after this many
+/// plies in a row at or beyond the margin.
 const RESIGN_SCORE: i32 = 2000;
 const RESIGN_PLIES: u32 = 4;
 /// A game is drawn after this ply once the score has stayed inside the margin this long.
@@ -245,12 +264,12 @@ fn play_game(cfg: &Config, engine: &mut SearchEngine, game: u64, out: &mut Vec<u
         }
 
         // Adjudication on the search score.
-        white_wins_streak = if white_score >= RESIGN_SCORE {
+        white_wins_streak = if white_score >= cfg.resign_score {
             white_wins_streak + 1
         } else {
             0
         };
-        black_wins_streak = if white_score <= -RESIGN_SCORE {
+        black_wins_streak = if white_score <= -cfg.resign_score {
             black_wins_streak + 1
         } else {
             0
@@ -260,11 +279,11 @@ fn play_game(cfg: &Config, engine: &mut SearchEngine, game: u64, out: &mut Vec<u
         } else {
             0
         };
-        if white_wins_streak >= RESIGN_PLIES {
+        if white_wins_streak >= cfg.resign_plies {
             stats.end = End::Resign;
             break 2;
         }
-        if black_wins_streak >= RESIGN_PLIES {
+        if black_wins_streak >= cfg.resign_plies {
             stats.end = End::Resign;
             break 0;
         }
@@ -327,6 +346,7 @@ fn main() {
     let depth_sum = AtomicU64::new(0);
     let node_sum = AtomicU64::new(0);
     let ends: [AtomicU64; 6] = Default::default();
+    let end_plies: [AtomicU64; 6] = Default::default();
     let start = Instant::now();
     eprintln!(
         "datagen: chunks {first_chunk}..{chunks} of {all_chunks} ({} games, {} per chunk), {} nodes{}, {} threads, seed {}, into {}",
@@ -364,6 +384,7 @@ fn main() {
                         depth_sum.fetch_add(st.depth_sum, Ordering::Relaxed);
                         node_sum.fetch_add(st.node_sum, Ordering::Relaxed);
                         ends[st.end as usize].fetch_add(1, Ordering::Relaxed);
+                        end_plies[st.end as usize].fetch_add(st.plies, Ordering::Relaxed);
                         games_played.fetch_add(1, Ordering::Relaxed);
                     }
                     let tmp = path.with_extension("tmp");
@@ -393,8 +414,11 @@ fn main() {
     );
     let ends: Vec<String> = END_NAMES
         .iter()
-        .zip(&ends)
-        .map(|(n, c)| format!("{n} {}", c.load(Ordering::Relaxed)))
+        .zip(ends.iter().zip(&end_plies))
+        .map(|(n, (c, p))| {
+            let (c, p) = (c.load(Ordering::Relaxed), p.load(Ordering::Relaxed));
+            format!("{n} {c} ({:.0} plies each)", p as f64 / c.max(1) as f64)
+        })
         .collect();
     eprintln!("endings: {}", ends.join(", "));
     let n = searches.load(Ordering::Relaxed).max(1) as f64;
