@@ -101,3 +101,21 @@ fn soft_nodes_is_deterministic_and_off_by_default() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+#[test]
+fn resign_flags_default_to_the_old_values() {
+    let (a, b, c) = (
+        scratch("resign-a"),
+        scratch("resign-b"),
+        scratch("resign-c"),
+    );
+    run_with(&a, "1", &[]);
+    run_with(&b, "1", &["--resign-score", "2000", "--resign-plies", "4"]);
+    assert_eq!(chunks(&a), chunks(&b), "explicit defaults differ from none");
+
+    run_with(&c, "1", &["--resign-score", "300", "--resign-plies", "2"]);
+    assert_ne!(chunks(&a), chunks(&c), "the resign flags had no effect");
+    for d in [a, b, c] {
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
