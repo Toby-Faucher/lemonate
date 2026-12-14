@@ -36,6 +36,20 @@ fn history_malus(depth: i32) -> i32 {
     tp!(HISTORY_MALUS_MUL) * depth * depth / 32
 }
 
+/// The main-history update for a quiet move that took a position of static eval `parent_eval`
+/// (side to move: the mover) to one of `child_eval` (side to move: the opponent): the mover's
+/// gain `-child_eval - parent_eval` over `EVAL_GAIN_DIV`, clamped to +-`EVAL_GAIN_MAX`. `None`
+/// when either eval is unset (`i32::MIN`: the side to move was in check) or the update is zero.
+pub fn eval_gain_update(parent_eval: i32, child_eval: i32) -> Option<i32> {
+    if parent_eval == i32::MIN || child_eval == i32::MIN {
+        return None;
+    }
+    let gain = -child_eval - parent_eval;
+    let max = tp!(EVAL_GAIN_MAX);
+    let delta = (gain / tp!(EVAL_GAIN_DIV)).clamp(-max, max);
+    (delta != 0).then_some(delta)
+}
+
 /// History table for quiet move ordering.
 pub struct HistoryTable {
     /// History scores: [color][from_square][to_square]
@@ -86,6 +100,15 @@ impl HistoryTable {
         let new_score = current + bonus - (current * bonus.abs() / MAX_HISTORY_SCORE);
         self.history[color as usize][from][to] =
             new_score.clamp(-MAX_HISTORY_SCORE, MAX_HISTORY_SCORE);
+    }
+
+    /// Add a signed `delta` to a move's score with the usual gravity (a negative `delta` is a
+    /// penalty). Used by the eval-gain update, which has no depth.
+    pub fn update_signed(&mut self, color: Color, mv: &Move, delta: i32) {
+        gravity(
+            &mut self.history[color as usize][mv.from.index()][mv.to.index()],
+            delta,
+        );
     }
 
     /// Apply a penalty to moves that didn't cause a cutoff.
@@ -399,5 +422,40 @@ mod tests {
         assert!(table.get(Color::White, &best) > 0);
         assert!(table.get(Color::White, &failed1) < 0);
         assert!(table.get(Color::White, &failed2) < 0);
+    }
+
+    #[test]
+    fn eval_gain_update_signs_follow_the_movers_gain() {
+        // The mover stood at +20 and the child, seen by the opponent, is -100: the mover gained
+        // 80 centipawns, 80 / 16 = 5. Same numbers whichever colour moves.
+        assert_eq!(eval_gain_update(20, -100), Some(5));
+        // The mover stood at +20 and the opponent now stands at +60: the mover lost 80.
+        assert_eq!(eval_gain_update(20, 60), Some(-5));
+        // Clamped to +-EVAL_GAIN_MAX, and a gain below one step is no update.
+        assert_eq!(eval_gain_update(0, -10_000), Some(tp!(EVAL_GAIN_MAX)));
+        assert_eq!(eval_gain_update(0, 10_000), Some(-tp!(EVAL_GAIN_MAX)));
+        assert_eq!(eval_gain_update(10, -5), None);
+        // An unset eval (in check) trains nothing.
+        assert_eq!(eval_gain_update(i32::MIN, 0), None);
+        assert_eq!(eval_gain_update(0, i32::MIN), None);
+    }
+
+    #[test]
+    fn signed_update_moves_only_that_colours_entry_in_the_delta_direction() {
+        for color in [Color::White, Color::Black] {
+            let mut table = HistoryTable::new();
+            let mut mv = make_move("e2", "e4", PieceType::Pawn);
+            mv.piece.color = color;
+            table.update_signed(color, &mv, 5);
+            assert_eq!(table.get(color, &mv), 5);
+            table.update_signed(color, &mv, -8);
+            assert!(table.get(color, &mv) < 5);
+            let other = if color == Color::White {
+                Color::Black
+            } else {
+                Color::White
+            };
+            assert_eq!(table.get(other, &mv), 0);
+        }
     }
 }

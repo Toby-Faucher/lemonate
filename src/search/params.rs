@@ -97,6 +97,11 @@ tunables! {
     HISTORY_BONUS_MUL = 29, 8, 96, 3.0;
     /// History: penalty for quiets tried before the cutoff is `mul * depth^2 / 32`.
     HISTORY_MALUS_MUL = 31, 8, 96, 3.0;
+    /// Eval-gain history: a quiet move's eval gain (centipawns) is divided by this to give its
+    /// main-history update.
+    EVAL_GAIN_DIV = 16, 4, 64, 2.0;
+    /// Eval-gain history: largest update either way.
+    EVAL_GAIN_MAX = 8, 1, 32, 1.0;
     /// Quiescence delta pruning: slack added to the captured piece's value.
     QS_DELTA_MARGIN = 230, 50, 400, 12.0;
     /// Material scaling of the static eval: constant term of the scale, out of 1024.

@@ -312,6 +312,8 @@ pub struct SearchEngine {
     double_exts: [u8; PV_SIZE + 2],
     /// MultiPV lines of the last finished iteration.
     prev_lines: Vec<PvLine>,
+    /// Eval-gain history updates made (see `train_eval_gain`).
+    eval_gain_updates: u64,
 }
 
 impl SearchEngine {
@@ -341,6 +343,7 @@ impl SearchEngine {
             multipv: 1,
             double_exts: [0; PV_SIZE + 2],
             prev_lines: Vec::new(),
+            eval_gain_updates: 0,
         }
     }
 
@@ -1292,6 +1295,9 @@ impl SearchEngine {
             // legal set, already validated during generation).
             let undo = self.make(board, mv);
             self.played[ply as usize] = Some(PieceTo::of(&mv));
+            // The child records its own eval here; a child that returns before evaluating
+            // (draw, TT cutoff, in check) leaves it unset and trains nothing.
+            self.eval_stack[ply as usize + 1] = NO_EVAL;
             // Bring the child's TT line in while pruning/reduction bookkeeping runs.
             self.tt_prefetch(board.position_hash());
 
@@ -1359,6 +1365,11 @@ impl SearchEngine {
             };
             if timed_out {
                 return best_score;
+            }
+
+            // Eval-gain history: once per edge, after every retry above.
+            if excluded.is_none() {
+                self.train_eval_gain(ply, &mv, static_eval);
             }
 
             // Track quiet moves for history updates.
@@ -1841,6 +1852,23 @@ impl SearchEngine {
         for prev in self.continuation_context(ply).into_iter().flatten() {
             self.continuation.update(prev, mv, quiets_tried, depth);
         }
+    }
+
+    /// Eval-gain history: how much the quiet move `mv`, made at `ply` from a position of static
+    /// eval `parent_eval`, improved the mover's position, read off the child's static eval
+    /// (`eval_stack[ply + 1]`, unset when the child was in check or never evaluated). The gain,
+    /// scaled down and clamped, is added to the main history entry. Called once per edge after
+    /// all of its re-searches, never from a verification search.
+    fn train_eval_gain(&mut self, ply: u8, mv: &Move, parent_eval: i32) {
+        if self.is_tactical(mv) {
+            return;
+        }
+        let child_eval = self.eval_stack.get(ply as usize + 1).copied();
+        let Some(delta) = child_eval.and_then(|c| history::eval_gain_update(parent_eval, c)) else {
+            return;
+        };
+        self.eval_gain_updates += 1;
+        self.history.update_signed(mv.piece.color, mv, delta);
     }
 
     /// The moves one and two plies before `ply` on the searched line, where there were any.
@@ -3022,5 +3050,60 @@ mod tests {
                 .all(|(r, t)| r >= t && r < depth)
         );
         assert!(reductions(&bad).into_iter().any(|(r, t)| r > t));
+    }
+
+    #[test]
+    fn eval_gain_history_trains_only_unexcluded_quiet_edges_once_each() {
+        let board =
+            Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4")
+                .unwrap();
+        let legal = board.generate_legal_moves();
+        let quiet_root = legal.iter().filter(|m| m.captured.is_none()).count() as u64;
+
+        let fresh = || {
+            let mut engine = SearchEngine::new();
+            engine.time_manager = TimeManager::new(&SearchLimits::depth(2));
+            engine.time_manager.start();
+            engine.nnue.reset(&board);
+            engine
+        };
+
+        // A verification search (a move excluded) trains nothing.
+        let mut engine = fresh();
+        let mut b = board.clone();
+        engine.negamax(&mut b, 2, -INFINITY, INFINITY, 0, Some(legal[0]));
+        assert_eq!(engine.eval_gain_updates, 0);
+
+        // A depth-2 search evaluates only the root's children; each quiet root move pays at
+        // most once however many times the scout, the reduced re-search and the full re-search
+        // visit it.
+        let mut engine = fresh();
+        let mut b = board.clone();
+        engine.negamax(&mut b, 2, -INFINITY, INFINITY, 0, None);
+        assert!(engine.eval_gain_updates > 0);
+        assert!(engine.eval_gain_updates <= quiet_root);
+
+        // Captures and promotions never train; a lone capture position at depth 2 with only the
+        // capture legal would have no update, so test the method directly.
+        let capture = legal.iter().find(|m| m.captured.is_some());
+        if let Some(cap) = capture {
+            let mut engine = SearchEngine::new();
+            engine.eval_stack[1] = -500;
+            engine.train_eval_gain(0, cap, 0);
+            assert_eq!(engine.eval_gain_updates, 0);
+        }
+        let quiet = legal.iter().find(|m| m.captured.is_none()).unwrap();
+        let mut engine = SearchEngine::new();
+        engine.eval_stack[1] = -500;
+        engine.train_eval_gain(0, quiet, 0);
+        assert_eq!(engine.eval_gain_updates, 1);
+        assert_eq!(
+            engine.history.get(quiet.piece.color, quiet),
+            tp!(EVAL_GAIN_MAX)
+        );
+        // In check at the child: no eval, no update.
+        engine.eval_stack[1] = NO_EVAL;
+        engine.train_eval_gain(0, quiet, 0);
+        assert_eq!(engine.eval_gain_updates, 1);
     }
 }
