@@ -352,7 +352,20 @@ pub fn see(board: &Board, mv: &Move) -> i32 {
         Some(c) => c,
         None => return 0,
     };
+    exchange(board, mv, SEE_PIECE_VALUES[captured.piece_type as usize])
+}
 
+/// SEE of a quiet move: what the mover keeps after the opponent's best sequence of captures on
+/// the destination square. 0 when nothing can capture there, negative when the piece (or more)
+/// is lost, so `>= 0` means the move does not drop material on its square.
+pub fn see_quiet(board: &Board, mv: &Move) -> i32 {
+    debug_assert!(mv.captured.is_none());
+    exchange(board, mv, 0)
+}
+
+/// The exchange on `mv.to` after `mv`, whose first gain is `first_gain`: the captured piece's
+/// value, or 0 for a quiet move.
+fn exchange(board: &Board, mv: &Move, first_gain: i32) -> i32 {
     let target_square = mv.to;
     let mut occupied = board.all_pieces().0;
 
@@ -370,7 +383,7 @@ pub fn see(board: &Board, mv: &Move) -> i32 {
     // Get the value of the initial capture.
     let mut gain = [0i32; 32];
     let mut depth = 0;
-    gain[depth] = SEE_PIECE_VALUES[captured.piece_type as usize];
+    gain[depth] = first_gain;
     // A promotion also turns the pawn into the promoted piece. Count that gain, because the
     // recapture below takes the promoted piece, not a pawn; leaving it out would charge the
     // capturing side a queen for a pawn's worth of trade.
@@ -1035,5 +1048,28 @@ mod tests {
 
         // Hash move should be first.
         assert_eq!(orderer.next(&board), Some(quiet));
+    }
+
+    #[test]
+    fn see_quiet_is_negative_only_when_the_piece_can_be_taken_for_less() {
+        // The d4 pawn guards c3 and e3 but not b2.
+        let board = Board::from_fen("4k3/8/8/8/3p4/8/8/3NK3 w - - 0 1").unwrap();
+        let to = |sq: &str| {
+            let sq = Square::from_algebraic(sq).unwrap();
+            board
+                .generate_legal_moves()
+                .into_iter()
+                .find(|m| m.from == Square::from_algebraic("d1").unwrap() && m.to == sq)
+                .unwrap()
+        };
+        assert_eq!(see_quiet(&board, &to("b2")), 0);
+        assert_eq!(
+            see_quiet(&board, &to("e3")),
+            -SEE_PIECE_VALUES[PieceType::Knight as usize]
+        );
+        assert_eq!(
+            see_quiet(&board, &to("c3")),
+            -SEE_PIECE_VALUES[PieceType::Knight as usize]
+        );
     }
 }
