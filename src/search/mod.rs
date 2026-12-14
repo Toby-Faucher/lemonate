@@ -26,6 +26,7 @@
 //! └── TimeManager               - Time allocation and termination
 //! ```
 
+mod aspiration;
 mod correction;
 mod eval_scale;
 mod fixed_list;
@@ -555,6 +556,8 @@ impl SearchEngine {
 
         // Best-move stability and score trend, for scaling the soft time limit.
         let mut stable_iters = 0u32;
+        // Score changes of the completed iterations, for the width of the aspiration window.
+        let mut trend = aspiration::ScoreTrend::default();
 
         for depth in start_depth..=max_depth {
             // Check if we should stop before starting new iteration.
@@ -574,7 +577,7 @@ impl SearchEngine {
                 && result.depth > 0
                 && !is_mate_score(result.score)
             {
-                self.aspiration_search(&mut board, depth, result.score)
+                self.aspiration_search(&mut board, depth, result.score, trend.half_width())
             } else {
                 // Full window search.
                 let score = self.negamax(&mut board, depth as i32, -INFINITY, INFINITY, 0, None);
@@ -607,6 +610,8 @@ impl SearchEngine {
             } else {
                 stable_iters = 1;
             }
+
+            trend.record(score, is_mate_score(score));
 
             // Update result with this iteration's findings.
             result.score = score;
@@ -715,7 +720,7 @@ impl SearchEngine {
             self.pv_len = [0; PV_SIZE];
             let (score, mv) = match previous_score {
                 Some(s) if depth >= ASPIRATION_MIN_DEPTH && !is_mate_score(s) => {
-                    self.aspiration_search(board, depth, s)
+                    self.aspiration_search(board, depth, s, tp!(ASPIRATION_WINDOW))
                 }
                 _ => {
                     let score = self.negamax(board, depth as i32, -INFINITY, INFINITY, 0, None);
@@ -777,8 +782,9 @@ impl SearchEngine {
         board: &mut Board,
         depth: u8,
         previous_score: i32,
+        half_width: i32,
     ) -> (i32, Option<Move>) {
-        let mut delta = tp!(ASPIRATION_WINDOW);
+        let mut delta = half_width;
         let mut alpha = (previous_score - delta).max(-INFINITY);
         let mut beta = (previous_score + delta).min(INFINITY);
 

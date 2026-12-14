@@ -87,6 +87,11 @@ tunables! {
     SEE_PRUNE_MARGIN = 71, 30, 150, 6.0;
     /// Aspiration window: initial half-width in centipawns.
     ASPIRATION_WINDOW = 46, 10, 120, 4.0;
+    /// Adaptive aspiration: smallest first half-width (the first window is
+    /// `ASPIRATION_WINDOW / 2` plus the larger of the last two score changes).
+    ASPIRATION_MIN = 23, 8, 60, 3.0;
+    /// Adaptive aspiration: largest first half-width.
+    ASPIRATION_MAX = 92, 40, 200, 8.0;
     /// ProbCut: how far above beta the reduced capture search must score to cut.
     PROBCUT_MARGIN = 211, 100, 350, 12.0;
     /// Singular extensions: verification beta is `hash score - margin * depth / 16`.
