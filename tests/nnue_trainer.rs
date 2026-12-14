@@ -2,18 +2,20 @@
 //! produce nets the engine loads, and a run without them is bit-identical to the trainer before
 //! they existed.
 //!
-//! The data is 2002 positions from `datagen --games 24 --nodes 400 --seed 5`, kept in
-//! `tests/data/trainer-tiny/`.
+//! The data is 1733 positions of 24 games from `datagen --games 24 --nodes 400 --seed 5` (with
+//! game ids, as `datagen` writes them), kept in `tests/data/trainer-tiny/`.
 
 use lemonate::Board;
 use lemonate::nnue::Network;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// FNV-1a 64 of the files that `nnue-trainer` at the head of the output-buckets PR (643c81e,
-/// before these flags) wrote for [`BASE_ARGS`]: the quantised net and the float weights.
-const REFERENCE_NET_HASH: u64 = 0x2acf_6745_ebdb_7d4b;
-const REFERENCE_F32_HASH: u64 = 0x8af4_3474_7170_246a;
+/// FNV-1a 64 of the files that the trainer writes for [`BASE_ARGS`] with no recipe flags: the
+/// quantised net and the float weights. They were regenerated when the validation set became
+/// whole games (the old split took random positions), the one change that alters a default run;
+/// from then on they pin the default run against the recipe flags.
+const REFERENCE_NET_HASH: u64 = 0x4b21_7042_aadc_288d;
+const REFERENCE_F32_HASH: u64 = 0x924e_c095_6a07_7f0b;
 
 const BASE_ARGS: [&str; 12] = [
     "--epochs",
@@ -152,6 +154,11 @@ fn bad_flag_values_are_refused() {
         &["--avg-last", "9"][..],
         &["--loss-power", "0.5"],
         &["--loss-power", "NaN"],
+        &["--lr", "0"],
+        &["--wdl", "2"],
+        &["--validation", "1"],
+        &["--threads", "0"],
+        &["--epochs", "0"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_nnue-trainer"))
             .args(["--data", "x", "--out", "y", "--epochs", "3"])
@@ -164,4 +171,160 @@ fn bad_flag_values_are_refused() {
             "{bad:?}"
         );
     }
+}
+
+const TINY: &str = "tests/data/trainer-tiny/tiny.bin";
+
+fn tiny_bytes() -> Vec<u8> {
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(TINY)).unwrap()
+}
+
+/// Runs the trainer on `data` (a directory); returns exit code and stderr.
+fn run_on(data: &Path, out: &Path, extra: &[&str]) -> (Option<i32>, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_nnue-trainer"))
+        .args([
+            "--data",
+            data.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .args(["--epochs", "1", "--batch", "256", "--threads", "2"])
+        .args(extra)
+        .output()
+        .expect("run nnue-trainer");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The validation set is whole games: the tiny data holds 24 games (ids 0..24), and the
+/// trainer reports the games it held out.
+#[test]
+fn validation_set_is_whole_games() {
+    let dir = scratch("split");
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/trainer-tiny");
+    let (code, log) = run_on(&data, &dir.join("n.nnue"), &["--validation", "0.2"]);
+    assert_eq!(code, Some(0), "{log}");
+    let line = log.lines().find(|l| l.starts_with("loaded")).unwrap();
+    // "loaded 1733 positions (T train, V validation from G whole game(s)) ..."
+    let nums: Vec<usize> = line
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|x| x.parse().ok())
+        .collect();
+    let (total, train, val, games) = (nums[0], nums[1], nums[2], nums[3]);
+    assert_eq!(train + val, total);
+    assert!((1..24).contains(&games), "{line}");
+    // The 24 games are all in the data, so the held-out games' positions are exactly `val`.
+    let bytes = tiny_bytes();
+    let (records, _) = bytes.as_chunks::<32>();
+    let mut per_game = std::collections::HashMap::new();
+    for r in records {
+        let id = lemonate::nnue::data::ChessBoard::from_bytes(r).game_id();
+        *per_game.entry(id).or_insert(0usize) += 1;
+    }
+    assert_eq!(per_game.len(), 24);
+    let sizes: Vec<usize> = per_game.values().copied().collect();
+    // Some combination of `games` whole games sums to `val`: at least check the bounds.
+    let (lo, hi) = {
+        let mut s = sizes.clone();
+        s.sort_unstable();
+        (
+            s[..games].iter().sum::<usize>(),
+            s[s.len() - games..].iter().sum::<usize>(),
+        )
+    };
+    assert!(
+        (lo..=hi).contains(&val),
+        "{val} not in {lo}..={hi} for {games} games"
+    );
+    // A smaller fraction holds out fewer positions, and 0 holds out none.
+    let (code, log) = run_on(&data, &dir.join("n.nnue"), &["--validation", "0"]);
+    assert_eq!(code, Some(0), "{log}");
+    assert!(
+        log.contains("1733 train, 0 validation from 0 whole game(s)"),
+        "{log}"
+    );
+    assert!(!log.contains("warning: no validation set"), "{log}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Data from before game ids (zeros in the extra bytes) is one game per file: a single file
+/// trains with a warning and no validation set, several files are held out whole.
+#[test]
+fn data_without_game_ids_splits_by_file() {
+    let dir = scratch("legacy");
+    let mut bytes = tiny_bytes();
+    for rec in bytes.chunks_mut(32) {
+        rec[29..32].fill(0);
+    }
+    let one = dir.join("one");
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::write(one.join("a.bin"), &bytes).unwrap();
+    let (code, log) = run_on(&one, &dir.join("n.nnue"), &["--validation", "0.1"]);
+    assert_eq!(code, Some(0), "{log}");
+    assert!(log.contains("0 validation from 0 whole game(s)"), "{log}");
+    assert!(log.contains("warning: no validation set"), "{log}");
+
+    // Ten files of 100 positions (the last holds the rest): the 20% target takes one or two.
+    let many = dir.join("many");
+    std::fs::create_dir_all(&many).unwrap();
+    let per = (bytes.len() / 32 / 10) * 32;
+    for (i, part) in bytes.chunks(per).enumerate() {
+        std::fs::write(many.join(format!("{i:02}.bin")), part).unwrap();
+    }
+    let (code, log) = run_on(&many, &dir.join("n.nnue"), &["--validation", "0.2"]);
+    assert_eq!(code, Some(0), "{log}");
+    assert!(!log.contains("warning: no validation set"), "{log}");
+    let line = log.lines().find(|l| l.starts_with("loaded")).unwrap();
+    assert!(
+        line.contains("whole game(s)") && !line.contains("0 whole"),
+        "{line}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Missing, empty, truncated and corrupt data exit with a message naming the problem and file,
+/// not a panic.
+#[test]
+fn damaged_data_is_a_clear_error() {
+    let dir = scratch("damaged");
+    let out = dir.join("n.nnue");
+    let run = |data: &Path| run_on(data, &out, &[]);
+    let check = |(code, log): (Option<i32>, String), want: &[&str]| {
+        assert_eq!(code, Some(2), "{log}");
+        assert!(!log.contains("panicked"), "{log}");
+        for w in want {
+            assert!(log.contains(w), "{w} missing from:\n{log}");
+        }
+    };
+    check(run(&dir.join("missing")), &["data directory", "missing"]);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    check(run(&data), &["no .bin files"]);
+
+    let good = tiny_bytes();
+    let file = data.join("x.bin");
+    std::fs::write(&file, &good[..good.len() - 5]).unwrap();
+    check(run(&data), &["x.bin", "not a whole number", "truncated"]);
+
+    let mut bad = good.clone();
+    bad[32 * 3 + 26] = 9; // the result byte of record 3
+    std::fs::write(&file, &bad).unwrap();
+    check(run(&data), &["x.bin: record 3", "result 9"]);
+
+    let mut bad = good.clone();
+    bad[8] = 0x0f; // the first piece's code of record 0
+    std::fs::write(&file, &bad).unwrap();
+    check(run(&data), &["record 0", "not a piece"]);
+
+    // --stats reads the data the same way.
+    let output = Command::new(env!("CARGO_BIN_EXE_nnue-trainer"))
+        .args(["--data", data.to_str().unwrap(), "--stats"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("record 0"));
+    assert!(!out.exists(), "no net is written from bad data");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

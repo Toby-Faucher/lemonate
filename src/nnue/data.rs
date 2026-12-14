@@ -85,6 +85,61 @@ impl ChessBoard {
         })
     }
 
+    /// Game number (low 24 bits) that `datagen` stores in the otherwise unused `extra` bytes, so
+    /// a trainer can keep every position of one game on the same side of a train/validation
+    /// split. Files from before this existed hold 0 in every record.
+    pub fn game_id(&self) -> u32 {
+        u32::from_le_bytes([self.extra[0], self.extra[1], self.extra[2], 0])
+    }
+
+    /// Sets [`game_id`](Self::game_id) (only the low 24 bits of `game` are kept).
+    pub fn set_game_id(&mut self, game: u64) {
+        self.extra.copy_from_slice(&game.to_le_bytes()[..3]);
+    }
+
+    /// Checks that the record is a position a trainer can use: a legal piece count, valid piece
+    /// codes, one king per side, king squares that match, and a result of 0, 1 or 2. Anything
+    /// else means a corrupt or foreign file, and a trainer would index out of bounds on it.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.result > 2 {
+            return Err(format!("result {} is not 0, 1 or 2", self.result));
+        }
+        let n = self.occ.count_ones() as usize;
+        if !(2..=32).contains(&n) {
+            return Err(format!("{n} pieces (expected 2 to 32)"));
+        }
+        // Nibbles past the last piece are zero in every writer of this format.
+        if self.pcs[n.div_ceil(2)..].iter().any(|&b| b != 0)
+            || (n % 2 == 1 && self.pcs[n / 2] >> 4 != 0)
+        {
+            return Err("piece codes beyond the last piece are not zero".into());
+        }
+        let mut kings = [None::<u8>; 2];
+        for (pc, sq) in self.pieces() {
+            if pc & 7 > 5 {
+                return Err(format!("piece code {pc} on square {sq} is not a piece"));
+            }
+            if pc & 7 == 5 {
+                let slot = &mut kings[usize::from(pc >> 3)];
+                if slot.replace(sq).is_some() {
+                    return Err("two kings of one colour".into());
+                }
+            }
+        }
+        let [Some(ours), Some(theirs)] = kings else {
+            return Err("a side has no king".into());
+        };
+        if self.ksq != ours || self.opp_ksq != theirs ^ 56 {
+            return Err(format!(
+                "king squares {}/{} do not match the board ({ours}/{})",
+                self.ksq,
+                self.opp_ksq,
+                theirs ^ 56
+            ));
+        }
+        Ok(())
+    }
+
     pub fn to_bytes(&self) -> [u8; RECORD_SIZE] {
         let mut b = [0u8; RECORD_SIZE];
         b[0..8].copy_from_slice(&self.occ.to_le_bytes());
@@ -198,6 +253,47 @@ mod tests {
             let ours = ChessBoard::from_board(&board, stm_score, stm_result);
             assert_eq!(ours, reference(fen, white_score, 1.0), "{fen}");
         }
+    }
+
+    #[test]
+    fn game_id_round_trips_in_the_extra_bytes() {
+        let mut cb = ChessBoard::from_board(&Board::from_fen(FENS[0]).unwrap(), 5, 1);
+        assert_eq!(cb.game_id(), 0, "a fresh record has no game id");
+        cb.set_game_id(0x0123_4567);
+        // Only the low 24 bits are kept.
+        assert_eq!(cb.game_id(), 0x23_4567);
+        assert_eq!(ChessBoard::from_bytes(&cb.to_bytes()).game_id(), 0x23_4567);
+        // The id leaves the rest of the record, and its validity, alone.
+        let plain = ChessBoard::from_board(&Board::from_fen(FENS[0]).unwrap(), 5, 1);
+        assert_eq!(cb.to_bytes()[..29], plain.to_bytes()[..29]);
+        cb.validate().unwrap();
+    }
+
+    #[test]
+    fn real_positions_validate_and_corrupt_records_do_not() {
+        for fen in FENS {
+            let board = Board::from_fen(fen).unwrap();
+            ChessBoard::from_board(&board, 0, 1).validate().unwrap();
+        }
+        let good = ChessBoard::from_board(&Board::from_fen(FENS[1]).unwrap(), 0, 1);
+        let bad = |f: &dyn Fn(&mut ChessBoard)| {
+            let mut cb = good;
+            f(&mut cb);
+            cb.validate().unwrap_err()
+        };
+        assert!(bad(&|c| c.result = 3).contains("result 3"));
+        assert!(bad(&|c| c.occ = 0).contains("0 pieces"));
+        assert!(bad(&|c| c.occ = u64::MAX).contains("64 pieces"));
+        // Piece code 6 (a "seventh" piece) would index past the 768 inputs.
+        assert!(bad(&|c| c.pcs[0] = (c.pcs[0] & 0xF0) | 6).contains("not a piece"));
+        assert!(bad(&|c| c.pcs[15] = 0x77).contains("not zero"));
+        assert!(bad(&|c| c.ksq ^= 1).contains("king squares"));
+        // Turn our king into a pawn: no king left on that side.
+        let king_idx = good.pieces().position(|(pc, _)| pc == 5).unwrap();
+        assert!(
+            bad(&|c| c.pcs[king_idx / 2] &= if king_idx % 2 == 0 { 0xF0 } else { 0x0F })
+                .contains("no king")
+        );
     }
 
     #[test]
