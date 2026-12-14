@@ -97,6 +97,11 @@ tunables! {
     HISTORY_BONUS_MUL = 29, 8, 96, 3.0;
     /// History: penalty for quiets tried before the cutoff is `mul * depth^2 / 32`.
     HISTORY_MALUS_MUL = 31, 8, 96, 3.0;
+    /// TT-cutoff history: a non-PV lower-bound cutoff from the table gives its quiet move the
+    /// usual history bonus divided by this.
+    TT_CUT_HISTORY_DIV = 2, 1, 8, 0.5;
+    /// TT-cutoff history: shallowest node depth where it applies.
+    TT_CUT_HISTORY_MIN_DEPTH = 2, 1, 8, 0.5;
     /// Quiescence delta pruning: slack added to the captured piece's value.
     QS_DELTA_MARGIN = 230, 50, 400, 12.0;
     /// Material scaling of the static eval: constant term of the scale, out of 1024.

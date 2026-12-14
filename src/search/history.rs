@@ -88,6 +88,21 @@ impl HistoryTable {
             new_score.clamp(-MAX_HISTORY_SCORE, MAX_HISTORY_SCORE);
     }
 
+    /// Add a signed `delta` to a move's score with the usual gravity (a negative `delta` is a
+    /// penalty).
+    fn update_signed(&mut self, color: Color, mv: &Move, delta: i32) {
+        gravity(
+            &mut self.history[color as usize][mv.from.index()][mv.to.index()],
+            delta,
+        );
+    }
+
+    /// Give `mv` a fraction of the cutoff bonus for `depth`: the usual bonus divided by `div`.
+    /// Used when a transposition-table cutoff vouches for the move without a search here.
+    pub fn update_cutoff_fraction(&mut self, color: Color, mv: &Move, depth: i32, div: i32) {
+        self.update_signed(color, mv, history_bonus(depth) / div.max(1));
+    }
+
     /// Apply a penalty to moves that didn't cause a cutoff.
     ///
     /// Called for quiet moves tried before the cutoff move.

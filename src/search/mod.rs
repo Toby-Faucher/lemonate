@@ -986,6 +986,13 @@ impl SearchEngine {
                 && let Some(score) = entry.get_score(alpha, beta, ply)
             {
                 self.stats.tt_cutoffs += 1;
+                if entry.entry_type == EntryType::LowerBound
+                    && depth >= tp!(TT_CUT_HISTORY_MIN_DEPTH)
+                    && !is_mate_score(score)
+                    && let Some(hm) = entry.best_move
+                {
+                    self.train_tt_cutoff(board, ply, depth, &hm);
+                }
                 return score;
             }
         }
@@ -1841,6 +1848,30 @@ impl SearchEngine {
         for prev in self.continuation_context(ply).into_iter().flatten() {
             self.continuation.update(prev, mv, quiets_tried, depth);
         }
+    }
+
+    /// A non-PV lower-bound table cutoff says `mv` was good enough to cut here: give it a
+    /// fraction of the usual main-history bonus. Only a quiet move that is legal in this
+    /// position (the hash may collide) is trained; killers and the continuation tables are left
+    /// alone, and no failed siblings are punished since none was tried. Returns whether it
+    /// trained.
+    fn train_tt_cutoff(&mut self, board: &mut Board, ply: u8, depth: i32, mv: &Move) -> bool {
+        if self.is_tactical(mv) {
+            return false;
+        }
+        if self.move_buffers.len() <= ply as usize {
+            self.move_buffers.resize_with(ply as usize + 1, Vec::new);
+        }
+        if !board.is_legal_generated(*mv, &mut self.move_buffers[ply as usize]) {
+            return false;
+        }
+        self.history.update_cutoff_fraction(
+            board.side_to_move(),
+            mv,
+            depth,
+            tp!(TT_CUT_HISTORY_DIV),
+        );
+        true
     }
 
     /// The moves one and two plies before `ply` on the searched line, where there were any.
@@ -3022,5 +3053,103 @@ mod tests {
                 .all(|(r, t)| r >= t && r < depth)
         );
         assert!(reductions(&bad).into_iter().any(|(r, t)| r > t));
+    }
+
+    /// History score of `mv` after one `negamax` call at `board` with a TT entry stored for it.
+    fn tt_cutoff_history(
+        fen: &str,
+        stored: (i32, u8, EntryType, &str),
+        node: (i32, i32, i32, Option<&str>),
+        window: i32,
+    ) -> (i32, i32) {
+        let board = Board::from_fen(fen).unwrap();
+        let (score, stored_depth, kind, uci) = stored;
+        let (node_depth, alpha, ply, excluded) = node;
+        let mv = find_move(&board, uci);
+        let mut engine = SearchEngine::new();
+        engine.time_manager = TimeManager::new(&SearchLimits::depth(8));
+        engine.time_manager.start();
+        engine.nnue.reset(&board);
+        engine.tt_store(
+            board.position_hash(),
+            score,
+            stored_depth,
+            kind,
+            Some(mv),
+            None,
+        );
+        let mut b = board.clone();
+        let excluded = excluded.map(|u| find_move(&board, u));
+        let returned = engine.negamax(
+            &mut b,
+            node_depth,
+            alpha,
+            alpha + window,
+            ply as u8,
+            excluded,
+        );
+        (returned, engine.history.get(board.side_to_move(), &mv))
+    }
+
+    #[test]
+    fn only_qualifying_tt_cutoffs_train_the_history() {
+        let start = "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4";
+        let lower = EntryType::LowerBound;
+        let bonus = tp!(HISTORY_BONUS_MUL) * 4 * 4 / 32 / tp!(TT_CUT_HISTORY_DIV);
+        // A quiet lower-bound cutoff at depth 4 gets half the depth-4 bonus.
+        let (ret, h) = tt_cutoff_history(start, (200, 6, lower, "d2d3"), (4, 100, 3, None), 1);
+        assert_eq!(ret, 200);
+        assert_eq!(h, bonus);
+        assert!(h > 0);
+        // Not a lower bound.
+        for kind in [EntryType::Exact, EntryType::UpperBound] {
+            let (ret, h) = tt_cutoff_history(start, (-200, 6, kind, "d2d3"), (4, -150, 3, None), 1);
+            assert_eq!(ret, -200, "{kind:?} cuts here");
+            assert_eq!(h, 0, "{kind:?}");
+        }
+        // Node depth 1 is below the minimum.
+        let (ret, h) = tt_cutoff_history(start, (200, 6, lower, "d2d3"), (1, 100, 3, None), 1);
+        assert_eq!(ret, 200);
+        assert_eq!(h, 0);
+        // A mate score.
+        let (ret, h) = tt_cutoff_history(
+            start,
+            (MATE_SCORE - 9, 6, lower, "d2d3"),
+            (4, 100, 3, None),
+            1,
+        );
+        assert!(ret > MATE_SCORE - 100);
+        assert_eq!(h, 0);
+        // A PV node (window wider than one) does not cut at all.
+        let (_, h) = tt_cutoff_history(start, (200, 6, lower, "d2d3"), (4, 100, 3, None), 50);
+        assert_eq!(h, 0);
+        // A verification search (some other move excluded) neither cuts nor trains.
+        let (_, h) =
+            tt_cutoff_history(start, (200, 6, lower, "d2d3"), (4, 100, 3, Some("e1g1")), 1);
+        assert_eq!(h, 0);
+        // A capture is not trained.
+        let (ret, h) = tt_cutoff_history(start, (200, 6, lower, "c4f7"), (4, 100, 3, None), 1);
+        assert_eq!(ret, 200);
+        assert_eq!(h, 0);
+        // The stored entry is too shallow to cut.
+        let (ret, _) = tt_cutoff_history(start, (200, 2, lower, "d2d3"), (4, 100, 3, None), 1);
+        assert_ne!(ret, 200);
+    }
+
+    #[test]
+    fn a_tt_move_that_is_illegal_here_trains_nothing() {
+        // The move comes from a colliding position: legal for White in the other FEN only.
+        let other =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1").unwrap();
+        let mv = find_move(&other, "e2e4");
+        let board =
+            Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/8/PPPP1PPP/RNBQK2R w KQkq - 4 4")
+                .unwrap();
+        let mut engine = SearchEngine::new();
+        let mut b = board.clone();
+        // e2 holds a pawn in `other` only.
+        assert!(!b.is_legal_generated(mv, &mut Vec::new()));
+        assert!(!engine.train_tt_cutoff(&mut b, 3, 4, &mv));
+        assert_eq!(engine.history.get(crate::types::Color::White, &mv), 0);
     }
 }
