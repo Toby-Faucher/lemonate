@@ -95,6 +95,7 @@ fn default_run_is_identical_to_the_trainer_without_the_flags() {
         ["--avg-last", "0"],
         ["--loss-power", "2.0"],
         ["--loss-power", "2"],
+        ["--sam-rho", "0"],
     ] {
         let (n, f) = train("off", &off);
         assert_eq!(
@@ -109,8 +110,9 @@ fn default_run_is_identical_to_the_trainer_without_the_flags() {
 #[test]
 fn each_flag_trains_and_the_engine_loads_the_net() {
     let default = (REFERENCE_NET_HASH, REFERENCE_F32_HASH);
-    let runs: [(&str, &[&str]); 4] = [
+    let runs: [(&str, &[&str]); 5] = [
         ("avg", &["--avg-last", "2"]),
+        ("sam", &["--sam-rho", "0.05"]),
         ("sparse", &["--init-sparse"]),
         ("power", &["--loss-power", "2.4"]),
         (

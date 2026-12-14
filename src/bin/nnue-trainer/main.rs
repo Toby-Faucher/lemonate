@@ -21,6 +21,9 @@
 //! - `--val FILE`: validate on a fixed held-out `.bin` file instead of a split of the training
 //!   data, so the validation loss of different nets is comparable.
 //! - `--dedupe`: keep only the first copy of each board.
+//! - `--sam-rho F`: sharpness-aware minimisation (Foret et al. 2021): each batch takes its Adam
+//!   step with the gradient at the weights moved by `F` along the batch gradient (2 passes per
+//!   batch).
 //!
 //! Every run logs the validation loss against the blended target (`val`, the quantity trained
 //! on) and against the game result alone (`val_result`).
@@ -70,6 +73,8 @@ struct Config {
     val_file: Option<PathBuf>,
     /// Drop every board that repeats an earlier one.
     dedupe: bool,
+    /// Sharpness-aware minimisation radius (0: off), see [`sam_perturb`].
+    sam_rho: f32,
 }
 
 impl Default for Config {
@@ -93,6 +98,7 @@ impl Default for Config {
             loss_power: 2.0,
             val_file: None,
             dedupe: false,
+            sam_rho: 0.0,
         }
     }
 }
@@ -100,7 +106,7 @@ impl Default for Config {
 const USAGE: &str = "usage: nnue-trainer --data DIR [--data DIR ...] --out FILE [--epochs 40] \
 [--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N] \
 [--init FILE.f32 [--replicate-output]] [--avg-last N] [--init-sparse] [--loss-power 2.0] \
-[--val FILE.bin] [--dedupe]
+[--val FILE.bin] [--dedupe] [--sam-rho 0]
        nnue-trainer --data DIR [--data DIR ...] --stats [--limit N]";
 
 fn parse_args() -> Result<Config, String> {
@@ -154,6 +160,7 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             "--init" => cfg.init = Some(PathBuf::from(v)),
             "--avg-last" => cfg.avg_last = v.parse().map_err(|_| bad.clone())?,
             "--loss-power" => cfg.loss_power = v.parse().map_err(|_| bad.clone())?,
+            "--sam-rho" => cfg.sam_rho = v.parse().map_err(|_| bad.clone())?,
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
@@ -211,6 +218,12 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
         return Err(format!(
             "--loss-power {} must be a finite number of at least 1",
             cfg.loss_power
+        ));
+    }
+    if !(cfg.sam_rho.is_finite() && cfg.sam_rho >= 0.0) {
+        return Err(format!(
+            "--sam-rho {} must be a finite number of at least 0 (0 is off)",
+            cfg.sam_rho
         ));
     }
     Ok(cfg)
@@ -823,6 +836,67 @@ impl WeightAvg {
     }
 }
 
+/// Gradient of the mean loss over `batch` at `params`, written to `total`; returns the summed
+/// loss. Each thread sums its slice of the batch, then the slices are added in thread order, so
+/// the result depends on the data, the weights and `grads.len()` and on nothing else.
+fn batch_gradient(
+    params: &[f32],
+    train: &[ChessBoard],
+    batch: &[u32],
+    wdl: f32,
+    power: f32,
+    grads: &mut [Vec<f32>],
+    total: &mut [f32],
+) -> f64 {
+    let per = batch.len().div_ceil(grads.len());
+    let losses: Vec<f64> = std::thread::scope(|s| {
+        let handles: Vec<_> = grads
+            .iter_mut()
+            .zip(batch.chunks(per))
+            .map(|(g, part)| {
+                s.spawn(move || {
+                    g.fill(0.0);
+                    let mut acc = [0f32; 2 * H];
+                    let mut l = 0f64;
+                    for &i in part {
+                        let smp = decode(&train[i as usize], wdl);
+                        l += f64::from(backward(params, &smp, g, &mut acc, power));
+                    }
+                    l
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let used = batch.len().div_ceil(per);
+    let scale = 1.0 / batch.len() as f32;
+    total.fill(0.0);
+    for g in &grads[..used] {
+        total.iter_mut().zip(g).for_each(|(t, x)| *t += x);
+    }
+    total.iter_mut().for_each(|t| *t *= scale);
+    losses.iter().sum::<f64>()
+}
+
+/// SAM's ascent step: moves `p` by `rho * g / ||g||`, with `||g||` the L2 norm over all
+/// parameters (summed in f64, in index order). Returns false and leaves `p` alone when the
+/// gradient is zero or not finite (there is no direction to move in).
+fn sam_perturb(p: &mut [f32], g: &[f32], rho: f32) -> bool {
+    let norm = g
+        .iter()
+        .map(|&x| f64::from(x) * f64::from(x))
+        .sum::<f64>()
+        .sqrt();
+    if !(norm.is_finite() && norm > 0.0) {
+        return false;
+    }
+    let k = f64::from(rho) / norm;
+    for (w, &x) in p.iter_mut().zip(g) {
+        *w += (f64::from(x) * k) as f32;
+    }
+    true
+}
+
 struct Adam {
     m: Vec<f32>,
     v: Vec<f32>,
@@ -1050,6 +1124,12 @@ fn main() {
             cfg.loss_power
         );
     }
+    if cfg.sam_rho > 0.0 {
+        eprintln!(
+            "sharpness-aware minimisation, rho {} (two gradient passes per batch)",
+            cfg.sam_rho
+        );
+    }
     if cfg.avg_last > 0 {
         eprintln!(
             "exporting the mean of the weights after each of the last {} epochs",
@@ -1089,6 +1169,11 @@ fn run_training(
     let mut order: Vec<u32> = (0..train.len() as u32).collect();
     let mut grads: Vec<Vec<f32>> = (0..cfg.threads).map(|_| vec![0f32; PARAMS]).collect();
     let mut total = vec![0f32; PARAMS];
+    let mut saved = if cfg.sam_rho > 0.0 {
+        vec![0f32; PARAMS]
+    } else {
+        Vec::new()
+    };
     let mut avg = WeightAvg::new(PARAMS);
     let mut export = p.clone();
 
@@ -1098,35 +1183,16 @@ fn run_training(
         rng.shuffle(&mut order);
         let mut train_loss = 0f64;
         for batch in order.chunks(cfg.batch) {
-            let per = batch.len().div_ceil(cfg.threads);
-            let params = &p;
-            let losses: Vec<f64> = std::thread::scope(|s| {
-                let handles: Vec<_> = grads
-                    .iter_mut()
-                    .zip(batch.chunks(per))
-                    .map(|(g, part)| {
-                        s.spawn(move || {
-                            g.fill(0.0);
-                            let mut acc = [0f32; 2 * H];
-                            let mut l = 0f64;
-                            for &i in part {
-                                let smp = decode(&train[i as usize], wdl);
-                                l += f64::from(backward(params, &smp, g, &mut acc, power));
-                            }
-                            l
-                        })
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            train_loss += losses.iter().sum::<f64>();
-            let used = batch.len().div_ceil(per);
-            let scale = 1.0 / batch.len() as f32;
-            total.fill(0.0);
-            for g in &grads[..used] {
-                total.iter_mut().zip(g).for_each(|(t, x)| *t += x);
+            train_loss += batch_gradient(&p, train, batch, wdl, power, &mut grads, &mut total);
+            if cfg.sam_rho > 0.0 {
+                // SAM: the step uses the gradient at the perturbed weights, then the weights
+                // go back to where they were. The train loss above is the unperturbed one.
+                saved.copy_from_slice(&p);
+                if sam_perturb(&mut p, &total, cfg.sam_rho) {
+                    batch_gradient(&p, train, batch, wdl, power, &mut grads, &mut total);
+                    p.copy_from_slice(&saved);
+                }
             }
-            total.iter_mut().for_each(|t| *t *= scale);
             adam.step(&mut p, &total, lr);
         }
         let (val_now, val_result) = val_losses(&p, val, wdl, power, cfg.threads);
@@ -1388,6 +1454,100 @@ mod tests {
         assert_eq!(
             run_tiny(&tiny_config(3, 1)).1,
             run_tiny(&tiny_config(3, 0)).1
+        );
+    }
+
+    fn sam_config(epochs: usize, threads: usize, rho: f32) -> Config {
+        Config {
+            threads,
+            sam_rho: rho,
+            ..tiny_config(epochs, 0)
+        }
+    }
+
+    /// The perturbation has length `rho` along the gradient, and a zero or non-finite gradient
+    /// leaves the weights alone.
+    #[test]
+    fn sam_perturb_moves_rho_along_the_gradient() {
+        let mut p = vec![1.0f32, -1.0, 0.5, 0.0];
+        let g = [3.0f32, 0.0, -4.0, 0.0];
+        assert!(sam_perturb(&mut p, &g, 0.5));
+        // ||g|| = 5, so the step is 0.5 * g / 5.
+        for (got, want) in p.iter().zip([1.3, -1.0, 0.1, 0.0]) {
+            assert!((got - want).abs() < 1e-6, "{p:?}");
+        }
+        let before = p.clone();
+        assert!(!sam_perturb(&mut p, &[0.0; 4], 0.5));
+        assert!(!sam_perturb(&mut p, &[f32::NAN, 0.0, 0.0, 0.0], 0.5));
+        assert!(!sam_perturb(&mut p, &[f32::INFINITY, 0.0, 0.0, 0.0], 0.5));
+        assert_eq!(p, before);
+    }
+
+    /// `--sam-rho 0` is the plain trainer, bit for bit.
+    #[test]
+    fn sam_rho_zero_is_the_plain_run() {
+        assert_eq!(
+            run_tiny(&sam_config(3, 2, 0.0)),
+            run_tiny(&tiny_config(3, 0))
+        );
+    }
+
+    /// With rho above 0 the weights differ from the plain run, a run repeats bit for bit, the
+    /// weights stay finite and inside the clip, and the loss does not blow up.
+    #[test]
+    fn sam_changes_the_weights_and_is_deterministic() {
+        let plain = run_tiny(&tiny_config(4, 0));
+        let sam = run_tiny(&sam_config(4, 2, 0.05));
+        assert_ne!(sam.1, plain.1);
+        assert_eq!(sam, run_tiny(&sam_config(4, 2, 0.05)));
+        assert!(sam.1.iter().all(|w| w.is_finite() && w.abs() <= CLIP));
+        // The loss on the training positions went down (the 8 held-out ones are too few to
+        // tell), and about as far as without SAM.
+        let data = tiny_data();
+        let (_, train) = data.split_at(8);
+        let loss = |w: &[f32]| val_losses(w, train, 0.25, 2.0, 1).0;
+        let before = loss(&init(&mut Rng(77), false));
+        let (after, plain_after) = (loss(&sam.1), loss(&plain.1));
+        assert!(after < before, "train loss {before} -> {after}");
+        assert!(
+            after < plain_after * 1.1,
+            "sam {after}, plain {plain_after}"
+        );
+    }
+
+    /// The thread count only changes how the batch sum is rounded (as without SAM), so runs
+    /// with 1, 2 and 3 threads end at the same weights up to that rounding.
+    #[test]
+    fn sam_does_not_depend_on_the_thread_count() {
+        let one = run_tiny(&sam_config(2, 1, 0.05)).1;
+        for threads in [2, 3] {
+            let other = run_tiny(&sam_config(2, threads, 0.05)).1;
+            let worst = one
+                .iter()
+                .zip(&other)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(worst < 1e-3, "{threads} threads: max difference {worst}");
+        }
+    }
+
+    /// `--sam-rho` is off by default and takes a finite number of at least 0.
+    #[test]
+    fn sam_rho_is_validated() {
+        assert_eq!(parse(&[]).unwrap().sam_rho, 0.0);
+        assert_eq!(parse(&["--sam-rho", "0.05"]).unwrap().sam_rho, 0.05);
+        for bad in ["-0.1", "NaN", "inf"] {
+            let e = parse(&["--sam-rho", bad]).unwrap_err();
+            assert!(
+                e.contains(&format!(
+                    "--sam-rho {bad} must be a finite number of at least 0"
+                )),
+                "{bad}: {e}"
+            );
+        }
+        assert_eq!(
+            parse(&["--sam-rho", "x"]).unwrap_err(),
+            "--sam-rho: bad value x"
         );
     }
 
