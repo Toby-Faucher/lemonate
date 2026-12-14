@@ -1,0 +1,115 @@
+diff --git a/src/search/move_ordering.rs b/src/search/move_ordering.rs
+index 5673dc9..a1bb28c 100644
+--- a/src/search/move_ordering.rs
++++ b/src/search/move_ordering.rs
+@@ -359,13 +359,32 @@ pub fn see(board: &Board, mv: &Move) -> i32 {
+     // Remove the attacking piece from occupied.
+     occupied &= !(1u64 << mv.from.index());
+ 
++    // An en passant victim is not on the target square: it stands beside the capturing pawn
++    // (the target's file, the origin's rank). Lift it too, so sliders it was blocking see
++    // through, and the target square is not counted as holding it.
++    if mv.move_type == MoveType::EnPassant {
++        let victim_square = Square::from_coords(mv.to.file(), mv.from.rank());
++        occupied &= !(1u64 << victim_square.index());
++    }
++
+     // Get the value of the initial capture.
+     let mut gain = [0i32; 32];
+     let mut depth = 0;
+     gain[depth] = SEE_PIECE_VALUES[captured.piece_type as usize];
++    // A promotion also turns the pawn into the promoted piece. Count that gain, because the
++    // recapture below takes the promoted piece, not a pawn; leaving it out would charge the
++    // capturing side a queen for a pawn's worth of trade.
++    if let MoveType::Promotion(promoted) = mv.move_type {
++        gain[depth] +=
++            SEE_PIECE_VALUES[promoted as usize] - SEE_PIECE_VALUES[PieceType::Pawn as usize];
++    }
+ 
+-    // The piece on the target square after the initial capture.
+-    let mut attacker_piece = mv.piece.piece_type;
++    // The piece on the target square after the initial capture: the promoted piece for a
++    // promotion capture, which is what the recapture wins.
++    let mut attacker_piece = match mv.move_type {
++        MoveType::Promotion(promoted) => promoted,
++        _ => mv.piece.piece_type,
++    };
+     let mut side_to_move = mv.piece.color.opposite();
+ 
+     // Get all attackers to the target square.
+@@ -870,6 +889,75 @@ mod tests {
+         assert!(is_good_capture(&board, &mv));
+     }
+ 
++    /// The legal move `from`->`to` (and promotion piece, if given) in `board`.
++    fn legal_move(board: &Board, from: &str, to: &str, promo: Option<PieceType>) -> Move {
++        let from = Square::from_algebraic(from).unwrap();
++        let to = Square::from_algebraic(to).unwrap();
++        board
++            .generate_legal_moves()
++            .into_iter()
++            .find(|m| {
++                m.from == from
++                    && m.to == to
++                    && match (m.move_type, promo) {
++                        (MoveType::Promotion(p), Some(q)) => p == q,
++                        (MoveType::Promotion(_), None) => false,
++                        (_, Some(_)) => false,
++                        (_, None) => true,
++                    }
++            })
++            .expect("move is legal")
++    }
++
++    #[test]
++    fn test_see_en_passant_victim_does_not_block_slider() {
++        // White pawn e5 takes d5 en passant (lands on d6); Black rook d8 guards d6. White's rook
++        // d1 reaches d6 only once the captured pawn leaves d5.
++        //   exd6 +100, Rxd6 -100, Rxd6 +500 (the black rook is gone): Black will not start it,
++        //   so White keeps the pawn: +100. With the victim left on d5 the rook is blocked and
++        //   the exchange read 0.
++        let board = Board::from_fen("3r3k/8/8/3pP3/8/8/8/3RK3 w - d6 0 1").unwrap();
++        let mv = legal_move(&board, "e5", "d6", None);
++        assert_eq!(mv.move_type, MoveType::EnPassant);
++        assert_eq!(see(&board, &mv), 100);
++    }
++
++    #[test]
++    fn test_see_en_passant_defended_by_pawn() {
++        // exd6 +100, cxd6 -100: even.
++        let board = Board::from_fen("3k4/2p5/8/3pP3/8/8/8/4K3 w - d6 0 1").unwrap();
++        let mv = legal_move(&board, "e5", "d6", None);
++        assert_eq!(mv.move_type, MoveType::EnPassant);
++        assert_eq!(see(&board, &mv), 0);
++    }
++
++    #[test]
++    fn test_see_en_passant_undefended_wins_pawn() {
++        let board = Board::from_fen("7k/8/8/3pP3/8/8/8/4K3 w - d6 0 1").unwrap();
++        let mv = legal_move(&board, "e5", "d6", None);
++        assert_eq!(see(&board, &mv), 100);
++    }
++
++    #[test]
++    fn test_see_promotion_capture_counts_promotion_gain() {
++        // bxa8=Q takes an undefended rook (+500) and turns a pawn into a queen (+800).
++        let board = Board::from_fen("r6k/1P6/8/8/8/8/8/4K3 w - - 0 1").unwrap();
++        let queen = legal_move(&board, "b7", "a8", Some(PieceType::Queen));
++        assert_eq!(see(&board, &queen), 500 + 900 - 100);
++        // Under-promotion to a knight: +500 and a knight for a pawn (+220).
++        let knight = legal_move(&board, "b7", "a8", Some(PieceType::Knight));
++        assert_eq!(see(&board, &knight), 500 + 320 - 100);
++    }
++
++    #[test]
++    fn test_see_promotion_capture_recaptured_is_still_winning() {
++        // bxa8=Q takes a rook, Nxa8 takes the new queen: White is up a rook for a pawn, +400
++        // net. The queen is lost for the 800 it was credited, not for a pawn's worth.
++        let board = Board::from_fen("r6k/1Pn5/8/8/8/8/8/4K3 w - - 0 1").unwrap();
++        let mv = legal_move(&board, "b7", "a8", Some(PieceType::Queen));
++        assert!(see(&board, &mv) >= 400, "got {}", see(&board, &mv));
++    }
++
+     #[test]
+     fn test_non_capture_see_zero() {
+         let board = Board::default();
