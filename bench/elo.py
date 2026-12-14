@@ -36,6 +36,9 @@ ANCHORS = (1500, 1800, 2100, 2400)  # default; `start --anchors` picks others pe
 # Stockfish 15.1 accepts UCI_Elo in this range.
 UCI_ELO_RANGE = (1350, 2850)
 ROUNDS = 50  # x 2 games = 100 games per anchor
+# Overruns forgiven by both runners (fastchess on bawn, cutechess on the other machine), so every row of
+# elo.jsonl is one scale; each row records the tool, tc and margin it was played with. The margin is the
+# safer setting: a busy machine otherwise turns clock overruns into lost games.
 # Overruns forgiven on bawn. The first fastchess gauntlet (83e5267, load ~55) lost no games on time for
 # lemonate but 224 of 400 for Stockfish 15.1 (median overrun 37 ms, max 368 ms): with a zero margin the
 # rating measured Stockfish's clock handling on a busy machine. Same margin for both sides; it changes
@@ -172,12 +175,23 @@ def gauntlet_cmd(engine, stockfish, book, pgn, concurrency, anchors=ANCHORS):
         parts.append(f"-engine name=sf{a} cmd={stockfish} proto=uci option.UCI_LimitStrength=true "
                      f"option.UCI_Elo={a} option.Threads=1 option.Hash=64")
     parts += [
-        f"-each tc={tc} -games 2 -repeat -rounds {ROUNDS} -concurrency {concurrency}",
+        f"-each tc={tc} timemargin={TIME_MARGIN_MS} -games 2 -repeat -rounds {ROUNDS} -concurrency {concurrency}",
         f"-openings file={book} format=epd order=random",
         "-resign movecount=3 score=400 -draw movenumber=40 movecount=8 score=10",
         f"-pgnout {pgn}",
     ]
     return " ".join(parts)
+
+
+def settings_of(runner, meta=None):
+    """The tool and time settings a gauntlet is played with, for the elo.jsonl row. Metas queued before
+    these were recorded get what their runner used then: bawn fastchess with the margin, the other
+    runner cutechess without one."""
+    meta = meta or {}
+    bawn = runner == "bawn"
+    return {"tool": meta.get("tool", "fastchess" if bawn else "cutechess"),
+            "tc": meta.get("tc", sprt.RESEARCH["match"]["tc"]),
+            "timemargin_ms": meta.get("timemargin_ms", TIME_MARGIN_MS if bawn else 0)}
 
 
 def commit_info(commit):
@@ -221,7 +235,8 @@ def start(args):
         print(f"{label} ({rev}) -> {runner} ...", flush=True)
         rdir = launch(label, commit, runner, anchors)
         meta = {"label": label, "rev": rev, "commit": commit, "runner": runner, "dir": rdir,
-                "anchors": list(anchors), "queued": int(time.time()), **commit_info(commit)}
+                "anchors": list(anchors), "queued": int(time.time()), **settings_of(runner),
+                **commit_info(commit)}
         (WORK / f"{label}.json").write_text(json.dumps(meta, indent=2))
         queued += 1
     print(f"queued {queued} version(s): anchors {', '.join(map(str, anchors))}, {ROUNDS * 2} games each")
@@ -295,7 +310,7 @@ def collect(args):
             "commit": m["commit"], "short": label, "ts": m["ts"], "author": m["author"], "subject": m["subject"],
             "elo": round(rating, 1), "elo_err": round(err, 1), "games": games,
             "anchors": {str(a): list(r) for a, r in sorted(results.items())},
-            "runner": m["runner"], "measured": int(time.time()),
+            "runner": m["runner"], **settings_of(m["runner"], m), "measured": int(time.time()),
         }
         added += 1
         print(f"{label}: {rating:.0f} +/- {err:.0f} over {games} games  {m['subject'][:50]}")

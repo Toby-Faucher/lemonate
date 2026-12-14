@@ -269,6 +269,21 @@ class EloAnchors(unittest.TestCase):
         self.assertIn("option.UCI_Elo=2700", fc)
         self.assertIn(f"timemargin={elo.TIME_MARGIN_MS}", fc)
         self.assertEqual(elo.anchors_of({}), elo.ANCHORS)
+
+    def test_both_runners_play_with_the_same_time_margin(self):
+        cc = elo.gauntlet_cmd("e", "sf", "b.epd", "g.pgn", 4)
+        fc = elo.fastchess_gauntlet_cmd("fastchess", "e", "sf", "b.epd", "g.pgn")
+        self.assertIn(f"timemargin={elo.TIME_MARGIN_MS}", cc)
+        self.assertIn(f"timemargin={elo.TIME_MARGIN_MS}", fc)
+
+    def test_settings_of_names_the_tool_tc_and_margin(self):
+        tc = elo.sprt.RESEARCH["match"]["tc"]
+        self.assertEqual(elo.settings_of("bawn"), {"tool": "fastchess", "tc": tc, "timemargin_ms": 500})
+        self.assertEqual(elo.settings_of("chess-test", {"tool": "cutechess", "tc": "1+0.1", "timemargin_ms": 500}),
+                         {"tool": "cutechess", "tc": "1+0.1", "timemargin_ms": 500})
+        # an old meta from before the settings were recorded: what its runner used then
+        self.assertEqual(elo.settings_of("chess-test", {"runner": "chess-test"}),
+                         {"tool": "cutechess", "tc": tc, "timemargin_ms": 0})
         self.assertEqual(elo.anchors_of({"anchors": [2400, 2700]}), (2400, 2700))
 
 

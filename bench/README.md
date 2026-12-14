@@ -306,7 +306,10 @@ Stockfish 15.1 built from `bench/stockfish.nix` (tag `sf_15.1` and its default n
 hash), with the same CPUs and `nice` as an SPRT; until November 2026 it was cutechess in a podman
 container, which bawn's agent user no longer has. fastchess forgives clock overruns up to 500 ms
 (`TIME_MARGIN_MS`): on a busy bawn (load ~55) the first run with no margin had Stockfish lose 224 of
-400 games on time (lemonate none), which rated main at a meaningless 2680.
+400 games on time (lemonate none), which rated main at a meaningless 2680. The other machine's cutechess
+gets the same `timemargin=500`, so both runners' rows share one scale, and each `elo.jsonl` row records
+`tool`, `tc` and `timemargin_ms` (rows from before that have none: bawn's were fastchess with 500 ms,
+the other machine's cutechess with none).
 
 The scale is Stockfish 15.1's `UCI_Elo` (range 1350-2850), the same one the earlier calibration on
 `chess-test` used. It is not CCRL or FIDE, so read the numbers against each other, not as an official
