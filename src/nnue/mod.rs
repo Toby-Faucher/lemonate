@@ -1,4 +1,5 @@
-//! NNUE evaluation: a `(768 -> HIDDEN) x 2 -> 1` network with SCReLU activation.
+//! NNUE evaluation: a `(768 -> HIDDEN) x 2 -> 1` network with SCReLU activation and
+//! [`BUCKETS`] output layers, chosen by the number of pieces on the board.
 //!
 //! Each side has an accumulator: the hidden layer's input sums, seen from that side (its own
 //! pieces first, the board mirrored for Black). A move changes only a few input features, so
@@ -19,6 +20,8 @@ use std::sync::LazyLock;
 pub const INPUTS: usize = 768;
 /// Hidden neurons per side.
 pub const HIDDEN: usize = 256;
+/// Output layers; the one used for a position depends on its piece count, see [`bucket`].
+pub const BUCKETS: usize = 8;
 /// Quantisation of the feature weights and accumulators: 1.0 is stored as QA.
 pub const QA: i32 = 255;
 /// Quantisation of the output weights.
@@ -29,62 +32,261 @@ pub const SCALE: i32 = 400;
 /// File name of the embedded net, under `nets/`.
 pub const NET_NAME: &str = "lemonate-1.nnue";
 static NET_BYTES: &[u8] = include_bytes!("../../nets/lemonate-1.nnue");
-const NET_SIZE: usize = 2 * (INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN + 1);
-const _: () = assert!(
-    NET_BYTES.len() == NET_SIZE,
-    "net file does not match the architecture"
-);
 
-/// The quantised network. File layout (little-endian i16, in this order): feature weights
-/// `[INPUTS][HIDDEN]` x QA, feature bias `[HIDDEN]` x QA, output weights `[2 * HIDDEN]` x QB
-/// (side to move first), output bias x QA*QB.
+/// Output bucket of a position with `piece_count` pieces (kings included): `(n - 2) / 4`,
+/// at most `BUCKETS - 1`. So 2-5 pieces share bucket 0 and 30-32 pieces (the start position)
+/// bucket 7. The trainer uses this same function.
+#[inline(always)]
+pub const fn bucket(piece_count: u32) -> usize {
+    let b = (piece_count.saturating_sub(2) / 4) as usize;
+    if b >= BUCKETS { BUCKETS - 1 } else { b }
+}
+
+/// Bucket of `board`.
+#[inline(always)]
+fn board_bucket(board: &Board) -> usize {
+    bucket(board.all_pieces().count_pieces())
+}
+
+/// Size of the header of a versioned net file.
+pub const HEADER_SIZE: usize = 32;
+const MAGIC: [u8; 4] = *b"LMNN";
+/// The only versioned format so far. Files without the magic are the headerless v1 format.
+pub const VERSION: u16 = 2;
+/// `bucket_scheme` value: one output layer for every position.
+pub const SCHEME_NONE: u8 = 0;
+/// `bucket_scheme` value: `(piece count - 2) / 4`, see [`bucket`].
+pub const SCHEME_MATERIAL: u8 = 1;
+
+/// The 32-byte header of a net file, little-endian:
+///
+/// ```text
+///  0  magic "LMNN"        4  version u16 = 2      6  inputs u16 = 768
+///  8  hidden u16         10  buckets u16         12  qa i16, qb i16, scale i16
+/// 18  bucket_scheme u8   19  reserved [u8; 13] = 0
+/// ```
+///
+/// The payload follows as i16 words: feature weights `[inputs][hidden]`, feature bias
+/// `[hidden]`, output weights `[buckets][2 * hidden]` (side to move first), output bias
+/// `[buckets]`. A file without the magic is a v1 net: no header, one bucket, and a size that
+/// fixes `hidden` (394,754 bytes for 256).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetHeader {
+    pub version: u16,
+    pub inputs: u16,
+    pub hidden: u16,
+    pub buckets: u16,
+    pub qa: i16,
+    pub qb: i16,
+    pub scale: i16,
+    pub bucket_scheme: u8,
+}
+
+/// Why a net file was not loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetError {
+    /// Shorter than the header, or the payload size does not match the header.
+    BadSize,
+    /// Headerless and of a size that is no v1 net.
+    UnknownFormat,
+    /// A version this engine does not read.
+    BadVersion(u16),
+    /// The input count, quantisation or reserved bytes differ from this engine's.
+    BadParameters,
+    /// More hidden neurons than this build has.
+    HiddenTooLarge(usize),
+    /// A bucket count or scheme this build cannot use.
+    BadBuckets,
+}
+
+impl std::fmt::Display for NetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NetError::BadSize => write!(f, "net file has the wrong size"),
+            NetError::UnknownFormat => write!(f, "net file has no header and no v1 size"),
+            NetError::BadVersion(v) => write!(f, "unsupported net version {v}"),
+            NetError::BadParameters => {
+                write!(f, "net inputs or quantisation differ from the engine")
+            }
+            NetError::HiddenTooLarge(h) => {
+                write!(f, "net has {h} hidden neurons, this build has {HIDDEN}")
+            }
+            NetError::BadBuckets => write!(f, "unsupported output bucket count or scheme"),
+        }
+    }
+}
+
+impl std::error::Error for NetError {}
+
+impl NetHeader {
+    /// The header of a net in this build's architecture.
+    pub const fn current() -> NetHeader {
+        NetHeader {
+            version: VERSION,
+            inputs: INPUTS as u16,
+            hidden: HIDDEN as u16,
+            buckets: BUCKETS as u16,
+            qa: QA as i16,
+            qb: QB as i16,
+            scale: SCALE as i16,
+            bucket_scheme: SCHEME_MATERIAL,
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; HEADER_SIZE] {
+        let mut b = [0u8; HEADER_SIZE];
+        b[0..4].copy_from_slice(&MAGIC);
+        b[4..6].copy_from_slice(&self.version.to_le_bytes());
+        b[6..8].copy_from_slice(&self.inputs.to_le_bytes());
+        b[8..10].copy_from_slice(&self.hidden.to_le_bytes());
+        b[10..12].copy_from_slice(&self.buckets.to_le_bytes());
+        b[12..14].copy_from_slice(&self.qa.to_le_bytes());
+        b[14..16].copy_from_slice(&self.qb.to_le_bytes());
+        b[16..18].copy_from_slice(&self.scale.to_le_bytes());
+        b[18] = self.bucket_scheme;
+        b
+    }
+
+    /// Number of i16 words in the payload of a net with this header.
+    pub fn payload_words(&self) -> usize {
+        let (i, h, b) = (
+            usize::from(self.inputs),
+            usize::from(self.hidden),
+            usize::from(self.buckets),
+        );
+        i * h + h + b * 2 * h + b
+    }
+
+    /// Split `bytes` into its header and payload. A file without the magic is read as v1:
+    /// the size must be that of a one-bucket net, and the header returned describes it.
+    pub fn parse(bytes: &[u8]) -> Result<(NetHeader, &[u8]), NetError> {
+        if !bytes.starts_with(&MAGIC) {
+            // v1: 2 * (INPUTS * h + h + 2h + 1) bytes.
+            let words = bytes.len() / 2;
+            let per_hidden = INPUTS + 3;
+            if !bytes.len().is_multiple_of(2)
+                || words == 0
+                || !(words - 1).is_multiple_of(per_hidden)
+            {
+                return Err(NetError::UnknownFormat);
+            }
+            let hidden = u16::try_from((words - 1) / per_hidden)
+                .ok()
+                .filter(|&h| h > 0)
+                .ok_or(NetError::UnknownFormat)?;
+            let header = NetHeader {
+                version: 1,
+                hidden,
+                buckets: 1,
+                bucket_scheme: SCHEME_NONE,
+                ..NetHeader::current()
+            };
+            return Ok((header, bytes));
+        }
+        if bytes.len() < HEADER_SIZE {
+            return Err(NetError::BadSize);
+        }
+        let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        let header = NetHeader {
+            version: u16_at(4),
+            inputs: u16_at(6),
+            hidden: u16_at(8),
+            buckets: u16_at(10),
+            qa: u16_at(12) as i16,
+            qb: u16_at(14) as i16,
+            scale: u16_at(16) as i16,
+            bucket_scheme: bytes[18],
+        };
+        if header.version != VERSION {
+            return Err(NetError::BadVersion(header.version));
+        }
+        let current = NetHeader::current();
+        if header.inputs != current.inputs
+            || header.qa != current.qa
+            || header.qb != current.qb
+            || header.scale != current.scale
+            || bytes[19..HEADER_SIZE].iter().any(|&b| b != 0)
+        {
+            return Err(NetError::BadParameters);
+        }
+        let payload = &bytes[HEADER_SIZE..];
+        if header.hidden == 0 || header.buckets == 0 || payload.len() != 2 * header.payload_words()
+        {
+            return Err(NetError::BadSize);
+        }
+        Ok((header, payload))
+    }
+}
+
+/// The quantised network. File layout: see [`NetHeader`]. Smaller or older nets are widened on
+/// load, exactly: zero-padded hidden neurons add nothing, and a one-bucket net's output layer
+/// is copied into every bucket.
 #[repr(C, align(64))]
 pub struct Network {
     feature_weights: [[i16; HIDDEN]; INPUTS],
     feature_bias: [i16; HIDDEN],
-    output_weights: [i16; 2 * HIDDEN],
-    output_bias: i16,
+    output_weights: [[i16; 2 * HIDDEN]; BUCKETS],
+    output_bias: [i16; BUCKETS],
 }
 
 impl Network {
-    /// Parse a net file. `None` if the size is wrong.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Box<Network>> {
-        if bytes.len() != NET_SIZE {
-            return None;
+    /// Parse a net file (v2 with header, or headerless v1).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Box<Network>, NetError> {
+        let (header, payload) = NetHeader::parse(bytes)?;
+        let hidden = usize::from(header.hidden);
+        if hidden > HIDDEN {
+            return Err(NetError::HiddenTooLarge(hidden));
         }
-        let mut words = bytes
+        let buckets = usize::from(header.buckets);
+        let replicate = match (header.bucket_scheme, buckets) {
+            (SCHEME_NONE, 1) => true,
+            (SCHEME_MATERIAL, BUCKETS) => false,
+            _ => return Err(NetError::BadBuckets),
+        };
+        let mut words = payload
             .as_chunks::<2>()
             .0
             .iter()
             .map(|b| i16::from_le_bytes(*b));
+        let mut next = move || words.next().expect("payload size checked");
         // SAFETY: Network is plain i16 arrays, for which all-zero bits are a valid value.
         let mut net: Box<Network> = unsafe { Box::new_zeroed().assume_init() };
         for row in net.feature_weights.iter_mut() {
-            row.iter_mut().for_each(|w| *w = words.next().unwrap());
+            row[..hidden].iter_mut().for_each(|w| *w = next());
         }
-        net.feature_bias
+        net.feature_bias[..hidden]
             .iter_mut()
-            .for_each(|w| *w = words.next().unwrap());
-        net.output_weights
+            .for_each(|w| *w = next());
+        for row in net.output_weights[..buckets].iter_mut() {
+            row[..hidden].iter_mut().for_each(|w| *w = next());
+            row[HIDDEN..HIDDEN + hidden]
+                .iter_mut()
+                .for_each(|w| *w = next());
+        }
+        net.output_bias[..buckets]
             .iter_mut()
-            .for_each(|w| *w = words.next().unwrap());
-        net.output_bias = words.next().unwrap();
-        Some(net)
+            .for_each(|w| *w = next());
+        if replicate {
+            let (row, bias) = (net.output_weights[0], net.output_bias[0]);
+            net.output_weights.fill(row);
+            net.output_bias.fill(bias);
+        }
+        Ok(net)
     }
 
     /// The embedded net.
     pub fn embedded() -> &'static Network {
         static NET: LazyLock<Box<Network>> = LazyLock::new(|| {
-            Network::from_bytes(NET_BYTES).expect("embedded net size checked at compile time")
+            Network::from_bytes(NET_BYTES).expect("the embedded net does not load")
         });
         &NET
     }
 
-    /// Output in centipawns for the side whose accumulator is `us`.
-    pub fn output(&self, us: &[i16; HIDDEN], them: &[i16; HIDDEN]) -> i32 {
-        let (w_us, w_them) = self.output_weights.split_at(HIDDEN);
+    /// Output in centipawns for the side whose accumulator is `us`, from output layer `bucket`.
+    pub fn output(&self, us: &[i16; HIDDEN], them: &[i16; HIDDEN], bucket: usize) -> i32 {
+        let (w_us, w_them) = self.output_weights[bucket].split_at(HIDDEN);
         let sum = screlu_dot(us, w_us) + screlu_dot(them, w_them);
-        (sum / QA + i32::from(self.output_bias)) * SCALE / (QA * QB)
+        (sum / QA + i32::from(self.output_bias[bucket])) * SCALE / (QA * QB)
     }
 
     /// Accumulators computed from scratch, indexed by perspective colour.
@@ -111,7 +313,8 @@ impl Network {
 
     /// Evaluation of `board` from scratch, in centipawns for the side to move.
     pub fn evaluate(&self, board: &Board) -> i32 {
-        self.refresh(board).evaluate(self, board.side_to_move())
+        self.refresh(board)
+            .evaluate(self, board.side_to_move(), board_bucket(board))
     }
 }
 
@@ -144,8 +347,12 @@ pub struct Accumulator {
 }
 
 impl Accumulator {
-    pub fn evaluate(&self, net: &Network, stm: Color) -> i32 {
-        net.output(&self.v[stm as usize], &self.v[stm.opposite() as usize])
+    pub fn evaluate(&self, net: &Network, stm: Color, bucket: usize) -> i32 {
+        net.output(
+            &self.v[stm as usize],
+            &self.v[stm.opposite() as usize],
+            bucket,
+        )
     }
 }
 
@@ -327,7 +534,7 @@ impl NnueStack {
             },
             "incremental accumulator differs from a refresh"
         );
-        acc.evaluate(self.net, board.side_to_move())
+        acc.evaluate(self.net, board.side_to_move(), board_bucket(board))
     }
 }
 
@@ -461,26 +668,22 @@ mod tests {
     #[test]
     fn output_layer_cannot_overflow() {
         let net = Network::embedded();
-        let max_w = net
-            .output_weights
-            .iter()
-            .map(|w| i32::from(*w).abs())
-            .max()
-            .unwrap();
-        assert!(
-            QA * max_w <= i32::from(i16::MAX),
-            "QA * |w| = {} overflows i16",
-            QA * max_w
-        );
-        let worst: i64 = net
-            .output_weights
-            .iter()
-            .map(|w| i64::from(QA * QA) * i64::from(*w).abs())
-            .sum();
-        assert!(
-            worst <= i64::from(i32::MAX),
-            "the output sum can reach {worst}"
-        );
+        for (b, row) in net.output_weights.iter().enumerate() {
+            let max_w = row.iter().map(|w| i32::from(*w).abs()).max().unwrap();
+            assert!(
+                QA * max_w <= i32::from(i16::MAX),
+                "bucket {b}: QA * |w| = {} overflows i16",
+                QA * max_w
+            );
+            let worst: i64 = row
+                .iter()
+                .map(|w| i64::from(QA * QA) * i64::from(*w).abs())
+                .sum();
+            assert!(
+                worst <= i64::from(i32::MAX),
+                "bucket {b}: the output sum can reach {worst}"
+            );
+        }
     }
 
     #[test]
@@ -561,5 +764,137 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bucket_edges() {
+        assert_eq!(bucket(0), 0);
+        assert_eq!(bucket(2), 0);
+        assert_eq!(bucket(5), 0);
+        assert_eq!(bucket(6), 1);
+        assert_eq!(bucket(9), 1);
+        assert_eq!(bucket(10), 2);
+        assert_eq!(bucket(29), 6);
+        assert_eq!(bucket(30), 7);
+        assert_eq!(bucket(32), 7);
+        assert_eq!(bucket(64), BUCKETS - 1);
+        let start = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+        assert_eq!(board_bucket(&start.unwrap()), 7);
+        let kk = Board::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        assert_eq!(board_bucket(&kk.unwrap()), 0);
+    }
+
+    /// The legacy payload of the embedded net: feature part, output row, output bias.
+    fn legacy_parts() -> (&'static [u8], &'static [u8], &'static [u8]) {
+        let fixed = 2 * (INPUTS * HIDDEN + HIDDEN);
+        let (feat, rest) = NET_BYTES.split_at(fixed);
+        let (ow, ob) = rest.split_at(2 * 2 * HIDDEN);
+        (feat, ow, ob)
+    }
+
+    fn scaled(ow: &[u8], num: i16) -> Vec<u8> {
+        ow.as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|b| (i16::from_le_bytes(*b) * num / 8).to_le_bytes())
+            .collect()
+    }
+
+    /// A v2 net built from the embedded net with a different output row and bias per bucket.
+    fn bucketed_bytes() -> Vec<u8> {
+        let (feat, ow, ob) = legacy_parts();
+        let mut v = NetHeader::current().to_bytes().to_vec();
+        v.extend_from_slice(feat);
+        for b in 0..BUCKETS {
+            v.extend(scaled(ow, b as i16 + 1));
+        }
+        let ob0 = i16::from_le_bytes([ob[0], ob[1]]);
+        for b in 0..BUCKETS {
+            v.extend_from_slice(&(ob0 + 100 * b as i16).to_le_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn embedded_net_loads_as_one_bucket() {
+        let (header, payload) = NetHeader::parse(NET_BYTES).unwrap();
+        assert_eq!((header.version, header.hidden, header.buckets), (1, 256, 1));
+        assert_eq!(payload.len(), NET_BYTES.len());
+        let net = Network::embedded();
+        for b in 1..BUCKETS {
+            assert_eq!(net.output_weights[b], net.output_weights[0]);
+            assert_eq!(net.output_bias[b], net.output_bias[0]);
+        }
+    }
+
+    #[test]
+    fn header_round_trips() {
+        let h = NetHeader::current();
+        let mut bytes = h.to_bytes().to_vec();
+        assert_eq!(&bytes[..4], b"LMNN");
+        bytes.resize(HEADER_SIZE + 2 * h.payload_words(), 0);
+        assert_eq!(NetHeader::parse(&bytes).unwrap().0, h);
+        assert!(Network::from_bytes(&bytes).is_ok());
+    }
+
+    #[test]
+    fn bad_nets_are_rejected() {
+        let good = bucketed_bytes();
+        assert!(Network::from_bytes(&good).is_ok());
+        let err = |b: &[u8]| Network::from_bytes(b).err().unwrap();
+        assert_eq!(err(&good[..good.len() - 2]), NetError::BadSize);
+        assert_eq!(err(&good[..10]), NetError::BadSize);
+        assert_eq!(err(&[1, 2, 3]), NetError::UnknownFormat);
+        assert_eq!(
+            err(&NET_BYTES[..NET_BYTES.len() - 2]),
+            NetError::UnknownFormat
+        );
+        let patch = |at: usize, v: &[u8]| {
+            let mut b = good.clone();
+            b[at..at + v.len()].copy_from_slice(v);
+            b
+        };
+        assert_eq!(err(&patch(4, &[3, 0])), NetError::BadVersion(3));
+        assert_eq!(err(&patch(6, &[0, 4])), NetError::BadParameters);
+        assert_eq!(err(&patch(12, &[254, 0])), NetError::BadParameters);
+        assert_eq!(err(&patch(25, &[1])), NetError::BadParameters);
+        assert_eq!(err(&patch(18, &[SCHEME_NONE])), NetError::BadBuckets);
+        // Wrong payload size for the claimed hidden size.
+        assert_eq!(err(&patch(8, &[128, 0])), NetError::BadSize);
+        // A headerless net with more hidden neurons than this build has.
+        let wide = vec![0u8; 2 * (INPUTS * 512 + 3 * 512 + 1)];
+        assert_eq!(err(&wide), NetError::HiddenTooLarge(512));
+    }
+
+    /// Each bucket's output layer is used for positions of its piece count, and the rest of
+    /// the net is shared: a bucketed net evaluates like a one-bucket net holding that row.
+    #[test]
+    fn bucket_selects_its_output_row() {
+        let net = Network::from_bytes(&bucketed_bytes()).unwrap();
+        let (feat, ow, ob) = legacy_parts();
+        let ob0 = i16::from_le_bytes([ob[0], ob[1]]);
+        // One position per bucket: kings plus 0, 4, 8, ... extra pieces.
+        let fens = [
+            "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+            "4k3/8/8/8/8/8/PP6/4K1NR w - - 0 1",
+            "4k3/pp6/8/8/8/8/PPP5/RN2K1NR b - - 0 1",
+            "r3k3/pp2p3/8/8/8/8/PPP2P2/RN2K1NR w - - 0 1",
+            "r3k2r/pp2p1pp/8/8/8/8/PPP2PP1/RN1QK1NR b - - 0 1",
+            "rn2k2r/pp2p1pp/8/8/8/8/PPP2PPP/RNBQK1NR w - - 0 1",
+            "rnbqk1nr/pp2p1pp/8/8/8/8/PPP2PPP/RNBQKBNR b - - 0 1",
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        ];
+        for (b, fen) in fens.iter().enumerate() {
+            let board = Board::from_fen(fen).unwrap();
+            assert_eq!(board_bucket(&board), b, "{fen}");
+            let mut v1 = feat.to_vec();
+            v1.extend(scaled(ow, b as i16 + 1));
+            v1.extend_from_slice(&(ob0 + 100 * b as i16).to_le_bytes());
+            let one = Network::from_bytes(&v1).unwrap();
+            assert_eq!(net.evaluate(&board), one.evaluate(&board), "{fen}");
+        }
+        // The rows really differ, so the test can fail.
+        let start = Board::from_fen(fens[7]).unwrap();
+        assert_ne!(net.evaluate(&start), Network::embedded().evaluate(&start));
     }
 }
