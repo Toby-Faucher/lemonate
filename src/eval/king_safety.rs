@@ -77,6 +77,11 @@ const KING_ZONE: [[Bitboard; 64]; 2] = {
     t
 };
 
+/// The king zone of the `color` king on `king`, see `KING_ZONE`; for the search's move heuristics.
+pub fn king_zone(color: Color, king: Square) -> Bitboard {
+    KING_ZONE[color as usize][king.index()]
+}
+
 /// Pawn attacks of `color`: (squares attacked, squares attacked by two pawns).
 fn pawn_attacks(pawns: Bitboard, color: Color) -> (Bitboard, Bitboard) {
     let (west, east) = match color {

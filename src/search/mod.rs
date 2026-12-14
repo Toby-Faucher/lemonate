@@ -54,8 +54,9 @@ pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTa
 use crate::Board;
 use crate::board::BoardState;
 use crate::board::{Move, MoveType};
+use crate::magic::ATTACK_TABLE;
 use crate::nnue::NnueStack;
-use crate::types::PieceType;
+use crate::types::{Color, PieceType};
 use correction::CorrectionHistory;
 use fixed_list::FixedList;
 use params::tp;
@@ -129,6 +130,46 @@ const INFO_EXTRAS_MS: u128 = 3000;
 /// was not the first one tried at its node (`move_count` > 1, counted from 1). Saturates.
 fn next_discrepancies(parent: u8, move_count: usize) -> u8 {
     parent.saturating_add(u8::from(move_count > 1))
+}
+
+/// A quiet queen move or pawn push that bears on the king zone of a castled enemy king (the
+/// king's neighbours and one more rank towards us, as the king safety eval counts it).
+///
+/// The enemy king must stand on its back two ranks on the f-h files (kingside) or a-c files
+/// (queenside). A pawn counts when it moves on that wing and the pawn on its new square
+/// attacks a zone square; a queen counts when it attacks one from its new square.
+/// Called only for quiet moves, so there is no capture to account for.
+fn threatens_king_zone(board: &Board, mv: &Move) -> bool {
+    let us = mv.piece.color;
+    let Some(king) = board
+        .piece_bitboard(us.opposite(), PieceType::King)
+        .first_square()
+    else {
+        return false;
+    };
+    let home_rank = if us == Color::White { 7 } else { 0 };
+    if king.rank().abs_diff(home_rank) > 1 {
+        return false;
+    }
+    let wing = match king.file() {
+        0..=2 => 0..=2,
+        5..=7 => 5..=7,
+        _ => return false,
+    };
+    let zone = crate::eval::king_zone(us.opposite(), king);
+    match mv.piece.piece_type {
+        PieceType::Pawn => {
+            wing.contains(&mv.from.file())
+                && (ATTACK_TABLE.pawn_attacks(mv.to, us) & zone).is_not_empty()
+        }
+        PieceType::Queen => {
+            let mut occupied = board.all_pieces();
+            occupied.clear(mv.from);
+            occupied.set(mv.to);
+            (ATTACK_TABLE.queen_attacks(mv.to, occupied) & zone).is_not_empty()
+        }
+        _ => false,
+    }
 }
 
 /// LMR table entry in 1/1024 ply (`d` <= 128, `m` <= 255).
@@ -1288,9 +1329,13 @@ impl SearchEngine {
             // worse bet than the table assumes: reduce it a little more.
             let strayed = !is_pv && discrepancies >= tp!(DISC_LMR_THRESHOLD) as u8;
             let lmr_reduction = if lmr_applies {
-                self.late_move_reduction(depth, move_count, &mv, ply)
+                // A quiet queen move or pawn storm against a castled king is reduced one ply
+                // less than the table says (never below no reduction).
+                (self.late_move_reduction(depth, move_count, &mv, ply)
                     + i32::from(!improving)
                     + if strayed { tp!(DISC_LMR_EXTRA) } else { 0 }
+                    - i32::from(threatens_king_zone(board, &mv)))
+                .max(0)
             } else {
                 0
             };
@@ -3067,5 +3112,26 @@ mod tests {
                 .all(|(r, t)| r >= t && r < depth)
         );
         assert!(reductions(&bad).into_iter().any(|(r, t)| r > t));
+    }
+
+    #[test]
+    fn king_zone_threats_are_quiet_queen_moves_and_pawn_pushes_on_the_kings_wing() {
+        // Black castled short: queen moves that eye the zone and a g-pawn push on the wing count;
+        // a queen move that eyes nothing there and a pawn push on the other wing do not.
+        let board = Board::from_fen("r4rk1/ppp2ppp/8/8/6P1/8/PPP2P1P/R2Q1RK1 w - - 0 1").unwrap();
+        assert!(threatens_king_zone(&board, &find_move(&board, "d1d4")));
+        assert!(threatens_king_zone(&board, &find_move(&board, "d1d3")));
+        assert!(threatens_king_zone(&board, &find_move(&board, "g4g5")));
+        assert!(!threatens_king_zone(&board, &find_move(&board, "d1e1")));
+        assert!(!threatens_king_zone(&board, &find_move(&board, "a2a4")));
+        assert!(!threatens_king_zone(&board, &find_move(&board, "f1e1")));
+        // A white pawn on g5 pushed to g6 attacks f7 and h7; the same push by a queenside
+        // pawn does not count.
+        let storm = Board::from_fen("r4rk1/ppp2ppp/8/6P1/8/8/PPP5/R3K3 w - - 0 1").unwrap();
+        assert!(threatens_king_zone(&storm, &find_move(&storm, "g5g6")));
+        assert!(!threatens_king_zone(&storm, &find_move(&storm, "a2a4")));
+        // An uncastled king in the centre is not a target.
+        let centre = Board::from_fen("r3k2r/ppp2ppp/8/8/8/8/PPP2PPP/R2Q1RK1 w - - 0 1").unwrap();
+        assert!(!threatens_king_zone(&centre, &find_move(&centre, "d1d4")));
     }
 }

@@ -10,7 +10,7 @@ mod pst;
 mod rook;
 mod weights;
 
-pub use king_safety::{AttackInfo, KingSafetyEval};
+pub use king_safety::{AttackInfo, KingSafetyEval, king_zone};
 pub use material::MaterialEvaluator;
 pub use mobility::MobilityEval;
 pub use pawn_structure::{PawnStructureEval, PawnTable};
