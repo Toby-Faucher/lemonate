@@ -1,0 +1,31 @@
+# AGENTS.md
+
+Lemonate: a UCI chess engine in Rust, std only. Docs: [`readme.md`](readme.md), [`docs/development.md`](docs/development.md) (code map, tests, measuring), [`docs/GUIDE.md`](docs/GUIDE.md), [`docs/uci.md`](docs/uci.md).
+
+## Build and check
+- Build: `RUSTFLAGS="-C target-cpu=native -C target-feature=+bmi2,+popcnt" cargo build --release` (ARM: `-C target-cpu=native` only). Toolchain is pinned in `rust-toolchain.toml`.
+- Tests: `cargo test --release`; deep perft: `cargo test --release --features slow-tests --test perft`.
+- Python tooling tests: `python3 bench/test_bench.py` (also `test_sprt`, `test_spsa`, `test_batch`, `test_candidate`); CI lists them all in `.github/workflows/ci.yml`.
+- Lint, all required in CI: `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, `caltrop check` (rules in `caltrop.toml`, pinned in CI). In tests assert the value or which error, never bare `is_ok`/`is_err`.
+- A change must not alter `bench 12` nodes unless it is meant to change the search: give nodes before and after in the PR.
+
+## Research: candidate to SPRT
+Details: [`bench/README.md`](bench/README.md), [`research/README.md`](research/README.md); every result: [`research/CATALOG.md`](research/CATALOG.md); ideas: [`research/backlog.md`](research/backlog.md).
+1. Branch `exp/NUMBER[letter]-slug` from `origin/main`.
+2. `bench/candidate.py NAME BRANCH --max-games N [--dry-run]` builds, tests, and prints `bench 12` nodes for base and branch. Equal nodes: speed-only, use `bench/bench.py check`. Different nodes: a tree change, needs an SPRT.
+3. It prints the `bench/sprt.py start NAME BASE CAND ...` command and runs it only with `--queue` (and not above load 20 without `--force`).
+4. `bench/sprt.py status|queue|wait|pause|resume|cancel`; when done `bench/sprt.py record NAME ID` writes `research/experiments/ID/`.
+
+## SPRT conventions
+- Defaults are `[0, 5]` at 10+0.1 (`research/config.toml`). Gain experiments in the catalog use `--elo0 0 --elo1 10`; fixes and node-identical changes use a non-regression guard `--elo0 -3 --elo1 1`.
+- One SPRT plays at a time: every match waits on `~/.cache/lemonate-sprt.lock` (`flock`), shared by all worktrees. It uses CPUs 0-15 at `nice 10`. Do not run `bench.py history` or `run` while a match plays.
+
+## Pushing
+- On bawn enable the speed gate once: `git config core.hooksPath bench/hooks`. Each push runs `bench/bench.py check`; a measured slowdown over 1% blocks it.
+- While an SPRT keeps CPUs 0-15 busy, use the E-cores 16-19: `LEMONATE_BENCH_CORES=efficiency git push`. To start without waiting for a quiet machine: `LEMONATE_BENCH_NO_WAIT=1 git push`. For a known, intended slowdown: `LEMONATE_BENCH=skip git push`.
+- Off bawn the hook skips itself.
+
+## Data and nets (bawn)
+- Training data is in `~/data/lemonate-nnue/` (batch 1 is `batch1`), never in the repo. The repo holds one embedded net in `nets/`.
+- Generate and train with `nice -n 19 ionice -c3` and about 4 threads while a match plays (`target/release/datagen`, `nnue-trainer`); see [`research/nnue/README.md`](research/nnue/README.md).
+- Compare nets on one fixed file: `research/nnue/make-val.sh OUT.bin`, then `nnue-trainer --val OUT.bin`; read `val_result`. `--dedupe` drops repeated boards. Recipe flags stay off by default and a default run must stay bit-identical.
