@@ -1471,8 +1471,10 @@ impl SearchEngine {
             return self.static_eval(board);
         }
 
-        // Check for time limit periodically.
+        // Check for time limit periodically. The stop is made sticky so the parents can see it
+        // with the cheap `aborted` check instead of reading the clock after every capture.
         if self.stats.qnodes & 2047 == 0 && self.should_stop() {
+            self.time_manager.stop();
             return 0;
         }
 
@@ -1590,6 +1592,11 @@ impl SearchEngine {
             self.tt_prefetch(board.position_hash());
             let score = -self.quiescence(board, -beta, -alpha, ply + 1);
             self.unmake(board, mv, undo);
+
+            // An interrupted child returned 0, not a score: neither use nor store it.
+            if self.aborted() {
+                return 0;
+            }
 
             if score >= beta {
                 self.tt_store_qs(hash, beta, EntryType::LowerBound, tt_eval);
@@ -1943,6 +1950,13 @@ impl SearchEngine {
         self.time_manager.should_stop_now()
     }
 
+    /// True once quiescence has given up: the node limit is spent, or its periodic check saw
+    /// a stop (which it makes sticky). No clock read, so it is cheap enough for every capture.
+    #[inline]
+    fn aborted(&self) -> bool {
+        self.time_manager.is_stopped() || self.time_manager.limit_reached()
+    }
+
     /// Get the hash move from the transposition table.
     fn get_hash_move(&self, board: &Board) -> Option<Move> {
         self.tt_probe(board.position_hash(), board)
@@ -2236,6 +2250,27 @@ mod tests {
         assert!(
             score >= queened,
             "promotion scored {score}, the queen position is worth {queened}"
+        );
+    }
+
+    #[test]
+    fn interrupted_quiescence_stores_no_score() {
+        // White is in check, so quiescence searches the evasions. With one node left, every
+        // evasion hits the node limit and returns 0 unsearched; that 0 must not become the
+        // position's score in the TT.
+        let mut board = Board::from_fen("k3r3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let mut engine = SearchEngine::new();
+        engine.nnue.reset(&board);
+        engine.time_manager = TimeManager::new(&SearchLimits::infinite().with_nodes(1));
+        engine.time_manager.start();
+
+        engine.quiescence(&mut board, -INFINITY, INFINITY, 1);
+
+        let entry = engine.tt_probe(board.position_hash(), &board);
+        assert!(
+            entry.is_none(),
+            "interrupted quiescence stored {:?}",
+            entry.map(|e| (e.entry_type, e.score))
         );
     }
 
