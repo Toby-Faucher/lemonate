@@ -1,0 +1,65 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index a5df7c0..017fdf1 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1285,6 +1285,13 @@ impl SearchEngine {
+             let gives_check =
+                 (futility_prunable || lmp_prunable || lmr_applies).then(|| board.gives_check(&mv));
+             if futility_prunable && gives_check == Some(false) {
++                // The pruning assumes this move scores at most `static_eval + margin`, not
++                // that it scores nothing: fold that bound into the node's (fail-soft) best
++                // score. Without it a node whose quiets were all pruned would return, store in
++                // the TT and teach the correction history an upper bound below what the
++                // pruning itself vouches for. The bound is <= alpha, so the node still fails
++                // low. LMP and SEE pruning assume no score bound, so they fold nothing.
++                best_score = best_score.max(static_eval + self.futility_margin(lmr_depth));
+                 continue;
+             }
+ 
+@@ -2401,6 +2408,46 @@ mod tests {
+         assert_eq!(run(), run());
+     }
+ 
++    #[test]
++    fn futility_pruned_quiets_fold_their_bound_into_the_upper_bound() {
++        // The start position has no captures and no checks, for either side two plies deep.
++        // In a depth-2 null-window node far above the eval (too shallow for IIR, null move or
++        // ProbCut; reverse futility needs the eval above beta), the first move is searched and
++        // every later move, all quiet, is futility-pruned. The first move's reply node fails
++        // high by reverse futility and returns its fail-soft score, about the eval plus that
++        // margin: well below `static_eval + futility_margin(2)`. The pruning vouches only that
++        // each pruned move scores at most `static_eval + futility_margin(2)` (the second move
++        // is not reduced), so the node's upper bound, returned and stored in the TT, must not
++        // be lower than that.
++        let board = Board::starting_position();
++        let mut engine = SearchEngine::new();
++        engine.time_manager = TimeManager::new(&SearchLimits::depth(2));
++        engine.time_manager.start();
++        engine.nnue.reset(&board);
++        let raw = engine.static_eval(&board);
++        let eval = engine.corrected_eval(&board, raw);
++        let bound = eval + engine.futility_margin(2);
++        let alpha = bound + 50;
++
++        let mut b = board.clone();
++        let score = engine.negamax(&mut b, 2, alpha, alpha + 1, 0, None);
++
++        assert!(score <= alpha, "the node must still fail low, got {score}");
++        assert!(
++            score >= bound,
++            "returned {score}, below the pruning bound {bound}"
++        );
++        let entry = engine
++            .tt_probe(board.position_hash(), &board)
++            .expect("the node is stored");
++        assert_eq!(entry.entry_type, EntryType::UpperBound);
++        assert!(
++            entry.score >= bound,
++            "stored upper bound {} is below the pruning bound {bound}",
++            entry.score
++        );
++    }
++
+     #[test]
+     fn excluded_move_is_never_searched_or_stored() {
+         let board = Board::starting_position();
