@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use crate::board::Move;
 
 use super::SearchResult;
+use super::params::tp;
 
 /// Which side of an aspiration window a root search failed on (UCI `score ... lowerbound` /
 /// `upperbound`).
@@ -371,6 +372,15 @@ impl Default for SearchLimits {
     fn default() -> Self {
         Self::infinite()
     }
+}
+
+/// How the root score moved since the previous move of this game (main thread only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameTrend {
+    /// This iteration's root score minus the score the previous move ended with.
+    pub change: i32,
+    /// Consecutive earlier moves whose score stayed within `CALM_CP` of the one before.
+    pub calm_moves: u32,
 }
 
 /// Manages time allocation and search termination.
@@ -780,13 +790,35 @@ impl TimeManager {
         self.soft_limit = Duration::from_millis(new_soft_ms.max(MIN_TIME_MS));
     }
 
+    /// Multiplier for the soft limit from the root score's change since the previous move of
+    /// this game: more time after a big swing (another follows more often than not), a little
+    /// less once the score has been calm for a few moves. 1.0 with no previous score.
+    fn swing_scale(game: Option<GameTrend>) -> f64 {
+        let Some(game) = game else {
+            return 1.0;
+        };
+        let change = game.change.abs();
+        if change >= tp!(SWING_CP) {
+            tp!(SWING_SCALE_PCT) as f64 / 100.0
+        } else if change < tp!(CALM_CP) && game.calm_moves + 1 >= tp!(CALM_MOVES).max(1) as u32 {
+            tp!(CALM_SCALE_PCT) as f64 / 100.0
+        } else {
+            1.0
+        }
+    }
+
     /// Multiplier for the soft limit from the last iteration's behaviour.
     ///
     /// `stable_iters` counts consecutive iterations (including the last) with the same
     /// best move; `changed` is true when the last iteration switched best move;
     /// `score_drop` is previous score minus current score in centipawns.
-    fn dynamic_scale(stable_iters: u32, changed: bool, score_drop: i32) -> f64 {
-        let mut scale = 1.0;
+    fn dynamic_scale(
+        stable_iters: u32,
+        changed: bool,
+        score_drop: i32,
+        game: Option<GameTrend>,
+    ) -> f64 {
+        let mut scale = Self::swing_scale(game);
         if changed {
             scale *= CHANGED_SCALE;
         } else if stable_iters >= STABLE_ITERATIONS {
@@ -802,12 +834,18 @@ impl TimeManager {
     ///
     /// Always derived from the base soft limit and never above the hard limit, so
     /// repeated calls do not compound.
-    pub fn adjust_after_iteration(&mut self, stable_iters: u32, changed: bool, score_drop: i32) {
+    pub fn adjust_after_iteration(
+        &mut self,
+        stable_iters: u32,
+        changed: bool,
+        score_drop: i32,
+        game: Option<GameTrend>,
+    ) {
         if !self.dynamic_soft {
             return;
         }
 
-        let scale = Self::dynamic_scale(stable_iters, changed, score_drop);
+        let scale = Self::dynamic_scale(stable_iters, changed, score_drop, game);
         let scaled = self.base_soft_limit.mul_f64(scale);
         self.soft_limit = scaled
             .min(self.hard_limit)
@@ -1227,19 +1265,19 @@ mod tests {
         let base_soft = base.soft_limit();
 
         let mut stable = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        stable.adjust_after_iteration(4, false, 0);
+        stable.adjust_after_iteration(4, false, 0, None);
         assert!(stable.soft_limit() < base_soft);
 
         let mut few = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        few.adjust_after_iteration(3, false, 0);
+        few.adjust_after_iteration(3, false, 0, None);
         assert_eq!(few.soft_limit(), base_soft);
 
         let mut changed = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        changed.adjust_after_iteration(1, true, 0);
+        changed.adjust_after_iteration(1, true, 0, None);
         assert!(changed.soft_limit() > base_soft);
 
         let mut dropped = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        dropped.adjust_after_iteration(2, false, SCORE_DROP_CP);
+        dropped.adjust_after_iteration(2, false, SCORE_DROP_CP, None);
         assert!(dropped.soft_limit() > base_soft);
     }
 
@@ -1248,13 +1286,13 @@ mod tests {
         let mut tm = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
         let base_soft = tm.soft_limit();
         tm.hard_limit = base_soft + Duration::from_millis(1);
-        tm.adjust_after_iteration(1, true, 100);
+        tm.adjust_after_iteration(1, true, 100, None);
         assert_eq!(tm.soft_limit(), tm.hard_limit());
 
         let mut tm = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        tm.adjust_after_iteration(1, true, 0);
+        tm.adjust_after_iteration(1, true, 0, None);
         let once = tm.soft_limit();
-        tm.adjust_after_iteration(1, true, 0);
+        tm.adjust_after_iteration(1, true, 0, None);
         assert_eq!(tm.soft_limit(), once);
     }
 
@@ -1268,11 +1306,71 @@ mod tests {
         ] {
             let mut tm = TimeManager::new(&limits);
             let soft = tm.soft_limit();
-            tm.adjust_after_iteration(1, true, 100);
+            tm.adjust_after_iteration(1, true, 100, None);
             assert_eq!(tm.soft_limit(), soft);
-            tm.adjust_after_iteration(10, false, 0);
+            tm.adjust_after_iteration(10, false, 0, None);
+            assert_eq!(tm.soft_limit(), soft);
+            let swing = GameTrend {
+                change: -300,
+                calm_moves: 0,
+            };
+            tm.adjust_after_iteration(2, false, 0, Some(swing));
             assert_eq!(tm.soft_limit(), soft);
         }
+    }
+
+    fn trend(change: i32, calm_moves: u32) -> Option<GameTrend> {
+        Some(GameTrend { change, calm_moves })
+    }
+
+    #[test]
+    fn no_previous_score_means_no_swing_scaling() {
+        assert_eq!(TimeManager::swing_scale(None), 1.0);
+        let soft = |game| {
+            let mut tm = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
+            tm.adjust_after_iteration(2, false, 0, game);
+            tm.soft_limit()
+        };
+        assert_eq!(
+            soft(None),
+            TimeManager::new(&SearchLimits::game_clock(60_000, 0, None)).soft_limit()
+        );
+    }
+
+    #[test]
+    fn swing_scale_grows_on_a_big_swing_either_way_and_shrinks_when_calm() {
+        let swing = tp!(SWING_CP);
+        let up = tp!(SWING_SCALE_PCT) as f64 / 100.0;
+        let down = tp!(CALM_SCALE_PCT) as f64 / 100.0;
+        assert_eq!(TimeManager::swing_scale(trend(swing, 0)), up);
+        assert_eq!(TimeManager::swing_scale(trend(-swing, 0)), up);
+        assert_eq!(TimeManager::swing_scale(trend(swing - 1, 0)), 1.0);
+        // Calm needs a small change now and enough calm moves before it.
+        let moves = tp!(CALM_MOVES) as u32;
+        assert_eq!(TimeManager::swing_scale(trend(0, moves - 1)), down);
+        assert_eq!(
+            TimeManager::swing_scale(trend(0, 0)),
+            if moves <= 1 { down } else { 1.0 }
+        );
+        assert_eq!(TimeManager::swing_scale(trend(tp!(CALM_CP), moves)), 1.0);
+        assert!(up > 1.0 && down < 1.0);
+    }
+
+    #[test]
+    fn swing_scaling_is_derived_from_base_and_capped_by_the_hard_limit() {
+        let mut tm = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
+        let base_soft = tm.soft_limit();
+        tm.adjust_after_iteration(2, false, 0, trend(200, 0));
+        let once = tm.soft_limit();
+        assert!(once > base_soft);
+        tm.adjust_after_iteration(2, false, 0, trend(200, 0));
+        assert_eq!(tm.soft_limit(), once);
+        tm.adjust_after_iteration(2, false, 0, trend(0, 10));
+        assert!(tm.soft_limit() < base_soft);
+
+        tm.hard_limit = base_soft + Duration::from_millis(1);
+        tm.adjust_after_iteration(2, false, 0, trend(200, 0));
+        assert_eq!(tm.soft_limit(), tm.hard_limit());
     }
 
     #[test]

@@ -45,8 +45,8 @@ pub use move_ordering::{
 };
 pub use smp::{MAX_THREADS, parallel_search};
 pub use time_manager::{
-    InfoEvent, InfoSink, Ponder, SHARED_NODE_BATCH, ScoreBound, SearchLimits, TimeControl,
-    TimeManager,
+    GameTrend, InfoEvent, InfoSink, Ponder, SHARED_NODE_BATCH, ScoreBound, SearchLimits,
+    TimeControl, TimeManager,
 };
 pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTable};
 
@@ -311,6 +311,11 @@ pub struct SearchEngine {
     double_exts: [u8; PV_SIZE + 2],
     /// MultiPV lines of the last finished iteration.
     prev_lines: Vec<PvLine>,
+    /// Root score the previous search of this game ended with (`None` at the start of a game,
+    /// or after a mate score), for scaling the next move's time.
+    prev_move_score: Option<i32>,
+    /// Consecutive recent moves whose score stayed within `CALM_CP` of the move before.
+    calm_moves: u32,
 }
 
 impl SearchEngine {
@@ -340,6 +345,8 @@ impl SearchEngine {
             multipv: 1,
             double_exts: [0; PV_SIZE + 2],
             prev_lines: Vec::new(),
+            prev_move_score: None,
+            calm_moves: 0,
         }
     }
 
@@ -364,6 +371,8 @@ impl SearchEngine {
         self.correction.clear();
         self.stats.reset();
         self.pv_len = [0; PV_SIZE];
+        self.prev_move_score = None;
+        self.calm_moves = 0;
         for buf in &mut self.move_buffers {
             buf.clear();
         }
@@ -601,8 +610,18 @@ impl SearchEngine {
                 } else {
                     result.score - score
                 };
+                // The previous move's score is this engine's own (the main thread's; SMP
+                // helpers are fresh engines with none).
+                let game = self.prev_move_score.map(|prev| GameTrend {
+                    change: if is_mate_score(score) {
+                        0
+                    } else {
+                        score - prev
+                    },
+                    calm_moves: self.calm_moves,
+                });
                 self.time_manager
-                    .adjust_after_iteration(stable_iters, changed, drop);
+                    .adjust_after_iteration(stable_iters, changed, drop, game);
             } else {
                 stable_iters = 1;
             }
@@ -627,6 +646,8 @@ impl SearchEngine {
                 sink.emit(&result);
             }
         }
+
+        self.note_move_score(&result);
 
         // The stats were copied when the last iteration finished. Report every node searched,
         // including an iteration cut off by time or `stop`, so the final UCI line shows the
@@ -659,6 +680,20 @@ impl SearchEngine {
         }
 
         result
+    }
+
+    /// Remember the finished search's score for the next move's time scaling.
+    fn note_move_score(&mut self, result: &SearchResult) {
+        if result.depth == 0 || result.best_move.is_none() || is_mate_score(result.score) {
+            self.prev_move_score = None;
+            self.calm_moves = 0;
+            return;
+        }
+        self.calm_moves = match self.prev_move_score {
+            Some(prev) if (result.score - prev).abs() < tp!(CALM_CP) => self.calm_moves + 1,
+            _ => 0,
+        };
+        self.prev_move_score = Some(result.score);
     }
 
     /// MultiPV: after the normal search of `depth` found `best` (line 1), search the root again

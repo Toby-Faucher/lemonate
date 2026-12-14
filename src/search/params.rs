@@ -99,6 +99,16 @@ tunables! {
     HISTORY_MALUS_MUL = 31, 8, 96, 3.0;
     /// Quiescence delta pruning: slack added to the captured piece's value.
     QS_DELTA_MARGIN = 230, 50, 400, 12.0;
+    /// Time: a root score this far (centipawns) from the previous move's score is a swing.
+    SWING_CP = 50, 20, 150, 5.0;
+    /// Time: soft-limit multiplier after a swing, in percent.
+    SWING_SCALE_PCT = 130, 100, 200, 5.0;
+    /// Time: a root score within this many centipawns of the previous move's score is calm.
+    CALM_CP = 15, 5, 40, 3.0;
+    /// Time: consecutive calm moves (this one included) before the soft limit shrinks.
+    CALM_MOVES = 3, 1, 8, 0.5;
+    /// Time: soft-limit multiplier once the score has been calm, in percent.
+    CALM_SCALE_PCT = 90, 60, 100, 3.0;
 }
 
 /// Read a tunable: the const in a normal build, the live UCI value in a tune build.
