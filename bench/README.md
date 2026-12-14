@@ -216,6 +216,11 @@ x86-64-v3 flags), the pinned fastchess is built static with nix (`--arg static t
 its own; speed-sensitive changes still belong on bawn. The book is its first 20000 lines, no PGN is kept on the host
 (its disk is shared with VMs), and the local match directory mirrors the remote job, so `status`, `wait`, `queue`,
 `cancel` and `record` work as for bawn (`sprt.json` gets `"machine": "proxmox"`). `pause`/`resume` are bawn only.
+
+**PGO builds.** `LEMONATE_PGO=1 bench/sprt.py start ...` builds both engines with `scripts/pgo-build.sh` (profile-guided,
+see `docs/development.md`) instead of a plain `cargo build --release`, for the bawn and the batch (musl) runners. Both
+sides are always built the same way, and the binaries are cached under their own `-pgo` names. The default is plain.
+A PGO binary's speed is judged on bawn's E-cores against a plain build of the same commit, not by an SPRT.
 Check the host first (`batch-pool status proxmox`, `pvesm status`, vesper `/health`) and stop a run with `cancel`.
 
 **chess-test: cutechess, trinomial.** `--runner chess-test` sends the match to the container the

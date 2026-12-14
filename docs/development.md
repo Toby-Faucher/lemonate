@@ -45,7 +45,31 @@ On ARM (for example a Raspberry Pi 5) leave out the x86 flags, which do not exis
 code beyond x86 shortcuts that fall back to portable code. The perft tests were run for `aarch64`
 under emulation and pass.
 
-The toolchain is pinned in `rust-toolchain.toml`; `rust-version` in `Cargo.toml` is the oldest
+### Profile-guided build (PGO)
+
+```bash
+nix build --no-link --print-out-paths nixpkgs#llvmPackages_21.llvm   # once: llvm-profdata of rustc 1.95's LLVM
+LLVM_PROFDATA=<that path>/bin/llvm-profdata \
+RUSTFLAGS="-C target-cpu=native -C target-feature=+bmi2,+popcnt" scripts/pgo-build.sh
+# -> target/release/lemonate-pgo   (--out FILE, --target x86_64-unknown-linux-musl, --help for the rest)
+```
+
+`scripts/pgo-build.sh` builds an instrumented engine, runs a fixed single-threaded workload on it (`bench 12` and
+four 100-ply self-play games with every move searched to depth 11), merges the profile and builds the final binary
+with it, like Stockfish's `make profile-build`. It needs no network: only cargo, rustc and an `llvm-profdata` whose
+LLVM major version equals rustc's (`rustc -vV`; with rustup, `rustup component add llvm-tools` provides it and the
+script finds it). A mismatched tool is refused. Fixed depths and one thread make the profile, and so the binary,
+reproducible. It takes under a minute here.
+
+PGO changes only how the compiler lays out and inlines the code: `bench` must print the same node count as a plain
+release build (the script checks the PGO binary against the instrumented one and fails on a difference; compare with
+a plain build too before relying on it). Whether it is faster on a given CPU is a speed question for `bench/bench.py`
+on bawn (PGO binary against plain, same rustflags); until that gate passes, the default builds stay plain.
+CI keeps plain builds and only parses the script and runs `bench/test_pgo.py`, which runs it against fake tools.
+
+`LEMONATE_PGO=1` makes `bench/sprt.py` (bawn builds, and the musl builds of `--runner batch`) build both engines of
+a match with the script instead of `cargo build --release`; unset or `0` is the plain build and leaves every cache key
+as it was. Set `LLVM_PROFDATA` too when rustup's `llvm-tools` is not installed.
 compiler the engine is checked on.
 
 ## Tests

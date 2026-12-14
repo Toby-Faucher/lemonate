@@ -67,7 +67,7 @@ UCI text  ->  uci/            parse commands, run the search on a worker thread
 **Try it** (build once, then talk to the engine):
 
 ```bash
-cargo build --release
+cargo build --release   # a profile-guided build: scripts/pgo-build.sh, see docs/development.md
 ( echo uci; echo isready; echo "position startpos moves e2e4"; echo "go depth 8"; sleep 4 ) \
   | ./target/release/lemonate
 ```

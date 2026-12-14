@@ -28,6 +28,25 @@ BATCH_POOL = Path(os.environ.get("BATCH_POOL") or Path.home() / "code" / "lab" /
 TARGET = "x86_64-unknown-linux-musl"
 BOOK_LINES = 20000  # about 1.3 MB; fastchess draws openings from it in random order
 REMOTE_HOME = "/home/batch"
+PGO_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "pgo-build.sh"
+
+
+def pgo_enabled(env=None):
+    """LEMONATE_PGO=1 builds the engines with scripts/pgo-build.sh (profile-guided) instead of a plain cargo build.
+    Off by default: a PGO binary is a different executable, so a match plays PGO against PGO (both sides are built
+    the same way) and its speed is judged against a plain build on bawn separately."""
+    return (os.environ if env is None else env).get("LEMONATE_PGO", "") not in ("", "0")
+
+
+def build_cmd(src, built, work, target=None, jobs=4):
+    """The command that builds the engine of `src` and leaves it at `built`: plain `cargo build --release` into
+    `work` (a cargo target dir), or, with LEMONATE_PGO, scripts/pgo-build.sh run from this checkout of the repo
+    (so old commits, which lack the script, can be built too). `target` is a cargo --target triple."""
+    if pgo_enabled():
+        cmd = ["bash", str(PGO_SCRIPT), "--src", str(src), "--out", str(built), "--work", f"{work}-pgo", "--jobs", str(jobs)]
+        return cmd + (["--target", target] if target else [])
+    cmd = ["cargo", "build", "--release", "--bin", "lemonate", "-j", str(jobs)]
+    return cmd + (["--target", target] if target else []) + ["--target-dir", str(work)]
 
 
 def run(*cmd, **kw):
@@ -65,10 +84,12 @@ def content_name(path, prefix, suffix=""):
 def build_static(commit, rust_env, checkout, work, rustflags):
     """Static musl release build of `commit`, cached per commit and flags under work/bin-musl. Returns the path."""
     env, rustc = rust_env()
-    tag = hashlib.sha256(f"{rustc}\n{rustflags}\n{TARGET}".encode()).hexdigest()[:8]
+    pgo = pgo_enabled()
+    key = f"{rustc}\n{rustflags}\n{TARGET}" + ("\npgo" if pgo else "")  # default keys (and cached binaries) unchanged
+    tag = hashlib.sha256(key.encode()).hexdigest()[:8]
     out_dir = Path(work) / "bin-musl"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"lemonate-{commit[:12]}-{tag}-musl"
+    out = out_dir / f"lemonate-{commit[:12]}-{tag}{'-pgo' if pgo else ''}-musl"
     if out.exists():
         return out
     with build_lock(work, "musl"):
@@ -85,8 +106,7 @@ def _build_static(commit, env, checkout, work, rustflags, out):
     with open(log, "wb") as lf:
         built = target / TARGET / "release" / "lemonate"
         built.unlink(missing_ok=True)
-        r = subprocess.run(["nice", "-n", "10", "cargo", "build", "--release", "--bin", "lemonate", "-j", "4",
-                            "--target", TARGET, "--target-dir", str(target)],
+        r = subprocess.run(["nice", "-n", "10", *build_cmd(src, built, target, TARGET)],
                            cwd=src, env=env, stdout=lf, stderr=subprocess.STDOUT)
     shutil.rmtree(src, ignore_errors=True)
     if r.returncode or not built.exists():

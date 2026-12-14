@@ -129,10 +129,12 @@ def build_native(commit):
     """Release build of `commit` with the local cargo, for the bawn runner. Binaries are cached per
     commit and toolchain, so both sides of a match always come from the same compiler."""
     env, rustc = rust_env()
-    tag = hashlib.sha256(f"{rustc}\n{RUSTFLAGS}".encode()).hexdigest()[:8]
+    pgo = batch.pgo_enabled()
+    key = f"{rustc}\n{RUSTFLAGS}" + ("\npgo" if pgo else "")  # default keys (and cached binaries) unchanged
+    tag = hashlib.sha256(key.encode()).hexdigest()[:8]
     out_dir = WORK / "bin-native"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"lemonate-{commit[:12]}-{tag}"
+    out = out_dir / f"lemonate-{commit[:12]}-{tag}{'-pgo' if pgo else ''}"
     if out.exists():
         return out
     # One build at a time per worktree: they share target-native, and a second start would clean or
@@ -153,8 +155,8 @@ def _build_native(commit, env, out):
                        cwd=src, env=env, stdout=lf, stderr=subprocess.STDOUT)
         built = target / "release" / "lemonate"
         built.unlink(missing_ok=True)
-        r = subprocess.run(["nice", "-n", "10", "cargo", "build", "--release", "--bin", "lemonate", "-j", "8",
-                            "--target-dir", str(target)], cwd=src, env=env, stdout=lf, stderr=subprocess.STDOUT)
+        r = subprocess.run(["nice", "-n", "10", *batch.build_cmd(src, built, target, jobs=8)],
+                           cwd=src, env=env, stdout=lf, stderr=subprocess.STDOUT)
     subprocess.run(["rm", "-rf", str(src)])
     if r.returncode or not built.exists():
         sys.exit(f"build of {commit[:12]} failed, see {log}")
