@@ -168,8 +168,10 @@ pub const SCHEME_MATERIAL: u8 = 1;
 const V1_HIDDEN: usize = 256;
 /// i16 words in a v1 file: `INPUTS * h + h + 2h + 1` at `h = V1_HIDDEN`.
 const V1_WORDS: usize = INPUTS * V1_HIDDEN + 3 * V1_HIDDEN + 1;
-/// Largest output weight magnitude a net may hold: `QA * w` must fit i16, and a half's
-/// dot product of `HIDDEN` terms must fit i32. The trainer's clip gives at most 127.
+/// Largest output weight magnitude a net may hold: `QA * w` must fit i16. The trainer's clip gives
+/// at most 127. A half's dot product must also fit i32: that depends on the whole row, not one
+/// weight (at `HIDDEN` = 256 the weight bound alone guaranteed it, at 384 it does not), so the
+/// loader checks each half-row's sum of magnitudes too, see [`NetError::OutputRowRange`].
 pub const MAX_OUTPUT_WEIGHT: i16 = 127;
 
 /// The 32-byte header of a net file, little-endian:
@@ -219,6 +221,13 @@ pub enum NetError {
     BadBuckets,
     /// An output weight outside +-MAX_OUTPUT_WEIGHT: its product with an accumulator would wrap i16.
     OutputWeightRange(i16),
+    /// Output layer `bucket`'s half (0 = `us`, 1 = `them`) could sum past i32: its worst-case dot
+    /// product, `QA * QA * sum(|w|)` (every neuron at QA), is `bound`.
+    OutputRowRange {
+        bucket: usize,
+        half: usize,
+        bound: i64,
+    },
     /// Some position the piece limits allow would sum a hidden neuron past i16, where the
     /// accumulators silently wrap: the worst-case sum of `neuron` (feature bias plus weights).
     AccumulatorRange { neuron: usize, sum: i32 },
@@ -240,6 +249,14 @@ impl std::fmt::Display for NetError {
             NetError::OutputWeightRange(w) => {
                 write!(f, "output weight {w} is outside +-{MAX_OUTPUT_WEIGHT}")
             }
+            NetError::OutputRowRange {
+                bucket,
+                half,
+                bound,
+            } => write!(
+                f,
+                "output layer {bucket} half {half} can sum to {bound}, past the i32 range of the output dot product"
+            ),
             NetError::AccumulatorRange { neuron, sum } => write!(
                 f,
                 "hidden neuron {neuron} can sum to {sum}, outside the i16 range of the accumulators \
@@ -439,6 +456,22 @@ impl Network {
         {
             return Err(NetError::OutputWeightRange(w));
         }
+        // The kernels sum each half's `(c * w) as i16 * c` terms in i32, exact while the sum of the
+        // magnitudes (every neuron at QA) fits: the bound that holds for any `HIDDEN`.
+        for (bucket, row) in net.output_weights[..buckets].iter().enumerate() {
+            for (half, ws) in row.as_chunks::<HIDDEN>().0.iter().enumerate() {
+                let bound = i64::from(QA)
+                    * i64::from(QA)
+                    * ws.iter().map(|w| i64::from(w.unsigned_abs())).sum::<i64>();
+                if bound > i64::from(i32::MAX) {
+                    return Err(NetError::OutputRowRange {
+                        bucket,
+                        half,
+                        bound,
+                    });
+                }
+            }
+        }
         net.output_bias[..buckets]
             .iter_mut()
             .for_each(|w| *w = next());
@@ -547,7 +580,7 @@ impl Network {
     /// Output in centipawns for the side whose accumulator is `us`, from output layer `bucket`.
     pub fn output(&self, us: &[i16; HIDDEN], them: &[i16; HIDDEN], bucket: usize) -> i32 {
         let (a, b) = simd::screlu_pair(self.simd, us, them, &self.output_weights[bucket]);
-        // Each half fits i32 (|w| <= MAX_OUTPUT_WEIGHT), their sum and the scaling may not: i64.
+        // Each half fits i32 (the loader's row bound), their sum and the scaling may not: i64.
         let sum = i64::from(a) + i64::from(b);
         let cp = (sum / i64::from(QA) + i64::from(self.output_bias[bucket])) * i64::from(SCALE)
             / i64::from(QA * QB);
@@ -1110,6 +1143,13 @@ mod tests {
         out
     }
 
+    /// The largest weight magnitude every weight of a row may have so that the row loads: at most
+    /// `MAX_OUTPUT_WEIGHT`, and `HIDDEN * QA * QA * w` within i32 (86 at 384 neurons, 127 at 256).
+    fn max_uniform_output_weight() -> i16 {
+        let by_row = i64::from(i32::MAX) / (HIDDEN as i64 * i64::from(QA) * i64::from(QA));
+        by_row.min(i64::from(MAX_OUTPUT_WEIGHT)) as i16
+    }
+
     #[test]
     fn every_kernel_matches_scalar_on_random_rows() {
         let simds = kernels();
@@ -1122,18 +1162,16 @@ mod tests {
                 &refs[1..1 + n_add],
                 &refs[1 + MAX_ROWS..1 + MAX_ROWS + n_sub],
             );
-            // Output layer inputs: any accumulator, weights within the net's bound; every few
+            // Output layer inputs: any accumulator, weights within the loader's bounds (each at most
+            // `wmax`, so a half's worst-case dot product fits i32 whatever `HIDDEN` is); every few
             // rounds the extremes, where each half's sum is largest.
+            let wmax = max_uniform_output_weight();
             let (us, them) = (rng.row(), rng.row());
             let mut w: [i16; 2 * HIDDEN] =
-                std::array::from_fn(|_| rng.below(255) as i16 - MAX_OUTPUT_WEIGHT);
+                std::array::from_fn(|_| rng.below(2 * wmax as usize + 1) as i16 - wmax);
             let (us, them) = match round % 3 {
                 0 => {
-                    w.fill(if round % 2 == 0 {
-                        MAX_OUTPUT_WEIGHT
-                    } else {
-                        -MAX_OUTPUT_WEIGHT
-                    });
+                    w.fill(if round % 2 == 0 { wmax } else { -wmax });
                     ([QA as i16; HIDDEN], [i16::MAX; HIDDEN])
                 }
                 _ => (us, them),
@@ -1750,6 +1788,51 @@ mod tests {
             err(&patched(&v2, at, &(-200i16).to_le_bytes())),
             NetError::OutputWeightRange(-200)
         );
+    }
+
+    /// A half-row whose worst-case dot product (every neuron at QA) passes i32 is rejected, one
+    /// that reaches the limit loads: the kernels sum in i32 and must never wrap, at any `HIDDEN`.
+    #[test]
+    fn output_rows_that_could_overflow_the_dot_product_are_rejected() {
+        let limit = i64::from(i32::MAX) / (i64::from(QA) * i64::from(QA));
+        let rows = |fill: &dyn Fn(usize, usize) -> i16| -> Vec<u8> {
+            let mut v = NetHeader::current().to_bytes().to_vec();
+            v.extend(std::iter::repeat_n(0u8, 2 * (INPUTS * HIDDEN + HIDDEN)));
+            for bucket in 0..BUCKETS {
+                for k in 0..2 * HIDDEN {
+                    v.extend(fill(bucket, k).to_le_bytes());
+                }
+            }
+            v.extend(std::iter::repeat_n(0u8, 2 * BUCKETS));
+            v
+        };
+        // Weights summing in magnitude to exactly `limit` in half 0 of bucket 3: loads.
+        let spread = |total: i64| {
+            move |bucket: usize, k: usize| -> i16 {
+                if bucket != 3 || k >= HIDDEN {
+                    return 0;
+                }
+                let (each, extra) = (total / HIDDEN as i64, total % HIDDEN as i64);
+                let w = each + i64::from((k as i64) < extra);
+                w.min(i64::from(MAX_OUTPUT_WEIGHT)) as i16
+            }
+        };
+        // 127 * HIDDEN is the most a half can reach; above the limit only when HIDDEN is wide enough.
+        let reachable = i64::from(MAX_OUTPUT_WEIGHT) * HIDDEN as i64;
+        if reachable > limit {
+            Network::from_bytes(&rows(&spread(limit))).unwrap();
+            assert_eq!(
+                err(&rows(&spread(limit + 1))),
+                NetError::OutputRowRange {
+                    bucket: 3,
+                    half: 0,
+                    bound: (limit + 1) * i64::from(QA) * i64::from(QA)
+                }
+            );
+        } else {
+            // At 256 neurons no row can pass the limit: the weight bound is enough.
+            Network::from_bytes(&rows(&spread(reachable))).unwrap();
+        }
     }
 
     /// Header size arithmetic cannot overflow, even for the largest dimensions a header can say

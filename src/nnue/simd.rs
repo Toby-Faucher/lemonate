@@ -118,7 +118,7 @@ fn accumulate_scalar(acc: &mut Row, adds: &[&Row], subs: &[&Row]) {
 
 /// The two halves of the output layer before scaling: `sum(clamp(x, 0, QA)^2 * w)` for `us`
 /// with the first `HIDDEN` weights and for `them` with the rest, each computed as
-/// `(c * w) as i16 * c` (exact: |w| <= 127) and summed in i32 (exact: the net's weight bound).
+/// `(c * w) as i16 * c` (exact: |w| <= 127) and summed in i32 (exact: the loader's row bound).
 #[inline]
 pub fn screlu_pair(simd: Simd, us: &Row, them: &Row, w: &[i16; 2 * HIDDEN]) -> (i32, i32) {
     match simd {
