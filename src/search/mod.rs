@@ -1849,7 +1849,7 @@ impl SearchEngine {
         let key = PieceTo::of(mv);
         let mut stat = self.history.get(mv.piece.color, mv);
         for prev in self.continuation_context(ply).into_iter().flatten() {
-            stat += self.continuation.row(prev)[key.index()];
+            stat += self.continuation.row(prev)[key.index()] as i32;
         }
         stat
     }
