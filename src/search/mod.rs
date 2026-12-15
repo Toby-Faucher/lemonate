@@ -1166,7 +1166,7 @@ impl SearchEngine {
                 }
                 true
             }
-            && let Some(score) = self.probcut(board, depth, beta, ply, static_eval)
+            && let Some(score) = self.probcut(board, depth, beta, ply, static_eval, raw_eval)
         {
             return score;
         }
@@ -1743,6 +1743,8 @@ impl SearchEngine {
     }
 
     /// ProbCut: try the captures with a reduced null-window search at `beta + margin`.
+    /// `static_eval` is the corrected eval the filter uses; `raw_eval`, the net's, is the one
+    /// stored with the TT entry (as everywhere: the next visit corrects it).
     fn probcut(
         &mut self,
         board: &mut Board,
@@ -1750,6 +1752,7 @@ impl SearchEngine {
         beta: i32,
         ply: u8,
         static_eval: i32,
+        raw_eval: i32,
     ) -> Option<i32> {
         let pc_beta = beta + tp!(PROBCUT_MARGIN);
         // A capture can only reach `pc_beta` if what it wins (by SEE) covers the gap from the
@@ -1783,7 +1786,7 @@ impl SearchEngine {
                     (pc_depth + 1) as u8,
                     EntryType::LowerBound,
                     Some(mv),
-                    Some(static_eval),
+                    Some(raw_eval),
                 );
                 return Some(score);
             }
@@ -3154,5 +3157,31 @@ mod tests {
                 .all(|(r, t)| r >= t && r < depth)
         );
         assert!(reductions(&bad).into_iter().any(|(r, t)| r > t));
+    }
+
+    #[test]
+    fn probcut_stores_the_raw_eval() {
+        // White wins the queen on c5, far above beta. With a correction learned for this pawn structure the
+        // corrected eval differs from the net's; the TT must keep the net's (raw) eval, which
+        // the next visit corrects, not the corrected one, which it would correct twice.
+        let mut board = Board::from_fen("4k3/p7/8/2q5/4N3/8/P7/4K3 w - - 0 1").unwrap();
+        let mut engine = SearchEngine::new();
+        engine.nnue.reset(&board);
+        engine.time_manager = TimeManager::new(&SearchLimits::infinite());
+        engine.time_manager.start();
+        let raw = engine.static_eval(&board);
+        for _ in 0..64 {
+            engine.correction.update(&board, 16, raw - 150, raw);
+        }
+        let corrected = engine.corrected_eval(&board, raw);
+        assert_ne!(corrected, raw, "no correction learned");
+        engine.move_buffers.resize_with(1, Vec::new);
+        engine.generate_moves(&mut board, 0);
+
+        let cut = engine.probcut(&mut board, PROBCUT_MIN_DEPTH, corrected, 0, corrected, raw);
+
+        assert!(cut.is_some(), "winning the queen should cut");
+        let entry = engine.tt_probe(board.position_hash(), &board).unwrap();
+        assert_eq!(entry.static_eval(), Some(raw));
     }
 }
