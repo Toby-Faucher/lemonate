@@ -189,7 +189,10 @@ impl MoveOrderer {
 
             // Quiet moves use history heuristic.
             let key = PieceTo::of(&mv);
-            let cont: i32 = continuations.iter().map(|row| row[key.index()]).sum();
+            let cont: i32 = continuations
+                .iter()
+                .map(|row| row[key.index()] as i32)
+                .sum();
             sm.score = scores::QUIET_BASE + history.get(color, &mv) + cont;
         }
     }

@@ -21,6 +21,17 @@ fn gravity(value: &mut i32, bonus: i32) {
     *value = (*value).clamp(-MAX_HISTORY_SCORE, MAX_HISTORY_SCORE);
 }
 
+/// [`gravity`] on an `i16` slot: computed in `i32` exactly as for an `i32` slot, then stored
+/// back, which is lossless because the result is clamped to +-`MAX_HISTORY_SCORE`.
+#[inline]
+fn gravity_i16(value: &mut i16, bonus: i32) {
+    let mut wide = *value as i32;
+    gravity(&mut wide, bonus);
+    *value = wide as i16;
+}
+
+const _: () = assert!(MAX_HISTORY_SCORE <= i16::MAX as i32);
+
 /// Maximum history score before scaling.
 pub const MAX_HISTORY_SCORE: i32 = 16384;
 
@@ -167,7 +178,9 @@ impl PieceTo {
 }
 
 /// Scores of every (piece, to) as a reply to one earlier (piece, to).
-pub type PieceToScores = [i32; 12 * 64];
+/// Values are clamped to +-`MAX_HISTORY_SCORE` by `gravity`, so `i16` holds them exactly; the
+/// half-size table (1.2 MB instead of 2.4 MB) misses the cache less in move ordering.
+pub type PieceToScores = [i16; 12 * 64];
 
 /// Continuation history: how well a quiet move did as a reply to the move one ply earlier, or
 /// as the follow-up to our own move two plies earlier. Indexed by the earlier move's
@@ -200,10 +213,10 @@ impl ContinuationHistory {
     /// `best` caused a cutoff after `prev`; the quiets in `failed` were tried before it.
     pub fn update(&mut self, prev: PieceTo, best: &Move, failed: &[Move], depth: i32) {
         let row = &mut self.table[prev.0 as usize];
-        gravity(&mut row[PieceTo::of(best).0 as usize], history_bonus(depth));
+        gravity_i16(&mut row[PieceTo::of(best).0 as usize], history_bonus(depth));
         let malus = history_malus(depth);
         for mv in failed.iter().filter(|m| *m != best) {
-            gravity(&mut row[PieceTo::of(mv).0 as usize], -malus);
+            gravity_i16(&mut row[PieceTo::of(mv).0 as usize], -malus);
         }
     }
 }
@@ -238,7 +251,7 @@ mod tests {
         for _ in 0..1000 {
             ch.update(prev, &best, &[], 20);
         }
-        assert!(ch.row(prev)[PieceTo::of(&best).index()] <= MAX_HISTORY_SCORE);
+        assert!(ch.row(prev)[PieceTo::of(&best).index()] <= MAX_HISTORY_SCORE as i16);
         ch.clear();
         assert!(ch.row(prev).iter().all(|&v| v == 0));
     }
