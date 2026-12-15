@@ -12,6 +12,8 @@ CCRL or FIDE; one 400-game gauntlet is good to about ±45, so only differences a
 | 2026-12-11 | 3988a37 | **2371 ± 43** | 1800 96-4-0, 2100 75-14-11, 2400 28-51-21, 2700 12-66-22 | history LMR in 1/1024 ply (+13.0), correction history (+12.1; +20.1 combined) |
 | 2026-12-14 | 1f94c7f (net 10a) | **2515 ± 42** | 2100 84-6-10, 2400 34-44-22, 2700 17-54-29, 2850 18-57-25 | net 8 (+13.6), futility on the reduced depth (+11.9), material scaling, discrepancy LMR (+14.7), net 9 buckets (+19.3), net 10a v3 inputs (+10.0), movegen speed work |
 | 2026-12-15 | 1ed0a6e (net 10d) | **2634 ± 45** | 2700 26-56-18, 2850 11-55-34 (200 games, not 400) | net 10d: 384-wide first layer (+36.1 in self-play), SIMD NNUE kernels (nps-neutral on native), PEXT slider lookups and i16 continuation history (-0.9% CPU per node) |
+| 2026-12-15 | 0ae0124 (net 10e) | **2593 ± 42** | 2100 87-6-7, 2400 47-30-23, 2700 24-42-34, 2850 24-57-19 | net 10e: 512-wide first layer (+10.4 in self-play) |
+| 2026-12-15 | 589763a (net 11a2) | **2606 ± 41** | 2100 91-4-5, 2400 44-29-27, 2700 20-49-31, 2850 28-45-27 | net 11a2: net 10e's architecture trained on 191M positions, 70M of them from the v2 datagen (+57.7 in self-play) |
 
 2026-12-10: no game lost on time (360 adjudicated, 40 played out). +45 over the net 7 row and +54
 over the net 5 row, inside one error bar of each; the 2400 anchor moved most (24 to 34 wins). As
@@ -35,3 +37,10 @@ telling much; the error bar is the same as a 400-game run's since the high ancho
 anchor set differs from every earlier row, so differences between rows carry that caveat as well. At 2700 the engine
 scores 26 wins, 18 draws and 56 losses (35 of 100 points) and at 2850 11 wins, 34 draws and 55 losses (28 of 100); the
 fit puts it about 216 points below the 2850 anchor.
+
+2026-12-15 (later): two 400-game gauntlets with the four-anchor set of the 12-14 row (100 games each at 10+0.1, fastchess
+on bawn): net 10e (0ae0124) **2593 ± 42**, +78 over the net 10a row; net 11a2 (589763a) **2606 ± 41**, +13 over net 10e
+(error of the difference about ±59). Self-play SPRTs measured +10.4 (net 10e over net 10d) and +57.7 (net 11a2 over net
+10e); against Stockfish the steps are smaller and, at this size, not resolvable, as for earlier rows. The net 10d row
+above has 200 games and two anchors, so it is not directly comparable. Against the 2850 anchor net 11a2 scores 28 wins,
+27 draws and 45 losses (41.5 of 100 points); the fit puts it about 244 points below that anchor.
