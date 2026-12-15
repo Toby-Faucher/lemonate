@@ -27,7 +27,7 @@ pub const INPUTS: usize = 768;
 /// Most king buckets a v3 net may have; the king bucket counts a v3 net may have are 1, 2 and 4.
 pub const MAX_KING_BUCKETS: usize = 4;
 /// Hidden neurons per side.
-pub const HIDDEN: usize = 256;
+pub const HIDDEN: usize = 384;
 /// Output layers; the one used for a position depends on its piece count, see [`bucket`].
 pub const BUCKETS: usize = 8;
 /// Quantisation of the feature weights and accumulators: 1.0 is stored as QA.
