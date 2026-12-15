@@ -15,9 +15,11 @@
 //! `nets/`; see `research/nnue/README.md`.
 
 pub mod data;
+pub mod simd;
 
 use crate::board::{Move, MoveType};
 use crate::{Bitboard, Board, Color, Piece, PieceType, Square};
+use simd::{MAX_ROWS, Row, Simd};
 use std::sync::LazyLock;
 
 /// Input features per king bucket: 2 colours (own, other) x 6 piece types x 64 squares.
@@ -386,6 +388,8 @@ pub struct Network {
     output_weights: [[i16; 2 * HIDDEN]; BUCKETS],
     output_bias: [i16; BUCKETS],
     arch: InputArch,
+    /// The kernels this net runs (the CPU's best, [`Simd::detect`]).
+    simd: Simd,
 }
 
 impl Network {
@@ -409,10 +413,12 @@ impl Network {
             .iter()
             .map(|b| i16::from_le_bytes(*b));
         let mut next = move || words.next().expect("payload size checked");
-        // SAFETY: Network is plain i16 arrays, for which all-zero bits are a valid value, and
-        // an `InputArch`, for which they are `Plain` (set below).
+        // SAFETY: Network is plain i16 arrays, for which all-zero bits are a valid value, an
+        // `InputArch`, for which they are `Plain`, and a `Simd`, for which they are `Scalar`
+        // (both set below).
         let mut net: Box<Network> = unsafe { Box::new_zeroed().assume_init() };
         net.arch = arch;
+        net.simd = Simd::detect();
         for row in net.feature_weights[..arch.inputs()].iter_mut() {
             row[..hidden].iter_mut().for_each(|w| *w = next());
         }
@@ -540,9 +546,9 @@ impl Network {
 
     /// Output in centipawns for the side whose accumulator is `us`, from output layer `bucket`.
     pub fn output(&self, us: &[i16; HIDDEN], them: &[i16; HIDDEN], bucket: usize) -> i32 {
-        let (w_us, w_them) = self.output_weights[bucket].split_at(HIDDEN);
+        let (a, b) = simd::screlu_pair(self.simd, us, them, &self.output_weights[bucket]);
         // Each half fits i32 (|w| <= MAX_OUTPUT_WEIGHT), their sum and the scaling may not: i64.
-        let sum = i64::from(screlu_dot(us, w_us)) + i64::from(screlu_dot(them, w_them));
+        let sum = i64::from(a) + i64::from(b);
         let cp = (sum / i64::from(QA) + i64::from(self.output_bias[bucket])) * i64::from(SCALE)
             / i64::from(QA * QB);
         cp as i32
@@ -574,6 +580,7 @@ impl Network {
         };
         for persp in [Color::White, Color::Black] {
             let t = self.king_transform(board, persp);
+            let mut rows = RowList::new(&self.feature_bias);
             for color in [Color::White, Color::Black] {
                 for pt in PIECE_TYPES {
                     for sq in board.piece_bitboard(color, pt) {
@@ -581,10 +588,12 @@ impl Network {
                             piece_type: pt,
                             color,
                         };
-                        let row = &self.feature_weights[feature(t, persp, piece, sq)];
-                        add_row(&mut acc.v[persp as usize], row);
+                        rows.push(&self.feature_weights[feature(t, persp, piece, sq)]);
                     }
                 }
+            }
+            for chunk in rows.as_slice().chunks(MAX_ROWS) {
+                simd::accumulate(self.simd, &mut acc.v[persp as usize], chunk, &[]);
             }
         }
         acc
@@ -641,110 +650,33 @@ impl Accumulator {
     }
 }
 
-#[inline(always)]
-fn add_row(acc: &mut [i16; HIDDEN], row: &[i16; HIDDEN]) {
-    acc.iter_mut()
-        .zip(row)
-        .for_each(|(a, w)| *a = a.wrapping_add(*w));
+/// Feature rows to add or subtract, gathered so one kernel call keeps the sums in registers.
+/// The board has at most 32 pieces; a list that fills up is applied in chunks by the caller.
+struct RowList<'a> {
+    rows: [&'a Row; 2 * MAX_ROWS],
+    len: usize,
 }
 
-#[inline(always)]
-fn sub_row(acc: &mut [i16; HIDDEN], row: &[i16; HIDDEN]) {
-    acc.iter_mut()
-        .zip(row)
-        .for_each(|(a, w)| *a = a.wrapping_sub(*w));
-}
-
-/// `dst = src + sum(adds) - sum(subs)`, row by row; written as one pass so it vectorises.
-#[inline(always)]
-fn apply(
-    dst: &mut [i16; HIDDEN],
-    src: &[i16; HIDDEN],
-    adds: &[&[i16; HIDDEN]],
-    subs: &[&[i16; HIDDEN]],
-) {
-    match (adds, subs) {
-        ([a], [s]) => {
-            for i in 0..HIDDEN {
-                dst[i] = src[i].wrapping_add(a[i]).wrapping_sub(s[i]);
-            }
-        }
-        ([a], [s1, s2]) => {
-            for i in 0..HIDDEN {
-                dst[i] = src[i]
-                    .wrapping_add(a[i])
-                    .wrapping_sub(s1[i])
-                    .wrapping_sub(s2[i]);
-            }
-        }
-        ([a1, a2], [s1, s2]) => {
-            for i in 0..HIDDEN {
-                dst[i] = src[i]
-                    .wrapping_add(a1[i])
-                    .wrapping_add(a2[i])
-                    .wrapping_sub(s1[i])
-                    .wrapping_sub(s2[i]);
-            }
-        }
-        _ => {
-            *dst = *src;
-            adds.iter().for_each(|a| add_row(dst, a));
-            subs.iter().for_each(|s| sub_row(dst, s));
+impl<'a> RowList<'a> {
+    /// An empty list; `fill` only pads the unused slots.
+    #[inline(always)]
+    fn new(fill: &'a Row) -> Self {
+        RowList {
+            rows: [fill; 2 * MAX_ROWS],
+            len: 0,
         }
     }
-}
 
-/// `sum(clamp(x, 0, QA)^2 * w)`, as `(c * w) * c` so the first product fits i16 (|w| <= 127).
-#[inline]
-fn screlu_dot(x: &[i16; HIDDEN], w: &[i16]) -> i32 {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    {
-        // SAFETY: compiled only when AVX2 is enabled for the whole build.
-        unsafe { screlu_dot_avx2(x, w) }
+    #[inline(always)]
+    fn push(&mut self, row: &'a Row) {
+        self.rows[self.len] = row;
+        self.len += 1;
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        screlu_dot_scalar(x, w)
-    }
-}
 
-#[cfg_attr(all(target_arch = "x86_64", target_feature = "avx2"), allow(dead_code))]
-fn screlu_dot_scalar(x: &[i16; HIDDEN], w: &[i16]) -> i32 {
-    x.iter()
-        .zip(w)
-        .map(|(&v, &w)| {
-            let c = i32::from(v).clamp(0, QA);
-            i32::from((c * i32::from(w)) as i16) * c
-        })
-        .sum()
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[target_feature(enable = "avx2")]
-unsafe fn screlu_dot_avx2(x: &[i16; HIDDEN], w: &[i16]) -> i32 {
-    use std::arch::x86_64::*;
-    assert!(w.len() == HIDDEN);
-    let zero = _mm256_setzero_si256();
-    let qa = _mm256_set1_epi16(QA as i16);
-    let mut sum = _mm256_setzero_si256();
-    for i in (0..HIDDEN).step_by(16) {
-        // SAFETY: i + 16 <= HIDDEN for both slices (checked above); loads are unaligned.
-        let (v, ww) = unsafe {
-            (
-                _mm256_loadu_si256(x.as_ptr().add(i).cast()),
-                _mm256_loadu_si256(w.as_ptr().add(i).cast()),
-            )
-        };
-        let c = _mm256_min_epi16(_mm256_max_epi16(v, zero), qa);
-        let cw = _mm256_mullo_epi16(c, ww);
-        sum = _mm256_add_epi32(sum, _mm256_madd_epi16(cw, c));
+    #[inline(always)]
+    fn as_slice(&self) -> &[&'a Row] {
+        &self.rows[..self.len]
     }
-    let lo = _mm256_castsi256_si128(sum);
-    let hi = _mm256_extracti128_si256(sum, 1);
-    let s = _mm_add_epi32(lo, hi);
-    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
-    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b10_11_00_01));
-    _mm_cvtsi128_si32(s)
 }
 
 /// Accumulators along the line being searched. [`push`](Self::push) only records the move; the
@@ -904,6 +836,8 @@ impl NnueStack {
         let t = e.kt[p];
         let persp = if p == 0 { Color::White } else { Color::Black };
         let slot = &mut self.cache[p * 2 * MAX_KING_BUCKETS + t.slot()];
+        let mut adds = RowList::new(&net.feature_bias);
+        let mut subs = RowList::new(&net.feature_bias);
         for color in [Color::White, Color::Black] {
             for pt in PIECE_TYPES {
                 let now = board.piece_bitboard(color, pt);
@@ -913,20 +847,15 @@ impl NnueStack {
                     color,
                 };
                 for sq in now & !had {
-                    add_row(
-                        &mut slot.acc,
-                        &net.feature_weights[feature(t, persp, piece, sq)],
-                    );
+                    adds.push(&net.feature_weights[feature(t, persp, piece, sq)]);
                 }
                 for sq in had & !now {
-                    sub_row(
-                        &mut slot.acc,
-                        &net.feature_weights[feature(t, persp, piece, sq)],
-                    );
+                    subs.push(&net.feature_weights[feature(t, persp, piece, sq)]);
                 }
                 slot.pieces[color as usize][pt as usize] = now;
             }
         }
+        simd::accumulate(net.simd, &mut slot.acc, adds.as_slice(), subs.as_slice());
         e.acc.v[p] = slot.acc;
         e.fresh[p] = true;
     }
@@ -937,6 +866,27 @@ impl NnueStack {
         self.update_to_top(board);
         self.entries[self.top].acc
     }
+}
+
+/// The feature rows a move adds and removes for perspective `p` (0 White, 1 Black) with king
+/// transform `t`.
+#[inline(always)]
+fn move_rows<'a>(
+    net: &'a Network,
+    t: KingTransform,
+    p: usize,
+    adds: &[(Piece, Square); 2],
+    subs: &[(Piece, Square); 2],
+) -> ([&'a Row; 2], [&'a Row; 2]) {
+    let persp = if p == 0 { Color::White } else { Color::Black };
+    let row = |(pc, sq): (Piece, Square)| &net.feature_weights[feature(t, persp, pc, sq)];
+    ([row(adds[0]), row(adds[1])], [row(subs[0]), row(subs[1])])
+}
+
+/// The first `N` of two rows.
+#[inline(always)]
+fn first<const N: usize>(r: [&Row; 2]) -> [&Row; N] {
+    std::array::from_fn(|i| r[i])
 }
 
 /// Fill the perspectives `which` of `e.acc` from `prev` and the move `e.mv`.
@@ -983,17 +933,41 @@ fn update(net: &Network, prev: &Accumulator, e: &mut Entry, which: [bool; 2]) {
             }
         }
     }
-    for persp in [Color::White, Color::Black] {
-        let p = persp as usize;
-        if !which[p] {
-            continue;
-        }
-        let t = e.kt[p];
-        let row = |(pc, sq): (Piece, Square)| &net.feature_weights[feature(t, persp, pc, sq)];
-        let a = [row(adds[0]), row(adds[1])];
-        let s = [row(subs[0]), row(subs[1])];
-        apply(&mut e.acc.v[p], &prev.v[p], &a[..n_add], &s[..n_sub]);
-        e.fresh[p] = true;
+    let kt = e.kt;
+    let rows = |p: usize| move_rows(net, kt[p], p, &adds, &subs);
+    let [d0, d1] = &mut e.acc.v;
+    let [p0, p1] = &prev.v;
+    let simd = net.simd;
+    // One kernel call per perspective set and move shape, so the row counts are constants.
+    macro_rules! go {
+        ($na:literal, $ns:literal) => {{
+            let a = first::<$na>;
+            let s = first::<$ns>;
+            match which {
+                [true, true] => {
+                    let ((a0, s0), (a1, s1)) = (rows(0), rows(1));
+                    simd::apply(simd, [d0, d1], [p0, p1], [a(a0), a(a1)], [s(s0), s(s1)])
+                }
+                [true, false] => {
+                    let (a0, s0) = rows(0);
+                    simd::apply(simd, [d0], [p0], [a(a0)], [s(s0)])
+                }
+                [false, true] => {
+                    let (a1, s1) = rows(1);
+                    simd::apply(simd, [d1], [p1], [a(a1)], [s(s1)])
+                }
+                [false, false] => {}
+            }
+        }};
+    }
+    match (n_add, n_sub) {
+        (1, 1) => go!(1, 1),
+        (1, 2) => go!(1, 2),
+        (2, 2) => go!(2, 2),
+        _ => unreachable!("a move adds one or two features and removes one or two"),
+    }
+    for (f, w) in e.fresh.iter_mut().zip(which) {
+        *f |= w;
     }
 }
 
@@ -1042,17 +1016,179 @@ mod tests {
         }
     }
 
-    #[test]
-    fn screlu_dot_matches_scalar() {
-        let mut x = [0i16; HIDDEN];
-        let mut w = [0i16; HIDDEN];
-        let mut s = 12345u32;
-        for i in 0..HIDDEN {
-            s = s.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            x[i] = ((s >> 16) % 700) as i16 - 200;
-            w[i] = ((s >> 8) % 255) as i16 - 127;
+    /// A copy of `net` that runs the kernels `simd`.
+    fn with_simd(net: &Network, simd: Simd) -> &'static Network {
+        // SAFETY: as in `Network::from_bytes`: all-zero bits are a valid `Network`.
+        let mut copy: Box<Network> = unsafe { Box::new_zeroed().assume_init() };
+        copy.feature_weights.copy_from_slice(&net.feature_weights);
+        copy.feature_bias = net.feature_bias;
+        copy.output_weights = net.output_weights;
+        copy.output_bias = net.output_bias;
+        copy.arch = net.arch;
+        copy.simd = simd;
+        Box::leak(copy)
+    }
+
+    /// Xorshift for the kernel tests.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
         }
-        assert_eq!(screlu_dot(&x, &w), screlu_dot_scalar(&x, &w));
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        /// Any i16 values: the kernels must wrap exactly as the portable code does.
+        fn row(&mut self) -> Row {
+            std::array::from_fn(|_| self.next() as i16)
+        }
+    }
+
+    /// Every kernel set this machine runs, the portable one first; on x86-64 with AVX2 that
+    /// includes the AVX2 kernels, so they are always tested where they are used.
+    fn kernels() -> Vec<Simd> {
+        let simds = Simd::available();
+        assert_eq!(simds[0], Simd::Scalar);
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                simds.contains(&Simd::Avx2),
+                std::arch::is_x86_feature_detected!("avx2")
+            );
+            assert_eq!(
+                simds.contains(&Simd::AvxVnni),
+                std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("avxvnni")
+            );
+        }
+        simds
+    }
+
+    /// The outputs of every `apply` shape the search uses, on one or both perspectives.
+    fn apply_outputs(simd: Simd, r: &[Row]) -> Vec<Row> {
+        let mut out = vec![[0i16; HIDDEN]; 2 * 6];
+        let (one, two) = out.split_at_mut(6);
+        let [d1, d2, d3, d4, d5, d6] = one else {
+            unreachable!()
+        };
+        simd::apply(simd, [d1], [&r[0]], [[&r[1]]], [[&r[2]]]);
+        simd::apply(simd, [d2], [&r[0]], [[&r[1]]], [[&r[2], &r[3]]]);
+        simd::apply(simd, [d3], [&r[0]], [[&r[1], &r[4]]], [[&r[2], &r[3]]]);
+        simd::apply(
+            simd,
+            [d4, d5],
+            [&r[0], &r[5]],
+            [[&r[1], &r[6]], [&r[7], &r[8]]],
+            [[&r[2], &r[3]], [&r[9], &r[10]]],
+        );
+        simd::apply(simd, [d6], [&r[11]], [[&r[12]]], [[]]);
+        let [e1, e2, e3, e4, e5, e6] = two else {
+            unreachable!()
+        };
+        simd::apply(
+            simd,
+            [e1, e2],
+            [&r[0], &r[5]],
+            [[&r[1]], [&r[6]]],
+            [[&r[2]], [&r[7]]],
+        );
+        simd::apply(
+            simd,
+            [e3, e4],
+            [&r[0], &r[5]],
+            [[&r[1]], [&r[6]]],
+            [[&r[2], &r[3]], [&r[7], &r[8]]],
+        );
+        simd::apply(simd, [e5], [&r[13]], [[]], [[&r[14], &r[15]]]);
+        *e6 = r[16];
+        out
+    }
+
+    #[test]
+    fn every_kernel_matches_scalar_on_random_rows() {
+        let simds = kernels();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for round in 0..300 {
+            let rows: Vec<Row> = (0..2 * MAX_ROWS + 1).map(|_| rng.row()).collect();
+            let refs: Vec<&Row> = rows.iter().collect();
+            let (n_add, n_sub) = (rng.below(MAX_ROWS + 1), rng.below(MAX_ROWS + 1));
+            let (adds, subs) = (
+                &refs[1..1 + n_add],
+                &refs[1 + MAX_ROWS..1 + MAX_ROWS + n_sub],
+            );
+            // Output layer inputs: any accumulator, weights within the net's bound; every few
+            // rounds the extremes, where each half's sum is largest.
+            let (us, them) = (rng.row(), rng.row());
+            let mut w: [i16; 2 * HIDDEN] =
+                std::array::from_fn(|_| rng.below(255) as i16 - MAX_OUTPUT_WEIGHT);
+            let (us, them) = match round % 3 {
+                0 => {
+                    w.fill(if round % 2 == 0 {
+                        MAX_OUTPUT_WEIGHT
+                    } else {
+                        -MAX_OUTPUT_WEIGHT
+                    });
+                    ([QA as i16; HIDDEN], [i16::MAX; HIDDEN])
+                }
+                _ => (us, them),
+            };
+            let run = |simd| {
+                let mut acc = rows[0];
+                simd::accumulate(simd, &mut acc, adds, subs);
+                (
+                    apply_outputs(simd, &rows),
+                    acc,
+                    simd::screlu_pair(simd, &us, &them, &w),
+                )
+            };
+            let expected = run(Simd::Scalar);
+            for &simd in &simds[1..] {
+                assert!(run(simd) == expected, "{simd:?} differs in round {round}");
+            }
+        }
+    }
+
+    /// The portable kernels against plain arithmetic, so the reference itself is right.
+    #[test]
+    fn scalar_kernels_compute_the_documented_sums() {
+        let mut rng = Rng(77);
+        let rows: Vec<Row> = (0..4).map(|_| rng.row()).collect();
+        let mut acc = rows[0];
+        simd::accumulate(Simd::Scalar, &mut acc, &[&rows[1], &rows[2]], &[&rows[3]]);
+        let mut dst = [0; HIDDEN];
+        simd::apply(
+            Simd::Scalar,
+            [&mut dst],
+            [&rows[0]],
+            [[&rows[1], &rows[2]]],
+            [[&rows[3]]],
+        );
+        for i in 0..HIDDEN {
+            let want = rows[0][i]
+                .wrapping_add(rows[1][i])
+                .wrapping_add(rows[2][i])
+                .wrapping_sub(rows[3][i]);
+            assert_eq!((acc[i], dst[i]), (want, want), "neuron {i}");
+        }
+        let x: Row = std::array::from_fn(|i| i as i16 - 20);
+        let w: [i16; 2 * HIDDEN] = std::array::from_fn(|i| (i % 255) as i16 - 127);
+        let half = |x: &Row, w: &[i16]| -> i64 {
+            x.iter()
+                .zip(w)
+                .map(|(&v, &w)| i64::from(v.clamp(0, QA as i16)).pow(2) * i64::from(w))
+                .sum()
+        };
+        let (a, b) = simd::screlu_pair(Simd::Scalar, &x, &rows[1], &w);
+        assert_eq!(
+            (i64::from(a), i64::from(b)),
+            (half(&x, &w[..HIDDEN]), half(&rows[1], &w[HIDDEN..]))
+        );
     }
 
     #[test]
@@ -1100,7 +1236,23 @@ mod tests {
     /// random plies (so several moves, and king moves, are applied at once) and after random
     /// take-backs, and checks the incremental accumulators and evaluation against a refresh.
     /// Returns the number of king moves that changed their side's king transform.
+    /// Runs with every kernel set this machine has ([`kernels`]), and checks each evaluation
+    /// against the portable kernels too.
     fn check_incremental(net: &'static Network, fens: &[&str], games: usize) -> usize {
+        let scalar = with_simd(net, Simd::Scalar);
+        let mut crossings = 0;
+        for simd in kernels() {
+            crossings = check_incremental_with(with_simd(net, simd), scalar, fens, games);
+        }
+        crossings
+    }
+
+    fn check_incremental_with(
+        net: &'static Network,
+        scalar: &Network,
+        fens: &[&str],
+        games: usize,
+    ) -> usize {
         let mut seed = 0x1234_5678u64;
         let mut rand = |n: usize| {
             seed ^= seed << 13;
@@ -1116,7 +1268,14 @@ mod tests {
                 stack.reset(&board);
                 let mut undo = Vec::new();
                 let check = |stack: &mut NnueStack, board: &Board| {
-                    assert_eq!(stack.evaluate(board), net.evaluate(board), "{fen}");
+                    let eval = stack.evaluate(board);
+                    assert_eq!(eval, net.evaluate(board), "{fen}");
+                    assert_eq!(
+                        eval,
+                        scalar.evaluate(board),
+                        "{fen}: {:?} vs scalar",
+                        net.simd
+                    );
                     assert!(
                         stack.accumulator(board).v == net.refresh(board).v,
                         "{fen}: accumulators differ"

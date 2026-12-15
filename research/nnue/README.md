@@ -271,11 +271,14 @@ nnue-trainer --data DIR [--data DIR ...] --out net.nnue --stream --shuffle-buffe
 `nets/lemonate-1.nnue` (394,754 bytes while it is a headerless v1 net; a unit test checks that it loads). The search keeps a
 stack of accumulators (`NnueStack`): making a move only records it, and evaluating brings the
 stack up to date from the last fresh entry, so the moves that futility pruning and late move
-pruning make and take back at once cost nothing. The output layer's SCReLU dot product has an
-AVX2 path (`_mm256_madd_epi16` on `clamp(x) * w` and `clamp(x)`), used when the build enables
-AVX2 (the SPRT builds and `target-cpu=native` on bawn), and a scalar path otherwise (CI); a test
-checks that they agree. The accumulator updates are plain loops the compiler vectorises. Dead-drawn
-material still scores 0 before the net is asked.
+pruning make and take back at once cost nothing. The kernels (`src/nnue/simd.rs`: accumulator
+updates with both perspectives in one pass, refreshes with the sums kept in registers, and the
+output layer's SCReLU dot product on `clamp(x) * w` and `clamp(x)`) have a portable version and
+explicit AVX2 and AVX-VNNI (`vpdpwssd`) versions, chosen at run time (`Simd::detect`). A build with
+`target-cpu=native` inlines them; a generic build (CI, the x86-64-v2 datagen binary) still runs
+AVX2 where the CPU has it. All of them are bit-identical, and the tests run every kernel the
+machine has against the portable one, on random rows and in random games. Dead-drawn material
+still scores 0 before the net is asked.
 
 Correctness checks:
 
