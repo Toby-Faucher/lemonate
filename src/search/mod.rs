@@ -1194,6 +1194,9 @@ impl SearchEngine {
         };
 
         let mut best_score = -INFINITY;
+        // The highest score a futility-pruned move could have (see the pruning below). It
+        // bounds only what this node stores and learns from, never the score it returns.
+        let mut pruned_bound = -INFINITY;
         let mut best_move = None;
         let mut move_count = 0;
         // Failed quiets for history updates (stack buffer, only the slots used are written).
@@ -1310,6 +1313,13 @@ impl SearchEngine {
             let gives_check =
                 (futility_prunable || lmp_prunable || lmr_applies).then(|| board.gives_check(&mv));
             if futility_prunable && gives_check == Some(false) {
+                // The pruning assumes this move scores at most `static_eval + margin`, not
+                // that it scores nothing: a fail-low node's stored upper bound (and the
+                // correction history it teaches) must not drop below that. The returned
+                // fail-soft score keeps ignoring it, so the parent sees what it saw before.
+                // The bound is <= alpha, so the node still fails low. LMP and SEE pruning
+                // assume no score bound, so they fold nothing.
+                pruned_bound = pruned_bound.max(static_eval + self.futility_margin(lmr_depth));
                 continue;
             }
 
@@ -1478,17 +1488,25 @@ impl SearchEngine {
         if excluded.is_none()
             && let Some(entry_type) = entry_type
         {
+            // An upper bound covers the futility-pruned moves too. (An exact score is above
+            // the original alpha, so it is already above every pruned bound.)
+            let stored_bound = if entry_type == EntryType::UpperBound {
+                best_score.max(pruned_bound)
+            } else {
+                best_score
+            };
+
             // Learn from a result whose bound points the right way: an exact score, or an
             // upper bound below the eval. Not when a capture was best (the eval of a position
             // with a capture pending says little about its pawn structure).
             let quiet_best = best_move.is_none_or(|m| !self.is_tactical(&m));
             let consistent = entry_type == EntryType::Exact
-                || (entry_type == EntryType::UpperBound && best_score < static_eval);
-            if !in_check && quiet_best && consistent && best_score > -INFINITY {
-                self.correction.update(board, depth, best_score, raw_eval);
+                || (entry_type == EntryType::UpperBound && stored_bound < static_eval);
+            if !in_check && quiet_best && consistent && stored_bound > -INFINITY {
+                self.correction.update(board, depth, stored_bound, raw_eval);
             }
 
-            let stored_score = TranspositionTable::adjust_score_for_storage(best_score, ply);
+            let stored_score = TranspositionTable::adjust_score_for_storage(stored_bound, ply);
             self.tt_store(
                 hash,
                 stored_score,
@@ -2473,6 +2491,75 @@ mod tests {
             (r.depth, r.score, r.stats.total_nodes())
         };
         assert_eq!(run(), run());
+    }
+
+    /// The start position has no captures and no checks, for either side two plies deep. In a
+    /// depth-2 null-window node far above the eval (too shallow for IIR, null move or ProbCut;
+    /// reverse futility needs the eval above beta), the first move is searched and every later
+    /// move, all quiet, is futility-pruned. The first move's reply node fails high by reverse
+    /// futility and returns its fail-soft score, about the eval plus that margin: well below
+    /// `static_eval + futility_margin(2)`, the most the pruning vouches each pruned move scores
+    /// (the second move is not reduced). Returns the engine after the search, the node's
+    /// returned score, that pruning bound and the null window's alpha.
+    fn search_futility_pruned_node() -> (SearchEngine, Board, i32, i32, i32) {
+        let board = Board::starting_position();
+        let mut engine = SearchEngine::new();
+        engine.time_manager = TimeManager::new(&SearchLimits::depth(2));
+        engine.time_manager.start();
+        engine.nnue.reset(&board);
+        let raw = engine.static_eval(&board);
+        let eval = engine.corrected_eval(&board, raw);
+        let bound = eval + engine.futility_margin(2);
+        let alpha = bound + 50;
+
+        let mut b = board.clone();
+        let score = engine.negamax(&mut b, 2, alpha, alpha + 1, 0, None);
+        (engine, board, score, bound, alpha)
+    }
+
+    #[test]
+    fn futility_pruned_quiets_fold_their_bound_into_the_stored_upper_bound() {
+        let (engine, board, score, bound, alpha) = search_futility_pruned_node();
+
+        assert!(score <= alpha, "the node must still fail low, got {score}");
+        let entry = engine
+            .tt_probe(board.position_hash(), &board)
+            .expect("the node is stored");
+        assert_eq!(entry.entry_type, EntryType::UpperBound);
+        assert!(
+            entry.score >= bound,
+            "stored upper bound {} is below the pruning bound {bound}",
+            entry.score
+        );
+    }
+
+    #[test]
+    fn futility_pruned_quiets_leave_the_returned_score_alone() {
+        let (engine, board, score, bound, _) = search_futility_pruned_node();
+
+        // Only the first move was searched, so the fail-soft score returned to the parent is
+        // that move's score alone, as if the pruned moves did not exist: minus the reply
+        // node's reverse futility score (at ply 1 it is never `improving`).
+        let first = engine
+            .tt_probe(board.position_hash(), &board)
+            .and_then(|e| e.best_move)
+            .expect("the searched move is stored");
+        let mut child = board.clone();
+        assert!(child.make_move(first));
+        let mut fresh = SearchEngine::new();
+        fresh.nnue.reset(&child);
+        let child_raw = fresh.static_eval(&child);
+        let child_eval = fresh.corrected_eval(&child, child_raw);
+        let expected = -(child_eval - tp!(REVERSE_FUTILITY_MARGIN));
+
+        assert_eq!(
+            score, expected,
+            "returned score differs from the searched move's"
+        );
+        assert!(
+            score < bound,
+            "returned {score} was raised to the pruning bound {bound}"
+        );
     }
 
     #[test]
