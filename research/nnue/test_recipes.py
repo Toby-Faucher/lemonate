@@ -75,6 +75,16 @@ class Recipes(unittest.TestCase):
         self.assertEqual(p.stdout.splitlines(), expected(NET9_DATA, "/o/n.nnue", 16)[:-4]
                          + ["--epochs", "25", "--arch", "v3", "--threads", "16", "--king-buckets", "4"])
 
+    def test_net10a_is_net9_with_v3_inputs(self):
+        a = load("net10a")
+        self.assertEqual(a["data"], load("net9")["data"])
+        self.assertEqual(a["trainer"]["args"], ["--epochs", "25", "--arch", "v3"])
+        self.assertEqual(a["sprt"]["id"], "0125-nnue-net10a")
+        p = run(os.path.join(HERE, "nets", "net10a.json"), "--args", "--out", "/o/n.nnue")
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        self.assertEqual(p.stdout.splitlines(), expected(NET9_DATA, "/o/n.nnue", 16)[:-4]
+                         + ["--epochs", "25", "--arch", "v3", "--threads", "16"])
+
     def test_fixed_val_scores(self):
         want = {"net8": (0.008493, 0.074509), "net9": (0.008220, 0.074301)}
         for name, (val, val_result) in want.items():

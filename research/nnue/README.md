@@ -492,3 +492,9 @@ costs about 1% and `K = 4` about 6% in nps here, within this VM's noise for `K =
 
 **Plan.** `nets/net10-plan.json` (draft): net 9's exact data and recipe with `--arch v3` (net10a), then the
 same with `--king-buckets 4` (net10b); score both on the fixed val file, SPRT the better against main.
+
+**net10a (2026-12-14).** `nets/net10a.json`: net 9's data and recipe with `--arch v3` (king mirroring, one king
+bucket), 25 epochs, 2105 s on 16 threads. On the fixed val file it scores val 0.008227 | val_result 0.073931 (net 9:
+0.008220 | 0.074301: level on val, 0.5% better on val_result). SPRT 0125 [0, 10] at 10+0.1 against main with net 9:
+**+10.0 ± 8.0 Elo, H1 in 2942 games** (LLR 2.99); the candidate ran v3's ~1% higher CPU per node, so that is net of
+the speed cost. It ships as `nets/lemonate-1.nnue` (v3 header, 401,968 bytes). net10b (`--king-buckets 4`) follows.
