@@ -516,3 +516,11 @@ loader pads narrower nets.
 Fixed val: **0.008111 | 0.073555** (net10d 0.008153 | 0.073733). SPRT 0133 [0, 10] against main with net10d:
 **+10.4 ± 8.4 Elo, H1 in 2740 games** (LLR 2.953, a marginal pass). It ships as `nets/lemonate-1.nnue` (v3 header,
 hidden 512, 803,888 bytes); the loader's output-row bound has room (worst half-row dot product 4.4e8 of 2.1e9).
+
+**net11a2 (2026-12-15).** `nets/net11a2.json`: net 10e's architecture and recipe trained on more data: net 9's 120.94M
+older positions plus 70.07M "v2" positions (`--nodes 20000 --soft-nodes 1700 --resign-score 1000`, from the E-core,
+P-core and node1/node3 runs), 191.02M in all, 16 epochs (the same number of training samples as net 10e's 25 epochs).
+Fixed val: **0.007696 | 0.073000** (net 10e 0.008111 | 0.073555). SPRT 0137 [0, 10] against main with net 10e:
+**+57.7 ± 24.8 Elo, H1 in 328 games**. The data experiments behind it: 0135 (40M v2 against 40M older positions,
+same net: +54.4) and 0136 (49.7M v2 alone against the 121M older: -65.5). It ships as `nets/lemonate-1.nnue`
+(v3 header, hidden 512, 803,888 bytes); no code changes.

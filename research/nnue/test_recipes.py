@@ -105,6 +105,20 @@ class Recipes(unittest.TestCase):
         self.assertEqual(p.stdout.splitlines(), expected(NET9_DATA, "/o/n.nnue", 16)[:-4]
                          + ["--epochs", "25", "--arch", "v3", "--threads", "16"])
 
+    def test_net11a2_is_net10e_with_more_data(self):
+        a = load("net11a2")
+        old = load("net9")["data"]
+        self.assertEqual(a["data"]["dirs"][:len(old["dirs"])], old["dirs"])
+        self.assertEqual(a["data"]["total_records"], 120944067 + 70074203)
+        self.assertEqual(sum(d["records"] for d in a["data"]["dirs"]), a["data"]["total_records"])
+        self.assertEqual(a["trainer"]["args"], ["--epochs", "16", "--arch", "v3"])
+        self.assertEqual(a["sprt"]["id"], "0137-net11a2-mix")
+        p = run(os.path.join(HERE, "nets", "net11a2.json"), "--args", "--out", "/o/n.nnue")
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        lines = p.stdout.splitlines()
+        self.assertEqual(lines.count("--data"), len(a["data"]["dirs"]))
+        self.assertEqual(lines[-8:], ["--out", "/o/n.nnue", "--epochs", "16", "--arch", "v3", "--threads", "16"][-8:])
+
     def test_fixed_val_scores(self):
         want = {"net8": (0.008493, 0.074509), "net9": (0.008220, 0.074301)}
         for name, (val, val_result) in want.items():
