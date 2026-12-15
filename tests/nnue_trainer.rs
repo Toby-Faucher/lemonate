@@ -14,9 +14,9 @@ use std::process::Command;
 /// quantised net and the float weights. They were regenerated when the validation set became
 /// whole games (the old split took random positions), the one change that alters a default run;
 /// from then on they pin the default run against the recipe flags. Regenerated again when `HIDDEN` went
-/// from 256 to 384 (net 10d): the width is part of every written file.
-const REFERENCE_NET_HASH: u64 = 0xfc83_92be_3f11_8de8;
-const REFERENCE_F32_HASH: u64 = 0x6e29_eeb2_c3dc_3ff0;
+/// from 256 to 384 (net 10d) and to 512 (net 10e): the width is part of every written file.
+const REFERENCE_NET_HASH: u64 = 0x1e32_714d_5164_4f93;
+const REFERENCE_F32_HASH: u64 = 0xa600_8e3d_7e68_f6f6;
 
 const BASE_ARGS: [&str; 12] = [
     "--epochs",
