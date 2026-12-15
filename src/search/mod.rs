@@ -320,6 +320,11 @@ pub struct SearchEngine {
     /// the first move tried at their node (see `next_discrepancies`). Slot `p` is the count for
     /// the line through the move being searched at ply `p`; the child at `p + 1` reads it.
     discrepancies: [u8; PV_SIZE + 2],
+    /// Beta cutoffs of the nodes at each ply (Stockfish's `cutoffCnt`). A node clears the
+    /// count two plies down when it starts, so slot `p + 1` holds the fail highs of the
+    /// children of the node at `p` (and of its earlier siblings' children). A late move whose
+    /// earlier siblings kept failing high is reduced `CUTOFF_CNT_LMR` more.
+    cutoff_cnt: [u8; PV_SIZE + 2],
     /// MultiPV lines of the last finished iteration.
     prev_lines: Vec<PvLine>,
 }
@@ -351,6 +356,7 @@ impl SearchEngine {
             multipv: 1,
             double_exts: [0; PV_SIZE + 2],
             discrepancies: [0; PV_SIZE + 2],
+            cutoff_cnt: [0; PV_SIZE + 2],
             prev_lines: Vec::new(),
         }
     }
@@ -975,6 +981,13 @@ impl SearchEngine {
         let is_pv = beta - alpha > 1;
         debug_assert!(!(is_pv && cut_node), "a PV node is never a cut node");
 
+        // The grandchildren's cutoff count starts afresh under this node. The root also clears
+        // its children's, which would otherwise carry over from the previous iteration.
+        self.cutoff_cnt[ply as usize + 2] = 0;
+        if ply == 0 {
+            self.cutoff_cnt[1] = 0;
+        }
+
         // Draws by rule. Checked before the TT probe so a stale stored score cannot
         // hide them. Never at the root: the engine must still pick a move there.
         if ply > 0 {
@@ -1312,6 +1325,13 @@ impl SearchEngine {
                     + i32::from(!improving)
                     + if strayed { tp!(DISC_LMR_EXTRA) } else { 0 }
                     + if cut_node { tp!(CUT_NODE_LMR) } else { 0 }
+                    + if !is_pv
+                        && self.cutoff_cnt[ply as usize + 1] > tp!(CUTOFF_CNT_LMR_THRESHOLD) as u8
+                    {
+                        tp!(CUTOFF_CNT_LMR)
+                    } else {
+                        0
+                    }
             } else {
                 0
             };
@@ -1471,6 +1491,8 @@ impl SearchEngine {
                     // Beta cutoff.
                     if score >= beta {
                         self.stats.beta_cutoffs += 1;
+                        self.cutoff_cnt[ply as usize] =
+                            self.cutoff_cnt[ply as usize].saturating_add(1);
 
                         // Update heuristics for quiet moves.
                         if !is_capture {
@@ -2158,6 +2180,40 @@ mod tests {
         let result = SearchEngine::new().search(&board, SearchLimits::depth(7));
         assert_eq!(result.depth, 7);
         assert!(!is_mate_score(result.score), "score {}", result.score);
+    }
+
+    /// The cutoff counts start afresh under each node: the root clears its children's and
+    /// grandchildren's slots, each child clears its own grandchildren's, and the fail highs of
+    /// the root's later (null-window) children are counted in slot 1. The counting must not
+    /// cost a short forced line either: the back-rank mate in 2 is still found.
+    #[test]
+    fn cutoff_count_restarts_two_plies_down_and_counts_the_childrens_fail_highs() {
+        let board = Board::starting_position();
+        let mut engine = SearchEngine::new();
+        engine.time_manager = TimeManager::new(&SearchLimits::depth(3));
+        engine.time_manager.start();
+        engine.nnue.reset(&board);
+        // Stale counts from an earlier search.
+        engine.cutoff_cnt[1..=4].fill(200);
+
+        let mut b = board.clone();
+        engine.negamax(&mut b, 3, -INFINITY, INFINITY, 0, None, false);
+        // Later root moves are refuted in null-window children (most by reverse futility,
+        // some in their move loop): slot 1 counts the move-loop refutations from zero.
+        let children = engine.cutoff_cnt[1];
+        assert!((1..20).contains(&children), "slot 1 = {children}");
+        // Slots 2 and 3 are cleared by the root and its children; slot 4 by the ply-2 nodes.
+        for p in 2..=4 {
+            assert!(
+                engine.cutoff_cnt[p] < 20,
+                "slot {p} = {}",
+                engine.cutoff_cnt[p]
+            );
+        }
+
+        let board = Board::from_fen("r5k1/5ppp/8/8/8/8/1R3PPP/1R4K1 w - - 0 1").unwrap();
+        let result = SearchEngine::new().search(&board, SearchLimits::depth(6));
+        assert_eq!(mate_in(result.score), Some(2), "score {}", result.score);
     }
 
     #[test]

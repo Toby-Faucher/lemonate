@@ -1,0 +1,9 @@
+# Cutoff-count LMR: reduce a late move more when its earlier siblings kept failing high (exp 0129)
+
+Stockfish counts the beta cutoffs of the nodes at each ply (`cutoffCnt`): a node clears the count two plies down when it starts, and every move-loop fail high adds one to its own ply's count. When a node is about to search a late move, the count one ply down tells how many of its earlier children (and of its earlier siblings' children) refuted their parent's move. Many refutations there mean the opponent has plenty of good answers in this part of the tree, so one more late move here is unlikely to be the exception: reduce it more. Lemonate gets the same counter (`cutoff_cnt`, one `u8` per ply) and, at a non-PV node, a late quiet move whose ply-down count is above `CUTOFF_CNT_LMR_THRESHOLD` (3) gets `CUTOFF_CNT_LMR` (1) more ply of reduction, on top of the table, history, `!improving`, discrepancy and 0126's cut-node terms. Both are new tunables. The root also clears its children's slot so the count does not carry over between iterations.
+
+Hypothesis: the effort saved on late moves in refutation-rich subtrees outweighs the rare tactic they hide, for a gain of at least 0 Elo. Stockfish's history: 2429e162 ("Increase reduction if next ply has a lot of fail high", `cutoffCnt > 3 && !PvNode`, +1 ply) passed STC +1.8 Elo and LTC +1.1 Elo; ba06c480 (an all-node term on top) another +1.8 / +1.2. Master still uses it (`r += 257 + 1061 * (cutoffCnt > 2) + 1154 * allNode`, in 1/1024 ply). This experiment uses the original rule (count > 3, non-PV only): master's form (count > 2, every node) took `bench 12` from 939,913 to 618,550 nodes on top of 0126, a much bigger change than Stockfish ever tested in one step.
+
+Bounds: [0, 10] (gain experiment), logistic Elo, pentanomial, 10+0.1, fastchess on bawn. Built on exp/0126-cut-node-lmr (6ece83f), which is built on main 1f94c7f; base for the SPRT: 0126's head.
+
+bench 12 nodes: 939,913 (0126) -> 885,003.
