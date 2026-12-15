@@ -13,9 +13,10 @@ use std::process::Command;
 /// FNV-1a 64 of the files that the trainer writes for [`BASE_ARGS`] with no recipe flags: the
 /// quantised net and the float weights. They were regenerated when the validation set became
 /// whole games (the old split took random positions), the one change that alters a default run;
-/// from then on they pin the default run against the recipe flags.
-const REFERENCE_NET_HASH: u64 = 0x4b21_7042_aadc_288d;
-const REFERENCE_F32_HASH: u64 = 0x924e_c095_6a07_7f0b;
+/// from then on they pin the default run against the recipe flags. Regenerated again when `HIDDEN` went
+/// from 256 to 384 (net 10d): the width is part of every written file.
+const REFERENCE_NET_HASH: u64 = 0xfc83_92be_3f11_8de8;
+const REFERENCE_F32_HASH: u64 = 0x6e29_eeb2_c3dc_3ff0;
 
 const BASE_ARGS: [&str; 12] = [
     "--epochs",

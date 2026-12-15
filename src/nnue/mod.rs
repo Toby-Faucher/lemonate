@@ -1570,9 +1570,9 @@ mod tests {
 
     /// The legacy payload: feature part, output row, output bias.
     fn legacy_parts() -> (&'static [u8], &'static [u8], &'static [u8]) {
-        let fixed = 2 * (INPUTS * HIDDEN + HIDDEN);
+        let fixed = 2 * (INPUTS * V1_HIDDEN + V1_HIDDEN);
         let (feat, rest) = LEGACY.split_at(fixed);
-        let (ow, ob) = rest.split_at(2 * 2 * HIDDEN);
+        let (ow, ob) = rest.split_at(2 * 2 * V1_HIDDEN);
         (feat, ow, ob)
     }
 
@@ -1587,7 +1587,11 @@ mod tests {
     /// A v2 net built from the legacy net with a different output row and bias per bucket.
     fn bucketed_bytes() -> Vec<u8> {
         let (feat, ow, ob) = legacy_parts();
-        let mut v = NetHeader::current().to_bytes().to_vec();
+        let header = NetHeader {
+            hidden: V1_HIDDEN as u16,
+            ..NetHeader::current()
+        };
+        let mut v = header.to_bytes().to_vec();
         v.extend_from_slice(feat);
         for b in 0..BUCKETS {
             v.extend(scaled(ow, b as i16 + 1));
@@ -1600,9 +1604,9 @@ mod tests {
     }
 
     /// Byte offset of output weight `k` of bucket 0 in `bucketed_bytes()`.
-    const V2_OW: usize = HEADER_SIZE + 2 * (INPUTS * HIDDEN + HIDDEN);
+    const V2_OW: usize = HEADER_SIZE + 2 * (INPUTS * V1_HIDDEN + V1_HIDDEN);
     /// ... and in the legacy file.
-    const V1_OW: usize = 2 * (INPUTS * HIDDEN + HIDDEN);
+    const V1_OW: usize = 2 * (INPUTS * V1_HIDDEN + V1_HIDDEN);
 
     fn patched(bytes: &[u8], at: usize, v: &[u8]) -> Vec<u8> {
         let mut b = bytes.to_vec();
@@ -1725,8 +1729,8 @@ mod tests {
     fn out_of_range_output_weights_are_rejected() {
         let v2 = bucketed_bytes();
         for (at, base) in [(V2_OW, &v2), (V1_OW, &LEGACY.to_vec())] {
-            // The last weight of the bucket-0 row and of the HIDDEN-th ("them") half.
-            for k in [0, HIDDEN, 2 * HIDDEN - 1] {
+            // The last weight of the bucket-0 row and of the V1_HIDDEN-th ("them") half.
+            for k in [0, V1_HIDDEN, 2 * V1_HIDDEN - 1] {
                 let at = at + 2 * k;
                 for ok in [127i16, -127, 0] {
                     Network::from_bytes(&patched(base, at, &ok.to_le_bytes())).unwrap();
@@ -1741,7 +1745,7 @@ mod tests {
             }
         }
         // Another bucket's row is checked too.
-        let at = V2_OW + 2 * (2 * HIDDEN) * 5 + 2 * 17;
+        let at = V2_OW + 2 * (2 * V1_HIDDEN) * 5 + 2 * 17;
         assert_eq!(
             err(&patched(&v2, at, &(-200i16).to_le_bytes())),
             NetError::OutputWeightRange(-200)
@@ -1777,9 +1781,9 @@ mod tests {
     /// A v1 net with zero feature weights, every feature bias 1.0 (so every hidden neuron is at
     /// QA) and every output weight `w`, with the given output bias.
     fn uniform_net(w: i16, ob: i16) -> Box<Network> {
-        let mut v = vec![0u8; 2 * INPUTS * HIDDEN];
-        v.extend((0..HIDDEN).flat_map(|_| (QA as i16).to_le_bytes()));
-        v.extend((0..2 * HIDDEN).flat_map(|_| w.to_le_bytes()));
+        let mut v = vec![0u8; 2 * INPUTS * V1_HIDDEN];
+        v.extend((0..V1_HIDDEN).flat_map(|_| (QA as i16).to_le_bytes()));
+        v.extend((0..2 * V1_HIDDEN).flat_map(|_| w.to_le_bytes()));
         v.extend_from_slice(&ob.to_le_bytes());
         Network::from_bytes(&v).unwrap()
     }
@@ -1788,7 +1792,7 @@ mod tests {
     /// halves of `QA * QA * w` per active neuron, then the same two truncating divisions.
     fn wide_output(w: i128, ob: i128) -> i128 {
         let (qa, qb, scale) = (i128::from(QA), i128::from(QB), i128::from(SCALE));
-        let sum = 2 * HIDDEN as i128 * qa * qa * w;
+        let sum = 2 * V1_HIDDEN as i128 * qa * qa * w;
         (sum / qa + ob) * scale / (qa * qb)
     }
 
@@ -1814,12 +1818,12 @@ mod tests {
     /// A v1 net with zero feature weights except `weights` (`[feature][neuron] = w`), feature
     /// bias `bias` on neuron 0 and zero elsewhere.
     fn accumulator_net(bias: i16, weights: &[(usize, usize, i16)]) -> Vec<u8> {
-        let mut v = vec![0u8; 2 * (INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN + 1)];
+        let mut v = vec![0u8; 2 * (INPUTS * V1_HIDDEN + V1_HIDDEN + 2 * V1_HIDDEN + 1)];
         for &(feature, neuron, w) in weights {
-            let at = 2 * (feature * HIDDEN + neuron);
+            let at = 2 * (feature * V1_HIDDEN + neuron);
             v[at..at + 2].copy_from_slice(&w.to_le_bytes());
         }
-        let at = 2 * INPUTS * HIDDEN;
+        let at = 2 * INPUTS * V1_HIDDEN;
         v[at..at + 2].copy_from_slice(&bias.to_le_bytes());
         v
     }
