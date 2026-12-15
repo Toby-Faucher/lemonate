@@ -20,6 +20,23 @@ pub struct AttackTable {
     pub bishop_magics: [Magic; 64],
 }
 
+/// Index of `blockers` within one square's slice of a slider attack table, below
+/// `magic.table_size()`. With BMI2 (target-cpu builds) this is PEXT of the relevant blockers,
+/// otherwise the magic multiply-shift. The tables are built with the same function, so
+/// both give the same attacks.
+#[inline(always)]
+pub fn slider_index(magic: &Magic, blockers: Bitboard) -> usize {
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        // SAFETY: the bmi2 target feature is enabled at compile time.
+        unsafe { std::arch::x86_64::_pext_u64(blockers.0, magic.mask.0) as usize }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    {
+        magic.hash(blockers)
+    }
+}
+
 // Helper functions
 pub fn generate_blocker_board(index: usize, mask: Bitboard) -> Bitboard {
     let mut blockers = Bitboard::EMPTY;
@@ -65,16 +82,24 @@ impl AttackTable {
         }
     }
 
+    #[inline(always)]
     pub fn rook_attacks(&self, square: Square, blockers: Bitboard) -> Bitboard {
         let magic = &self.rook_magics[square.index()];
-        let hash = magic.hash(blockers);
-        self.rook_attacks[magic.offset as usize + hash]
+        let index = magic.offset as usize + slider_index(magic, blockers);
+        debug_assert!(index < self.rook_attacks.len());
+        // SAFETY: `slider_index` is below `magic.table_size()` (a PEXT result has at most
+        // `mask` bits; a magic hash is shifted down to that many bits), and the table holds
+        // `offset + table_size` entries for every square (see `build_rook_table`).
+        unsafe { *self.rook_attacks.get_unchecked(index) }
     }
 
+    #[inline(always)]
     pub fn bishop_attacks(&self, square: Square, blockers: Bitboard) -> Bitboard {
         let magic = &self.bishop_magics[square.index()];
-        let hash = magic.hash(blockers);
-        self.bishop_attacks[magic.offset as usize + hash]
+        let index = magic.offset as usize + slider_index(magic, blockers);
+        debug_assert!(index < self.bishop_attacks.len());
+        // SAFETY: as in `rook_attacks`.
+        unsafe { *self.bishop_attacks.get_unchecked(index) }
     }
 
     pub fn knight_attacks(&self, square: Square) -> Bitboard {
@@ -137,8 +162,7 @@ fn build_rook_table(magics: &[Magic; 64]) -> Box<[Bitboard]> {
             let blockers = generate_blocker_board(blocker_idx, mask);
             let attacks = calculate_rook_attacks(square, blockers);
 
-            let hash = magic.hash(blockers);
-            table[magic.offset as usize + hash] = attacks;
+            table[magic.offset as usize + slider_index(magic, blockers)] = attacks;
         }
     }
 
@@ -161,8 +185,7 @@ fn build_bishop_table(magics: &[Magic; 64]) -> Box<[Bitboard]> {
             let blockers = generate_blocker_board(blocker_idx, mask);
             let attacks = calculate_bishop_attacks(square, blockers);
 
-            let hash = magic.hash(blockers);
-            table[magic.offset as usize + hash] = attacks;
+            table[magic.offset as usize + slider_index(magic, blockers)] = attacks;
         }
     }
 
