@@ -343,8 +343,13 @@ fn decode_for(arch: InputArch, cb: &ChessBoard, wdl: f32) -> Sample {
         s.len += 1;
     }
     let score = sigmoid(f32::from(cb.score) / SCALE as f32);
-    let result = f32::from(cb.result) / 2.0;
-    s.target = (1.0 - wdl) * score + wdl * result;
+    s.target = if cb.has_result() {
+        let result = f32::from(cb.result) / 2.0;
+        (1.0 - wdl) * score + wdl * result
+    } else {
+        // No game (an imported evaluation): the score is the whole target.
+        score
+    };
     s
 }
 
@@ -482,16 +487,7 @@ fn load_val_file(path: &std::path::Path, train_dirs: &[PathBuf]) -> Result<ValFi
 /// the same board to the net, and the same key. With 100M positions the chance of one false
 /// match is about 3 in 10,000.
 fn board_key(cb: &ChessBoard) -> u64 {
-    let b = cb.to_bytes();
-    let mut h = 0x9E37_79B9_7F4A_7C15u64;
-    for w in b[..24].as_chunks::<8>().0 {
-        h ^= u64::from_le_bytes(*w);
-        // splitmix64 finaliser
-        h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        h ^= h >> 31;
-    }
-    h
+    cb.board_key()
 }
 
 /// Removes every board that repeats an earlier one (the first copy stays, order is kept) and
@@ -939,7 +935,8 @@ fn loss_only(p: &[f32], s: &Sample, power: f32) -> f32 {
 }
 
 /// Mean loss over `val` against the blended target (`wdl` as in training) and against the game
-/// result alone (`result / 2`), both `|error|^power`; NaN for an empty set. The sums run over
+/// result alone (`result / 2`), both `|error|^power`; NaN for an empty set. The result-only mean
+/// runs over the positions that have a result (not `RESULT_NONE`), NaN if none has. The sums run over
 /// fixed blocks of positions that are added in order, so the figures do not depend on `threads`
 /// and the same weights always give the same bits.
 #[cfg(test)]
@@ -962,18 +959,21 @@ fn val_losses_for(
     }
     let block_sum = |blk: &[ChessBoard]| {
         let mut acc = [0f32; 2 * H];
-        let (mut blend, mut result) = (0f64, 0f64);
+        let (mut blend, mut result, mut with_result) = (0f64, 0f64, 0usize);
         for b in blk {
             let s = decode_for(arch, b, wdl);
             let pred = sigmoid(forward(p, &s, &mut acc));
             blend += f64::from(power_loss(pred - s.target, power).0);
-            result += f64::from(power_loss(pred - f32::from(b.result) / 2.0, power).0);
+            if b.has_result() {
+                result += f64::from(power_loss(pred - f32::from(b.result) / 2.0, power).0);
+                with_result += 1;
+            }
         }
-        (blend, result)
+        (blend, result, with_result)
     };
     let blocks: Vec<&[ChessBoard]> = val.chunks(BLOCK).collect();
     let per = blocks.len().div_ceil(threads.max(1));
-    let sums: Vec<(f64, f64)> = std::thread::scope(|s| {
+    let sums: Vec<(f64, f64, usize)> = std::thread::scope(|s| {
         let handles: Vec<_> = blocks
             .chunks(per)
             .map(|group| s.spawn(|| group.iter().map(|b| block_sum(b)).collect::<Vec<_>>()))
@@ -983,10 +983,15 @@ fn val_losses_for(
             .flat_map(|h| h.join().unwrap())
             .collect()
     });
-    let (blend, result) = sums
+    let (blend, result, with_result) = sums
         .iter()
-        .fold((0.0, 0.0), |(a, b), (x, y)| (a + x, b + y));
-    (blend / val.len() as f64, result / val.len() as f64)
+        .fold((0.0, 0.0, 0), |(a, b, n), (x, y, m)| (a + x, b + y, n + m));
+    let result = if with_result == 0 {
+        f64::NAN
+    } else {
+        result / with_result as f64
+    };
+    (blend / val.len() as f64, result)
 }
 
 /// Running mean of weight vectors, summed in f64 so rounding does not depend on the count.
@@ -2700,6 +2705,46 @@ mod tests {
         assert!((first.0 - by_hand).abs() < 1e-9, "{} vs {by_hand}", first.0);
         let none = val_losses(&p, &[], 0.25, 2.0, 2);
         assert!(none.0.is_nan() && none.1.is_nan());
+    }
+
+    /// A record without a game result (`RESULT_NONE`, an imported evaluation) is fitted on its
+    /// score alone whatever `--wdl` is, and stays out of the result-only validation loss.
+    #[test]
+    fn records_without_a_result_use_the_score_alone() {
+        use lemonate::nnue::data::RESULT_NONE;
+        let mut rng = Rng(5);
+        let p = init(&mut rng, false);
+        let with: Vec<ChessBoard> = tiny_data();
+        let mut none = with.clone();
+        for b in &mut none {
+            b.result = RESULT_NONE;
+        }
+        for (w, n) in with.iter().zip(&none) {
+            let score = sigmoid(f32::from(w.score) / SCALE as f32);
+            assert_eq!(decode(n, 0.25).target, score);
+            assert_eq!(decode(n, 1.0).target, score);
+            assert_eq!(decode(w, 0.0).target, score);
+        }
+        // Mixed: the result-only loss is the one of the records with a result.
+        let mixed: Vec<ChessBoard> = with.iter().chain(&none).copied().collect();
+        let (blend_mixed, result_mixed) = val_losses(&p, &mixed, 0.25, 2.0, 3);
+        let (_, result_with) = val_losses(&p, &with, 0.25, 2.0, 3);
+        assert_eq!(result_mixed, result_with);
+        let by_hand = mixed
+            .iter()
+            .map(|b| f64::from(loss_only(&p, &decode(b, 0.25), 2.0)))
+            .sum::<f64>()
+            / mixed.len() as f64;
+        assert!(
+            (blend_mixed - by_hand).abs() < 1e-9,
+            "{blend_mixed} vs {by_hand}"
+        );
+        // Only records without a result: no result-only loss.
+        let (blend_none, result_none) = val_losses(&p, &none, 0.25, 2.0, 3);
+        assert!(
+            blend_none > 0.0 && result_none.is_nan(),
+            "{blend_none} {result_none}"
+        );
     }
 
     #[test]
