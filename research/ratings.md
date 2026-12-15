@@ -10,6 +10,7 @@ CCRL or FIDE; one 400-game gauntlet is good to about ±45, so only differences a
 | 2026-11-30 | c619c4c (net 7) | 2338 ± 43 | 1800 98-2-0, 2100 73-22-5, 2400 24-49-27, 2700 10-77-13 | nets 6 and 7 (+43, +38 in self-play) |
 | 2026-12-10 | ff5ab6b | 2382 ± 45 | 1800 95-5-0, 2100 74-16-10, 2400 34-47-19, 2700 10-62-28 | SPSA search tune (+39), ProbCut fix (+26.5), speed work, SMP stop |
 | 2026-12-11 | 3988a37 | **2371 ± 43** | 1800 96-4-0, 2100 75-14-11, 2400 28-51-21, 2700 12-66-22 | history LMR in 1/1024 ply (+13.0), correction history (+12.1; +20.1 combined) |
+| 2026-12-14 | 1f94c7f (net 10a) | **2515 ± 42** | 2100 84-6-10, 2400 34-44-22, 2700 17-54-29, 2850 18-57-25 | net 8 (+13.6), futility on the reduced depth (+11.9), material scaling, discrepancy LMR (+14.7), net 9 buckets (+19.3), net 10a v3 inputs (+10.0), movegen speed work |
 
 2026-12-10: no game lost on time (360 adjudicated, 40 played out). +45 over the net 7 row and +54
 over the net 5 row, inside one error bar of each; the 2400 anchor moved most (24 to 34 wins). As
@@ -20,3 +21,9 @@ history LMR (+13.0) and correction history (+12.1, +20.1 on top of it) passed SP
 well inside the ±45 noise of either gauntlet (the 2700 anchor went 10 to 12 wins, 2400 went 34 to
 28). Two 400-game gauntlets cannot resolve a ~30-point change; self-play SPRTs are the measure of
 that. +33 over the net 7 row.
+
+2026-12-14: +144 over the 3988a37 row (error of the difference about ±60), the first row with net 10a and the
+first against the 2850 anchor (the top of Stockfish 15.1's `UCI_Elo` range), which replaces the 1800 anchor that
+had stopped telling anything (96-4-0). Anchors 2100, 2400, 2700 and 2850, 100 games each at 10+0.1, fastchess on
+bawn; 60 commits since the last row. The gauntlet is the yardstick for the goal of reaching Magnus level: at 2700 the engine scores 17-54-29 and at 2850
+18-57-25, so the fit puts it about 335 points below the 2850 anchor.
