@@ -27,7 +27,7 @@ pub const INPUTS: usize = 768;
 /// Most king buckets a v3 net may have; the king bucket counts a v3 net may have are 1, 2 and 4.
 pub const MAX_KING_BUCKETS: usize = 4;
 /// Hidden neurons per side.
-pub const HIDDEN: usize = 384;
+pub const HIDDEN: usize = 512;
 /// Output layers; the one used for a position depends on its piece count, see [`bucket`].
 pub const BUCKETS: usize = 8;
 /// Quantisation of the feature weights and accumulators: 1.0 is stored as QA.
@@ -1723,13 +1723,14 @@ mod tests {
         // Wrong payload size for the claimed hidden size.
         assert_eq!(err(&patched(&good, 8, &[128, 0])), NetError::BadSize);
         // A v2 header with more hidden neurons than this build has.
+        let too_wide = HIDDEN as u16 + 128;
         let mut wide = NetHeader {
-            hidden: 512,
+            hidden: too_wide,
             ..NetHeader::current()
         };
         let mut bytes = wide.to_bytes().to_vec();
         bytes.resize(HEADER_SIZE + 2 * wide.payload_words() as usize, 0);
-        assert_eq!(err(&bytes), NetError::HiddenTooLarge(512));
+        assert_eq!(err(&bytes), NetError::HiddenTooLarge(usize::from(too_wide)));
         wide.hidden = 0;
         assert_eq!(err(&wide.to_bytes()), NetError::BadSize);
     }
