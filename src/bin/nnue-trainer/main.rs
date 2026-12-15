@@ -24,9 +24,14 @@
 //! - `--sam-rho F`: sharpness-aware minimisation (Foret et al. 2021): each batch takes its Adam
 //!   step with the gradient at the weights moved by `F` along the batch gradient (2 passes per
 //!   batch).
+//! - `--stream [--shuffle-buffer N] [--stream-chunk N]`: read the data in chunks instead of
+//!   loading it, so memory is bounded by the shuffle buffer and not by the amount of data (see
+//!   the `stream` module).
 //!
 //! Every run logs the validation loss against the blended target (`val`, the quantity trained
 //! on) and against the game result alone (`val_result`).
+
+mod stream;
 
 use lemonate::nnue::data::{ChessBoard, RECORD_SIZE};
 use lemonate::nnue::{
@@ -75,6 +80,12 @@ struct Config {
     dedupe: bool,
     /// Sharpness-aware minimisation radius (0: off), see [`sam_perturb`].
     sam_rho: f32,
+    /// Read the data in chunks instead of holding it, see the `stream` module.
+    stream: bool,
+    /// Positions the streaming shuffle buffer holds.
+    shuffle_buffer: usize,
+    /// Positions per chunk, the unit the streaming mode reads and orders.
+    stream_chunk: usize,
 }
 
 impl Default for Config {
@@ -99,6 +110,9 @@ impl Default for Config {
             val_file: None,
             dedupe: false,
             sam_rho: 0.0,
+            stream: false,
+            shuffle_buffer: stream::DEFAULT_SHUFFLE_BUFFER,
+            stream_chunk: stream::DEFAULT_CHUNK,
         }
     }
 }
@@ -106,7 +120,8 @@ impl Default for Config {
 const USAGE: &str = "usage: nnue-trainer --data DIR [--data DIR ...] --out FILE [--epochs 40] \
 [--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N] \
 [--init FILE.f32 [--replicate-output]] [--avg-last N] [--init-sparse] [--loss-power 2.0] \
-[--val FILE.bin] [--dedupe] [--sam-rho 0]
+[--val FILE.bin] [--dedupe] [--sam-rho 0] [--stream [--shuffle-buffer 50000000] \
+[--stream-chunk 65536]]
        nnue-trainer --data DIR [--data DIR ...] --stats [--limit N]";
 
 fn parse_args() -> Result<Config, String> {
@@ -116,6 +131,8 @@ fn parse_args() -> Result<Config, String> {
 fn parse_from(args: &[String]) -> Result<Config, String> {
     let mut cfg = Config::default();
     let mut validation_given = false;
+    // The first of --shuffle-buffer and --stream-chunk on the line; both need --stream.
+    let mut stream_only: Option<&str> = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -133,6 +150,10 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             }
             "--dedupe" => {
                 cfg.dedupe = true;
+                continue;
+            }
+            "--stream" => {
+                cfg.stream = true;
                 continue;
             }
             _ => {}
@@ -161,6 +182,14 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             "--avg-last" => cfg.avg_last = v.parse().map_err(|_| bad.clone())?,
             "--loss-power" => cfg.loss_power = v.parse().map_err(|_| bad.clone())?,
             "--sam-rho" => cfg.sam_rho = v.parse().map_err(|_| bad.clone())?,
+            "--shuffle-buffer" => {
+                cfg.shuffle_buffer = v.parse().map_err(|_| bad.clone())?;
+                stream_only.get_or_insert("--shuffle-buffer");
+            }
+            "--stream-chunk" => {
+                cfg.stream_chunk = v.parse().map_err(|_| bad.clone())?;
+                stream_only.get_or_insert("--stream-chunk");
+            }
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
@@ -225,6 +254,28 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             "--sam-rho {} must be a finite number of at least 0 (0 is off)",
             cfg.sam_rho
         ));
+    }
+    if let (false, Some(flag)) = (cfg.stream, stream_only) {
+        return Err(format!("{flag} only applies with --stream"));
+    }
+    if cfg.stream {
+        if cfg.dedupe {
+            return Err(
+                "--dedupe cannot be combined with --stream: finding repeated boards \
+                        needs every board in memory (--val still counts the training boards \
+                        that are in its file)"
+                    .into(),
+            );
+        }
+        if cfg.stream_chunk == 0 {
+            return Err("--stream-chunk must be at least 1".into());
+        }
+        if cfg.shuffle_buffer < cfg.stream_chunk {
+            return Err(format!(
+                "--shuffle-buffer {} must be at least --stream-chunk {}: a whole chunk has to fit in the buffer",
+                cfg.shuffle_buffer, cfg.stream_chunk
+            ));
+        }
     }
     Ok(cfg)
 }
@@ -512,6 +563,38 @@ fn sha256_hex(data: &[u8]) -> String {
     h.iter().map(|x| format!("{x:08x}")).collect()
 }
 
+/// Picks the games of the validation set: `sizes[g]` is the number of positions of game `g`
+/// (games in order of first appearance) and `total` the number of positions in all. Games are
+/// taken in a seeded random order until about `fraction` of the positions (at most 200,000) are
+/// chosen; a game that would take the set past twice that, or leave nothing to train on, is left
+/// out. Returns which games are in, the positions they hold and how many games there are. Both
+/// the in-memory split and `--stream` call this, so they hold out the same games for a seed.
+fn choose_val_games(
+    sizes: &[usize],
+    total: usize,
+    fraction: f64,
+    rng: &mut Rng,
+) -> (Vec<bool>, usize, usize) {
+    let target = ((total as f64 * fraction) as usize).min(200_000);
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    rng.shuffle(&mut order);
+    let mut chosen = vec![false; sizes.len()];
+    let (mut taken, mut n_games) = (0, 0);
+    for g in order {
+        if taken >= target {
+            break;
+        }
+        let len = sizes[g];
+        if taken + len > 2 * target || taken + len >= total {
+            continue;
+        }
+        taken += len;
+        n_games += 1;
+        chosen[g] = true;
+    }
+    (chosen, taken, n_games)
+}
+
 /// Splits off a validation set made of whole games, so no game has positions on both sides.
 ///
 /// A position's game is its file and the game id `datagen` stores in the record (see
@@ -527,7 +610,6 @@ fn split_by_game(
 ) -> (Vec<ChessBoard>, Vec<ChessBoard>, usize) {
     let Loaded { mut boards, files } = data;
     let total = boards.len();
-    let target = ((total as f64 * fraction) as usize).min(200_000);
     // Games in order of first appearance, each a list of runs of consecutive positions.
     let mut index: HashMap<(u32, u32), usize> = HashMap::new();
     let mut games: Vec<(usize, Vec<Range<usize>>)> = Vec::new();
@@ -546,22 +628,14 @@ fn split_by_game(
         games[g].1.push(start..end);
         start = end;
     }
-    let mut order: Vec<usize> = (0..games.len()).collect();
-    rng.shuffle(&mut order);
+    let sizes: Vec<usize> = games.iter().map(|g| g.0).collect();
+    let (val_game, taken, n_games) = choose_val_games(&sizes, total, fraction, rng);
     let mut is_val = vec![false; total];
-    let (mut taken, mut n_games) = (0, 0);
-    for g in order {
-        if taken >= target {
-            break;
-        }
-        let (len, runs) = &games[g];
-        if taken + len > 2 * target || taken + len >= total {
-            continue;
-        }
-        taken += len;
-        n_games += 1;
-        for r in runs {
-            is_val[r.clone()].fill(true);
+    for (g, (_, runs)) in games.iter().enumerate() {
+        if val_game[g] {
+            for r in runs {
+                is_val[r.clone()].fill(true);
+            }
         }
     }
     let mut val = Vec::with_capacity(taken);
@@ -836,30 +910,57 @@ impl WeightAvg {
     }
 }
 
+/// The positions of one batch: picked out of the whole training set by index (the in-memory
+/// mode, which shuffles an index list) or already contiguous (the streaming mode, which shuffles
+/// the positions of its buffer in place).
+#[derive(Clone, Copy)]
+enum Batch<'a> {
+    Indexed(&'a [ChessBoard], &'a [u32]),
+    Slice(&'a [ChessBoard]),
+}
+
+impl<'a> Batch<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Batch::Indexed(_, idx) => idx.len(),
+            Batch::Slice(boards) => boards.len(),
+        }
+    }
+
+    fn get(&self, k: usize) -> &'a ChessBoard {
+        match *self {
+            Batch::Indexed(boards, idx) => &boards[idx[k] as usize],
+            Batch::Slice(boards) => &boards[k],
+        }
+    }
+}
+
 /// Gradient of the mean loss over `batch` at `params`, written to `total`; returns the summed
 /// loss. Each thread sums its slice of the batch, then the slices are added in thread order, so
 /// the result depends on the data, the weights and `grads.len()` and on nothing else.
 fn batch_gradient(
     params: &[f32],
-    train: &[ChessBoard],
-    batch: &[u32],
+    batch: Batch,
     wdl: f32,
     power: f32,
     grads: &mut [Vec<f32>],
     total: &mut [f32],
 ) -> f64 {
     let per = batch.len().div_ceil(grads.len());
+    let parts = (0..batch.len())
+        .step_by(per)
+        .map(|start| start..(start + per).min(batch.len()));
     let losses: Vec<f64> = std::thread::scope(|s| {
         let handles: Vec<_> = grads
             .iter_mut()
-            .zip(batch.chunks(per))
+            .zip(parts)
             .map(|(g, part)| {
                 s.spawn(move || {
                     g.fill(0.0);
                     let mut acc = [0f32; 2 * H];
                     let mut l = 0f64;
-                    for &i in part {
-                        let smp = decode(&train[i as usize], wdl);
+                    for k in part {
+                        let smp = decode(batch.get(k), wdl);
                         l += f64::from(backward(params, &smp, g, &mut acc, power));
                     }
                     l
@@ -1014,6 +1115,39 @@ fn print_bucket_stats(counts: &[u64; BUCKETS]) {
     }
 }
 
+/// The weights a run starts from: the `--init` file or a random net (exits on a bad file).
+fn starting_weights(cfg: &Config, rng: &mut Rng) -> Vec<f32> {
+    match &cfg.init {
+        Some(path) => load_init(path, cfg.replicate_output).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }),
+        None => init(rng, cfg.init_sparse),
+    }
+}
+
+/// Says which recipe options are on.
+fn log_recipe(cfg: &Config) {
+    if cfg.loss_power != 2.0 {
+        eprintln!(
+            "loss |error|^{} (train and val columns use it)",
+            cfg.loss_power
+        );
+    }
+    if cfg.sam_rho > 0.0 {
+        eprintln!(
+            "sharpness-aware minimisation, rho {} (two gradient passes per batch)",
+            cfg.sam_rho
+        );
+    }
+    if cfg.avg_last > 0 {
+        eprintln!(
+            "exporting the mean of the weights after each of the last {} epochs",
+            cfg.avg_last
+        );
+    }
+}
+
 fn main() {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -1022,6 +1156,9 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if cfg.stream {
+        return stream_main(&cfg);
+    }
     let t0 = Instant::now();
     let mut rng = Rng(cfg.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut data = load_dirs(&cfg.data, cfg.limit).unwrap_or_else(|e| {
@@ -1111,34 +1248,141 @@ fn main() {
         std::process::exit(1);
     }
 
-    let p = match &cfg.init {
-        Some(path) => load_init(path, cfg.replicate_output).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }),
-        None => init(&mut rng, cfg.init_sparse),
-    };
-    if cfg.loss_power != 2.0 {
-        eprintln!(
-            "loss |error|^{} (train and val columns use it)",
-            cfg.loss_power
-        );
-    }
-    if cfg.sam_rho > 0.0 {
-        eprintln!(
-            "sharpness-aware minimisation, rho {} (two gradient passes per batch)",
-            cfg.sam_rho
-        );
-    }
-    if cfg.avg_last > 0 {
-        eprintln!(
-            "exporting the mean of the weights after each of the last {} epochs",
-            cfg.avg_last
-        );
-    }
+    let p = starting_weights(&cfg, &mut rng);
+    log_recipe(&cfg);
     run_training(&cfg, train, val, p, &mut rng, |export| {
         save(&cfg, export, "")
     });
+    eprintln!(
+        "done in {:.0} s, wrote {}",
+        t0.elapsed().as_secs_f64(),
+        cfg.out.display()
+    );
+}
+
+/// `--stream`: the same run as `main`, with the data read in chunks (see the `stream` module).
+/// Nothing but the positions of the validation set and one shuffle buffer is held in memory.
+fn stream_main(cfg: &Config) {
+    let t0 = Instant::now();
+    let die = |e: String| -> ! {
+        eprintln!("{e}");
+        std::process::exit(2);
+    };
+    // The same seeding and draws as the in-memory run, so the split and the start are the same.
+    let mut rng = Rng(cfg.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let files = bin_files(&cfg.data).unwrap_or_else(|e| die(e));
+    let val_file = cfg
+        .val_file
+        .as_ref()
+        .map(|path| load_val_file(path, &cfg.data).unwrap_or_else(|e| die(e)));
+    let val_keys: HashSet<u64> = val_file
+        .iter()
+        .flat_map(|v| v.boards.iter().map(board_key))
+        .collect();
+    let scan =
+        stream::scan(&files, cfg.limit, cfg.stream_chunk, &val_keys).unwrap_or_else(|e| die(e));
+    let total = scan.total;
+    if val_file.is_some() {
+        eprintln!(
+            "{} of {total} training positions are also a board of the --val file (--dedupe is not available with --stream)",
+            scan.overlap
+        );
+    }
+    print_bucket_stats(&scan.buckets);
+    if cfg.stats {
+        return;
+    }
+    let (val_games, train_len, taken, val_games_n) = match &val_file {
+        Some(v) => {
+            eprintln!(
+                "validation file {}: {} positions, sha256 {}",
+                cfg.val_file.as_ref().unwrap().display(),
+                v.boards.len(),
+                v.sha256
+            );
+            (HashSet::new(), total, 0, 0)
+        }
+        None => {
+            let (chosen, taken, n_games) =
+                choose_val_games(&scan.sizes, total, cfg.validation, &mut rng);
+            let games: HashSet<(u32, u32)> = scan
+                .keys
+                .iter()
+                .zip(&chosen)
+                .filter(|(_, c)| **c)
+                .map(|(k, _)| *k)
+                .collect();
+            (games, total - taken, taken, n_games)
+        }
+    };
+    let (units, n_files) = (scan.units.len(), files.len());
+    let mut stream = scan.into_stream(val_games, train_len, cfg.shuffle_buffer);
+    let val = match val_file {
+        Some(v) => v.boards,
+        None => stream.extract_val().unwrap_or_else(|e| die(e)),
+    };
+    if cfg.val_file.is_none() && val.len() != taken {
+        die(format!(
+            "read {} validation positions, the scan counted {taken}: the data changed since the scan",
+            val.len()
+        ));
+    }
+    if cfg.val_file.is_some() {
+        eprintln!(
+            "loaded {total} positions ({total} train, {} validation from the --val file) in {:.1} s; hidden {H}, {BUCKETS} buckets, {} threads",
+            val.len(),
+            t0.elapsed().as_secs_f64(),
+            cfg.threads
+        );
+    } else {
+        eprintln!(
+            "loaded {total} positions ({train_len} train, {} validation from {val_games_n} whole game(s)) in {:.1} s; hidden {H}, {BUCKETS} buckets, {} threads",
+            val.len(),
+            t0.elapsed().as_secs_f64(),
+            cfg.threads
+        );
+    }
+    eprintln!(
+        "streaming: shuffle buffer {} positions ({:.2} GB), {units} chunks of up to {} positions in {n_files} file(s); every epoch reads the data once, nothing else is held",
+        stream.capacity(),
+        stream.capacity().min(total) as f64 * RECORD_SIZE as f64 / 1e9,
+        cfg.stream_chunk
+    );
+    if val.is_empty() && cfg.validation > 0.0 && cfg.val_file.is_none() {
+        eprintln!(
+            "warning: no validation set: the data has too few games (files without game ids count as one game each)"
+        );
+    }
+    if train_len == 0 {
+        eprintln!("no training data");
+        std::process::exit(1);
+    }
+
+    let p = starting_weights(cfg, &mut rng);
+    log_recipe(cfg);
+    let trained = run_epochs(
+        cfg,
+        train_len,
+        &val,
+        p,
+        |export| save(cfg, export, ""),
+        |_, step: &mut dyn FnMut(Batch)| {
+            // One RNG per epoch, drawn from the run's: the order is a function of the seed.
+            let mut epoch_rng = Rng(rng.next() | 1);
+            stream.epoch(&mut epoch_rng, cfg.batch, &mut |b| step(Batch::Slice(b)))
+        },
+    );
+    if let Err(e) = trained {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+    eprintln!(
+        "streamed {} buffers per epoch, at most {} of {} positions at once ({} allocated)",
+        stream.blocks(),
+        stream.peak(),
+        stream.capacity(),
+        stream.allocated()
+    );
     eprintln!(
         "done in {:.0} s, wrote {}",
         t0.elapsed().as_secs_f64(),
@@ -1155,10 +1399,38 @@ fn run_training(
     cfg: &Config,
     train: &[ChessBoard],
     val: &[ChessBoard],
-    mut p: Vec<f32>,
+    p: Vec<f32>,
     rng: &mut Rng,
-    mut on_epoch: impl FnMut(&[f32]),
+    on_epoch: impl FnMut(&[f32]),
 ) -> Vec<f32> {
+    let mut order: Vec<u32> = (0..train.len() as u32).collect();
+    run_epochs(
+        cfg,
+        train.len(),
+        val,
+        p,
+        on_epoch,
+        |_, step: &mut dyn FnMut(Batch)| {
+            rng.shuffle(&mut order);
+            for batch in order.chunks(cfg.batch) {
+                step(Batch::Indexed(train, batch));
+            }
+            Ok(())
+        },
+    )
+    .expect("the in-memory epochs cannot fail")
+}
+
+/// The epoch loop behind both modes. `epoch_batches(epoch, step)` must call `step` once for each
+/// batch of the epoch, in order, over `n_train` positions in all; a failure ends the run.
+fn run_epochs(
+    cfg: &Config,
+    n_train: usize,
+    val: &[ChessBoard],
+    mut p: Vec<f32>,
+    mut on_epoch: impl FnMut(&[f32]),
+    mut epoch_batches: impl FnMut(usize, &mut dyn FnMut(Batch)) -> Result<(), String>,
+) -> Result<Vec<f32>, String> {
     let wdl = cfg.wdl;
     let power = cfg.loss_power;
     let mut adam = Adam {
@@ -1166,7 +1438,6 @@ fn run_training(
         v: vec![0.0; PARAMS],
         t: 0,
     };
-    let mut order: Vec<u32> = (0..train.len() as u32).collect();
     let mut grads: Vec<Vec<f32>> = (0..cfg.threads).map(|_| vec![0f32; PARAMS]).collect();
     let mut total = vec![0f32; PARAMS];
     let mut saved = if cfg.sam_rho > 0.0 {
@@ -1180,29 +1451,28 @@ fn run_training(
     for epoch in 0..cfg.epochs {
         let te = Instant::now();
         let lr = lr_at(cfg, epoch);
-        rng.shuffle(&mut order);
         let mut train_loss = 0f64;
-        for batch in order.chunks(cfg.batch) {
-            train_loss += batch_gradient(&p, train, batch, wdl, power, &mut grads, &mut total);
+        epoch_batches(epoch, &mut |batch: Batch| {
+            train_loss += batch_gradient(&p, batch, wdl, power, &mut grads, &mut total);
             if cfg.sam_rho > 0.0 {
                 // SAM: the step uses the gradient at the perturbed weights, then the weights
                 // go back to where they were. The train loss above is the unperturbed one.
                 saved.copy_from_slice(&p);
                 if sam_perturb(&mut p, &total, cfg.sam_rho) {
-                    batch_gradient(&p, train, batch, wdl, power, &mut grads, &mut total);
+                    batch_gradient(&p, batch, wdl, power, &mut grads, &mut total);
                     p.copy_from_slice(&saved);
                 }
             }
             adam.step(&mut p, &total, lr);
-        }
+        })?;
         let (val_now, val_result) = val_losses(&p, val, wdl, power, cfg.threads);
         let secs = te.elapsed().as_secs_f64();
         eprintln!(
             "epoch {:>3}/{} lr {lr:.6} train {:.6} val {val_now:.6} val_result {val_result:.6} {secs:.1} s ({:.0} pos/s)",
             epoch + 1,
             cfg.epochs,
-            train_loss / train.len() as f64,
-            train.len() as f64 / secs
+            train_loss / n_train as f64,
+            n_train as f64 / secs
         );
         if cfg.avg_last > 0 && epoch + cfg.avg_last >= cfg.epochs {
             avg.add(&p);
@@ -1217,7 +1487,7 @@ fn run_training(
         }
         on_epoch(&export);
     }
-    export
+    Ok(export)
 }
 
 #[cfg(test)]
@@ -2145,5 +2415,129 @@ mod tests {
             "--val replaces the validation split, so it cannot be combined with --validation"
         );
         assert_eq!(parse(&["--val"]).unwrap_err(), "--val needs a value");
+    }
+
+    /// `--stream` is off by default; its two sizes need it and are checked against each other;
+    /// `--dedupe` (which needs every board in memory) is refused with it.
+    #[test]
+    fn stream_flags_are_parsed_and_checked() {
+        let off = parse(&[]).unwrap();
+        assert_eq!(
+            (off.stream, off.shuffle_buffer, off.stream_chunk),
+            (false, 50_000_000, 65_536)
+        );
+        let on = parse(&["--stream"]).unwrap();
+        assert_eq!(
+            (on.stream, on.shuffle_buffer, on.stream_chunk),
+            (true, 50_000_000, 65_536)
+        );
+        let sized = parse(&[
+            "--stream",
+            "--shuffle-buffer",
+            "1000000",
+            "--stream-chunk",
+            "4096",
+        ])
+        .unwrap();
+        assert_eq!(
+            (sized.shuffle_buffer, sized.stream_chunk),
+            (1_000_000, 4096)
+        );
+        // The buffer may be exactly one chunk.
+        parse(&["--stream", "--shuffle-buffer", "10", "--stream-chunk", "10"]).unwrap();
+        // The options that go with it: --val and --limit are fine; --val still replaces
+        // --validation.
+        let with_val = parse(&["--stream", "--val", "v.bin", "--limit", "5"]).unwrap();
+        assert_eq!(
+            (with_val.stream, with_val.val_file, with_val.limit),
+            (true, Some(PathBuf::from("v.bin")), 5)
+        );
+        assert_eq!(
+            parse(&["--stream", "--val", "v.bin", "--validation", "0"]).unwrap_err(),
+            "--val replaces the validation split, so it cannot be combined with --validation"
+        );
+
+        for (flags, want) in [
+            (
+                &["--shuffle-buffer", "100"][..],
+                "--shuffle-buffer only applies with --stream",
+            ),
+            (
+                &["--stream-chunk", "100"],
+                "--stream-chunk only applies with --stream",
+            ),
+            // The first of the two on the line is the one named.
+            (
+                &["--stream-chunk", "100", "--shuffle-buffer", "100"],
+                "--stream-chunk only applies with --stream",
+            ),
+            (
+                &["--stream", "--dedupe"],
+                "--dedupe cannot be combined with --stream: finding repeated boards needs every board in memory (--val still counts the training boards that are in its file)",
+            ),
+            (
+                &["--stream", "--stream-chunk", "0"],
+                "--stream-chunk must be at least 1",
+            ),
+            (
+                &["--stream", "--shuffle-buffer", "1000"],
+                "--shuffle-buffer 1000 must be at least --stream-chunk 65536: a whole chunk has to fit in the buffer",
+            ),
+            (
+                &[
+                    "--stream",
+                    "--shuffle-buffer",
+                    "99",
+                    "--stream-chunk",
+                    "100",
+                ],
+                "--shuffle-buffer 99 must be at least --stream-chunk 100: a whole chunk has to fit in the buffer",
+            ),
+            (
+                &["--stream", "--shuffle-buffer", "x"],
+                "--shuffle-buffer: bad value x",
+            ),
+            (
+                &["--stream", "--stream-chunk", "-4"],
+                "--stream-chunk: bad value -4",
+            ),
+            (
+                &["--stream", "--shuffle-buffer"],
+                "--shuffle-buffer needs a value",
+            ),
+        ] {
+            assert_eq!(parse(flags).unwrap_err(), want, "{flags:?}");
+        }
+    }
+
+    /// The in-memory validation split is `choose_val_games` plus marking the runs: for a seed
+    /// it still holds out exactly the games the shared function picks.
+    #[test]
+    fn choose_val_games_picks_whole_games_in_a_seeded_order() {
+        let sizes = [10usize, 40, 25, 5, 60, 30, 20, 10];
+        let total: usize = sizes.iter().sum();
+        let pick = |fraction: f64, seed: u64| {
+            let (chosen, taken, n) = choose_val_games(&sizes, total, fraction, &mut Rng(seed));
+            let by_hand: usize = sizes
+                .iter()
+                .zip(&chosen)
+                .filter(|(_, c)| **c)
+                .map(|(s, _)| s)
+                .sum();
+            assert_eq!(taken, by_hand);
+            assert_eq!(n, chosen.iter().filter(|c| **c).count());
+            (chosen, taken, n)
+        };
+        let (_, taken, n) = pick(0.25, 1);
+        assert!(
+            (total / 4..=total / 2).contains(&taken),
+            "{taken} of {total}"
+        );
+        assert!(n >= 1);
+        assert_eq!(pick(0.25, 1), pick(0.25, 1));
+        assert_ne!(pick(0.25, 1).0, pick(0.25, 2).0);
+        // Nothing wanted, nothing taken; never the whole data.
+        assert_eq!(pick(0.0, 1).1, 0);
+        assert!(pick(0.999, 1).1 < total);
     }
 }

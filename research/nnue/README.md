@@ -212,6 +212,61 @@ nnue-trainer --data DIR --out net.nnue --val ~/data/lemonate-nnue/val-9999.bin
 Use the same file, and the same search nodes as the training data, for every net being compared,
 and compare `val_result`.
 
+**Streaming from disk, `--stream` (2026-12-15).** The in-memory trainer holds every 32-byte record:
+120M positions are 3.9 GB, 1B are 32 GB, and bawn has 46 GB. `--stream` keeps memory bounded by a
+shuffle buffer and reads the files again every epoch, so the data can be many times the RAM. It is
+opt-in; without it the trainer is unchanged (`tests/nnue_trainer.rs` still pins the default run's
+hashes).
+
+```bash
+nnue-trainer --data DIR [--data DIR ...] --out net.nnue --stream --shuffle-buffer 50000000
+```
+
+- `--shuffle-buffer N` (default 50,000,000 positions, 1.6 GB): the most positions held at once.
+  `--stream-chunk N` (default 65,536 records, 2 MiB): the unit that is read and ordered; the buffer
+  must hold at least one. Both need `--stream`.
+- **Start-up scan:** one pass reads and validates every record exactly as the in-memory loader does
+  (the same errors naming the file and record) and keeps only counts: positions, the bucket table
+  (so `--stream --stats` works without loading anything), the games, and the chunks. Memory for
+  the games is about 50 bytes per game (about 150 positions each): 7M games for 1B positions,
+  350 MB, freed before training starts. `--limit N` keeps the first N positions in file-name order,
+  as before.
+- **Validation:** the held-out games come from the same function as the in-memory split, fed
+  the same game table and the same seeded RNG, so for a seed the validation set is the in-memory
+  mode's, position for position and in the same order (a test checks it, with and without game ids
+  and with `--limit`), and the RNG is in the same state afterwards, so the initial weights match
+  too. One more pass reads those games into memory (at most 400,000 positions). `--val FILE` works
+  as before: fixed file, its sha256 logged, `val` and `val_result` reported.
+- **Epochs:** the chunk order is shuffled with a seeded RNG every epoch (files and chunks both: a
+  chunk of any file can come next). The next chunks that fit are read, in file order so the disk is
+  read sequentially; the held-out games are skipped; the buffer is shuffled in place and trained
+  on in batches; then it is refilled. A chunk is never split, so every training position is in
+  exactly one buffer per epoch (a test checks it over several epochs, and an epoch that reads
+  another count than the scan found stops with "the data changed since the scan"). The buffer
+  holds at most `--shuffle-buffer` positions; the last batch of a buffer can be short.
+- **Shuffle quality:** positions mix inside a buffer of about N positions drawn from random chunks
+  of all files, not across buffers. At 50M of 1B that is a random 5% of the data, thousands of
+  chunks from every file. Datagen's output is in game order, so a small buffer or a huge chunk
+  shuffles less; do not use a buffer smaller than a few hundred games' worth of chunks. A buffer at
+  least as big as the data is one buffer per epoch: a full shuffle.
+- **Deterministic:** the order is a function of the data, `--seed`, `--stream-chunk` and
+  `--shuffle-buffer`; the threads only split each batch, as in memory. A run repeats bit for bit
+  for a seed and a thread count (tested at 2 and 3 threads), and the final lines of the log say
+  how many buffers an epoch took and the most positions the buffer held. The streamed net is not
+  the in-memory net for the same seed, since the order of the positions differs.
+- **`--dedupe` is not available** with `--stream` and is refused with the reason: finding
+  repeated boards needs a hash of every board (8 bytes each, 8 GB at 1B) or a pass that sorts
+  them. `--dedupe` did not help net 9 on validation (above), so streaming leaves it out rather than
+  approximate it. `--val` still counts the training boards that are also in the file (the line
+  "N of M training positions are also a board of the --val file"), which is a pass-time hash lookup,
+  but cannot remove them.
+- **Cost:** every epoch reads the whole data once, plus the scan and the validation pass at the
+  start. Reading is sequential inside each buffer, but it is not overlapped with training and the
+  in-place shuffle of the buffer takes a few seconds per 50M positions; both are small next to
+  the 45 s that 50M positions take to train at 1.1M positions/s. Not measured on 1B positions
+  yet. Overlapping the read with training (a second buffer) is the obvious next step if the disk
+  is slow.
+
 **Inference** (`src/nnue/mod.rs`): the net is embedded with `include_bytes!` from
 `nets/lemonate-1.nnue` (394,754 bytes while it is a headerless v1 net; a unit test checks that it loads). The search keeps a
 stack of accumulators (`NnueStack`): making a move only records it, and evaluating brings the
