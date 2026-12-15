@@ -765,6 +765,48 @@ fn stream_mode_trains_a_net_deterministically() {
     }
 }
 
+/// `--arch v3 --king-buckets 4` works with `--stream`: the net is a v3 file with 4 king buckets that
+/// the engine loads, the run repeats bit for bit, and it is not the plain streamed net.
+#[test]
+fn v3_trains_in_stream_mode() {
+    let v3 = [&STREAM[..], &["--arch", "v3", "--king-buckets", "4"]].concat();
+    let (net, f32s, log) = train_logged("stream-v3", &v3);
+    let (header, _) = NetHeader::parse(&net).unwrap();
+    assert_eq!(
+        (header.version, header.inputs, header.king_buckets),
+        (3, 3072, 4),
+        "{log}"
+    );
+    let network: &'static Network = Box::leak(Network::from_bytes(&net).unwrap());
+    assert_eq!(network.arch(), InputArch::Mirrored { king_buckets: 4 });
+    assert!(
+        log.contains("inputs v3: mirrored to the king's side, 4 king bucket(s)"),
+        "{log}"
+    );
+    assert!(log.contains("streamed 3 buffers per epoch"), "{log}");
+    assert_eq!(
+        log.lines().filter(|l| l.starts_with("epoch")).count(),
+        3,
+        "{log}"
+    );
+    assert!(
+        f32s.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .all(|w| w.is_finite())
+    );
+
+    // The same seed and threads: the same bytes; and not the plain streamed net.
+    let (again, again_f32s, _) = train_logged("stream-v3-again", &v3);
+    assert_eq!(
+        (fnv1a(&net), fnv1a(&f32s)),
+        (fnv1a(&again), fnv1a(&again_f32s))
+    );
+    let (plain, _, _) = train_logged("stream-plain", &STREAM);
+    assert_ne!(fnv1a(&net), fnv1a(&plain));
+}
+
 /// A buffer bigger than the data is one buffer per epoch: a full shuffle, like in memory.
 #[test]
 fn stream_buffer_larger_than_the_data_is_one_block() {

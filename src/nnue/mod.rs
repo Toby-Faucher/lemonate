@@ -1293,10 +1293,13 @@ mod tests {
             plain.evaluate(&Board::from_fen(f).unwrap())
                 != plain.evaluate(&Board::from_fen(&mirror_files(f)).unwrap())
         });
-        assert!(
-            differs,
-            "net 9 is not mirrored, so some position should differ"
-        );
+        // Only a shipped v2 net (net 9) is unmirrored; a shipped v3 net (net 10) is mirrored too.
+        if NetHeader::parse(NET_BYTES).unwrap().0.version != VERSION_MIRRORED {
+            assert!(
+                differs,
+                "net 9 is not mirrored, so some position should differ"
+            );
+        }
     }
 
     /// The mapping itself: files e-h flip, ranks pick the king bucket, plain nets never move.
@@ -1465,7 +1468,7 @@ mod tests {
         }
     }
 
-    /// Whatever net ships (v1 or v2) parses, matches this build and has valid output rows.
+    /// Whatever net ships (v1, v2 or v3) parses, matches this build and has valid output rows.
     #[test]
     fn shipped_net_loads_and_every_row_is_valid() {
         let (header, payload) = NetHeader::parse(NET_BYTES).unwrap();
@@ -1473,6 +1476,9 @@ mod tests {
         if header.version == VERSION {
             assert_eq!(header, NetHeader::current());
             assert_eq!(NET_BYTES.len(), HEADER_SIZE + payload.len());
+        } else if header.version == VERSION_MIRRORED {
+            // A shipped v3 net (net 10): the header carries the input layout, 8 output buckets.
+            assert_eq!(usize::from(header.buckets), 8);
         } else {
             assert_eq!((header.version, header.buckets), (1, 1));
             assert_eq!(payload.len(), NET_BYTES.len());
