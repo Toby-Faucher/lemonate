@@ -70,6 +70,9 @@ pub const INFINITY: i32 = MATE_SCORE + 1000;
 /// Maximum search depth.
 pub const MAX_DEPTH: u8 = 128;
 
+/// Minimum depth of a fail-low node whose prior quiet move gets a history bonus.
+const FAIL_LOW_BONUS_MIN_DEPTH: i32 = 3;
+
 /// Minimum depth for null move pruning.
 pub const NULL_MOVE_MIN_DEPTH: i32 = 3;
 
@@ -277,9 +280,9 @@ pub struct SearchEngine {
     history: HistoryTable,
     /// Continuation history (replies to the moves one and two plies back).
     continuation: ContinuationHistory,
-    /// The move made at each ply of the searched line, as continuation-history context
-    /// (`None` for a null move).
-    played: [Option<PieceTo>; PV_SIZE + 2],
+    /// The move made at each ply of the searched line, the continuation-history context and
+    /// the move a fail-low child rewards (`None` for a null move).
+    played: [Option<Move>; PV_SIZE + 2],
     /// Learnt static-eval corrections per pawn structure.
     correction: CorrectionHistory,
     /// NNUE accumulators along the line being searched.
@@ -1326,7 +1329,7 @@ impl SearchEngine {
             // Make the move (unchecked: it comes from this position's
             // legal set, already validated during generation).
             let undo = self.make(board, mv);
-            self.played[ply as usize] = Some(PieceTo::of(&mv));
+            self.played[ply as usize] = Some(mv);
             // Bring the child's TT line in while pruning/reduction bookkeeping runs.
             self.tt_prefetch(board.position_hash());
 
@@ -1517,7 +1520,30 @@ impl SearchEngine {
             );
         }
 
+        // Fail low: every move here stayed at or below alpha, so the opponent's quiet move that
+        // led here refuted our previous move. Reward it as if it had caused a cutoff in the
+        // parent (Stockfish's bonus for the prior move that caused a fail low).
+        if excluded.is_none()
+            && ply > 0
+            && depth >= FAIL_LOW_BONUS_MIN_DEPTH
+            && best_score <= original_alpha
+            && let Some(prior) = self.played[ply as usize - 1]
+            && !self.is_tactical(&prior)
+        {
+            self.reward_fail_low_prior(prior, ply - 1, depth);
+        }
+
         best_score
+    }
+
+    /// History bonus for `prior`, the quiet move played at `prior_ply` whose reply node failed
+    /// low at `depth`: the main history of its side and its continuation history after the
+    /// moves one and two plies before it.
+    fn reward_fail_low_prior(&mut self, prior: Move, prior_ply: u8, depth: i32) {
+        self.history.update_cutoff(prior.piece.color, &prior, depth);
+        for prev in self.continuation_context(prior_ply).into_iter().flatten() {
+            self.continuation.reward(prev, &prior, depth);
+        }
     }
 
     /// Quiescence search.
@@ -1769,7 +1795,7 @@ impl SearchEngine {
                 continue;
             }
             let undo = self.make(board, mv);
-            self.played[ply as usize] = Some(PieceTo::of(&mv));
+            self.played[ply as usize] = Some(mv);
             self.path.push(hash);
             let score = -self.negamax(board, pc_depth, -pc_beta, -pc_beta + 1, ply + 1, None);
             self.path.pop();
@@ -1893,7 +1919,11 @@ impl SearchEngine {
     /// The moves one and two plies before `ply` on the searched line, where there were any.
     #[inline]
     fn continuation_context(&self, ply: u8) -> [Option<PieceTo>; 2] {
-        let back = |n: u8| ply.checked_sub(n).and_then(|p| self.played[p as usize]);
+        let back = |n: u8| {
+            ply.checked_sub(n)
+                .and_then(|p| self.played[p as usize])
+                .map(|m| PieceTo::of(&m))
+        };
         [back(1), back(2)]
     }
 
@@ -2095,6 +2125,37 @@ pub fn search(board: &Board, depth: u8) -> Option<Move> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node that fails low rewards the opponent's quiet move that led to it, in the main
+    /// history and the continuation history; a node that does not fail low leaves it alone.
+    #[test]
+    fn a_fail_low_node_rewards_the_prior_quiet_move() {
+        let mut start = Board::starting_position();
+        let mut scratch = Vec::new();
+        let prior = crate::uci::resolve_uci_move(&mut start, "e2e4", &mut scratch).unwrap();
+        let context = crate::uci::resolve_uci_move(&mut start, "g1f3", &mut scratch).unwrap();
+        let search_reply = |alpha: i32| {
+            let mut engine = SearchEngine::new();
+            engine.time_manager = TimeManager::new(&SearchLimits::depth(4));
+            engine.time_manager.start();
+            let mut board = start.clone();
+            engine.nnue.reset(&board);
+            engine.played[0] = Some(context);
+            engine.played[1] = Some(prior);
+            engine.make(&mut board, prior);
+            // Black to move at ply 2 cannot reach a mate score: the node fails low.
+            engine.negamax(&mut board, 4, alpha, alpha + 1, 2, None);
+            (
+                engine.history.get(crate::Color::White, &prior),
+                engine.continuation.row(PieceTo::of(&context))[PieceTo::of(&prior).index()],
+            )
+        };
+        let (main, cont) = search_reply(MATE_SCORE - 100);
+        assert!(main > 0, "main history {main}");
+        assert!(cont > 0, "continuation history {cont}");
+        // Far below the score, the node fails high instead: no bonus for e2e4.
+        assert_eq!(search_reply(-(MATE_SCORE - 100)), (0, 0));
+    }
 
     #[test]
     fn test_mate_in_one() {

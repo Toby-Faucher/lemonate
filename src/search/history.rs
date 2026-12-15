@@ -197,6 +197,14 @@ impl ContinuationHistory {
         &self.table[prev.0 as usize]
     }
 
+    /// `mv` earned a cutoff-sized bonus after `prev`, with no quiets to penalise.
+    pub fn reward(&mut self, prev: PieceTo, mv: &Move, depth: i32) {
+        gravity(
+            &mut self.table[prev.0 as usize][PieceTo::of(mv).0 as usize],
+            history_bonus(depth),
+        );
+    }
+
     /// `best` caused a cutoff after `prev`; the quiets in `failed` were tried before it.
     pub fn update(&mut self, prev: PieceTo, best: &Move, failed: &[Move], depth: i32) {
         let row = &mut self.table[prev.0 as usize];
