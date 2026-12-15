@@ -70,6 +70,9 @@ tunables! {
     DISC_LMR_EXTRA = 1, 0, 3, 0.5;
     /// LMR: extra plies of reduction for late moves of a cut node (expected to fail high).
     CUT_NODE_LMR = 2, 0, 4, 0.5;
+    /// IIR: a cut node with no hash move at this depth or more is reduced two plies, not one.
+    IIR_CUT_DEEP_DEPTH = 8, 5, 16, 1.0;
+
     /// LMR: a quiet move's combined history score worth one ply less reduction.
     HIST_LMR_DIV = 16384, 4096, 49152, 2000.0;
     /// Null move: base reduction (plus `depth / NULL_MOVE_DEPTH_DIV`).

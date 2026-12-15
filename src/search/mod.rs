@@ -76,6 +76,21 @@ pub const NULL_MOVE_MIN_DEPTH: i32 = 3;
 /// Minimum depth for internal iterative reduction (no hash move).
 pub const IIR_MIN_DEPTH: i32 = 4;
 
+/// Internal iterative reduction of a node with no hash move, in plies (Stockfish's node-type
+/// rule). An all node (non-PV, not cut) is expected to fail low whatever is tried first, so
+/// the missing hash move costs it nothing and it keeps its depth. A PV or cut node needs a
+/// good first move, so without one it searches a ply shallower to find one cheaply; a deep cut
+/// node (`IIR_CUT_DEEP_DEPTH` and up) two plies, as its refutation is found at any depth.
+fn iir_reduction(depth: i32, is_pv: bool, cut_node: bool) -> i32 {
+    if !(is_pv || cut_node) || depth < IIR_MIN_DEPTH {
+        0
+    } else if cut_node && depth >= tp!(IIR_CUT_DEEP_DEPTH) {
+        2
+    } else {
+        1
+    }
+}
+
 /// Singular extensions: minimum depth at which the hash move is tested.
 pub const SINGULAR_MIN_DEPTH: i32 = 7;
 
@@ -1084,10 +1099,10 @@ impl SearchEngine {
             }
         }
 
-        // Internal iterative reduction: with no hash move the ordering is
-        // poor, so search one ply shallower (depth stays >= IIR_MIN_DEPTH - 1).
-        if !in_check && depth >= IIR_MIN_DEPTH && hash_move.is_none() && excluded.is_none() {
-            depth -= 1;
+        // Internal iterative reduction: with no hash move the ordering is poor, so a PV or cut
+        // node searches shallower (depth stays >= IIR_MIN_DEPTH - 1); all nodes keep their depth.
+        if !in_check && hash_move.is_none() && excluded.is_none() {
+            depth -= iir_reduction(depth, is_pv, cut_node);
         }
 
         // Discrepancies on the line to this node (the parent's count). Children that are not
@@ -2158,6 +2173,38 @@ mod tests {
         let result = SearchEngine::new().search(&board, SearchLimits::depth(7));
         assert_eq!(result.depth, 7);
         assert!(!is_mate_score(result.score), "score {}", result.score);
+    }
+
+    /// IIR by node type: all nodes are never reduced, PV nodes one ply from IIR_MIN_DEPTH,
+    /// cut nodes one ply and two from IIR_CUT_DEEP_DEPTH. A short forced line survives it:
+    /// the back-rank mate in 2 is still found.
+    #[test]
+    fn iir_spares_all_nodes_and_reduces_deep_cut_nodes_two_plies() {
+        let deep = tp!(IIR_CUT_DEEP_DEPTH);
+        for depth in [1, IIR_MIN_DEPTH, deep, 30] {
+            assert_eq!(
+                iir_reduction(depth, false, false),
+                0,
+                "all node at depth {depth}"
+            );
+        }
+        assert_eq!(iir_reduction(IIR_MIN_DEPTH - 1, true, false), 0);
+        assert_eq!(iir_reduction(IIR_MIN_DEPTH - 1, false, true), 0);
+        assert_eq!(iir_reduction(IIR_MIN_DEPTH, true, false), 1);
+        assert_eq!(iir_reduction(IIR_MIN_DEPTH, false, true), 1);
+        assert_eq!(iir_reduction(deep - 1, false, true), 1);
+        assert_eq!(iir_reduction(deep, false, true), 2);
+        assert_eq!(
+            iir_reduction(deep, true, false),
+            1,
+            "PV nodes never lose two plies"
+        );
+        // Never below IIR_MIN_DEPTH - 1, the floor the old rule kept.
+        assert!(deep - 2 >= IIR_MIN_DEPTH - 1);
+
+        let board = Board::from_fen("r5k1/5ppp/8/8/8/8/1R3PPP/1R4K1 w - - 0 1").unwrap();
+        let result = SearchEngine::new().search(&board, SearchLimits::depth(6));
+        assert_eq!(mate_in(result.score), Some(2), "score {}", result.score);
     }
 
     #[test]
