@@ -11,6 +11,7 @@ CCRL or FIDE; one 400-game gauntlet is good to about ±45, so only differences a
 | 2026-12-10 | ff5ab6b | 2382 ± 45 | 1800 95-5-0, 2100 74-16-10, 2400 34-47-19, 2700 10-62-28 | SPSA search tune (+39), ProbCut fix (+26.5), speed work, SMP stop |
 | 2026-12-11 | 3988a37 | **2371 ± 43** | 1800 96-4-0, 2100 75-14-11, 2400 28-51-21, 2700 12-66-22 | history LMR in 1/1024 ply (+13.0), correction history (+12.1; +20.1 combined) |
 | 2026-12-14 | 1f94c7f (net 10a) | **2515 ± 42** | 2100 84-6-10, 2400 34-44-22, 2700 17-54-29, 2850 18-57-25 | net 8 (+13.6), futility on the reduced depth (+11.9), material scaling, discrepancy LMR (+14.7), net 9 buckets (+19.3), net 10a v3 inputs (+10.0), movegen speed work |
+| 2026-12-15 | 1ed0a6e (net 10d) | **2634 ± 45** | 2700 26-56-18, 2850 11-55-34 (200 games, not 400) | net 10d: 384-wide first layer (+36.1 in self-play), SIMD NNUE kernels (nps-neutral on native), PEXT slider lookups and i16 continuation history (-0.9% CPU per node) |
 
 2026-12-10: no game lost on time (360 adjudicated, 40 played out). +45 over the net 7 row and +54
 over the net 5 row, inside one error bar of each; the 2400 anchor moved most (24 to 34 wins). As
@@ -27,3 +28,10 @@ first against the 2850 anchor (the top of Stockfish 15.1's `UCI_Elo` range), whi
 had stopped telling anything (96-4-0). Anchors 2100, 2400, 2700 and 2850, 100 games each at 10+0.1, fastchess on
 bawn; 60 commits since the last row. The gauntlet is the yardstick for the goal of reaching Magnus level: at 2700 the engine scores 17-54-29 and at 2850
 18-57-25, so the fit puts it about 335 points below the 2850 anchor.
+
+2026-12-15: +119 over the 1f94c7f row (error of the difference about ±62), the first row with net 10d. Only the two
+top anchors (2700 and 2850), 100 games each at 10+0.1, 200 games in all, because the 2100 and 2400 anchors had stopped
+telling much; the error bar is the same as a 400-game run's since the high anchors carry the information, but the
+anchor set differs from every earlier row, so differences between rows carry that caveat as well. At 2700 the engine
+scores 26 wins, 18 draws and 56 losses (35 of 100 points) and at 2850 11 wins, 34 draws and 55 losses (28 of 100); the
+fit puts it about 216 points below the 2850 anchor.
