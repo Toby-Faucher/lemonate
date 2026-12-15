@@ -8,7 +8,7 @@ New to the code? Start with [`GUIDE.md`](GUIDE.md), a guided tour in learning or
 |---|---|---|
 | Board, move generation | `src/board`, `src/magic`, `src/bitboard` | Magic bitboards, Zobrist hashing, FEN, make/unmake |
 | Search | `src/search` | Iterative deepening, aspiration windows, principal variation search, transposition table (also in quiescence), null move, ProbCut, reverse futility and futility pruning, late move pruning, late move reductions, the improving heuristic, singular extensions, internal iterative reduction, killers and history, quiescence with SEE, draw detection (repetition, 50-move, dead material), time management that adapts to best-move stability, Lazy SMP |
-| Evaluation | `src/nnue`, `nets/` | NNUE: a `(768 -> 256) x 2 -> 1` SCReLU net with 8 output buckets by piece count, i16, embedded from `nets/`, updated incrementally along the search line, AVX2 when the build enables it; drawn material scores 0. Trained by `src/bin/nnue-trainer` on self-play data from `src/bin/datagen`; see [`research/nnue/README.md`](../research/nnue/README.md) |
+| Evaluation | `src/nnue`, `nets/` | NNUE: a `(768 -> 256) x 2 -> 1` SCReLU net with 8 output buckets by piece count, i16, embedded from `nets/`, updated incrementally along the search line, AVX2 / AVX-VNNI kernels picked at run time (`src/nnue/simd.rs`); drawn material scores 0. Trained by `src/bin/nnue-trainer` on self-play data from `src/bin/datagen`; see [`research/nnue/README.md`](../research/nnue/README.md) |
 | Hand-crafted evaluation | `src/eval` | Tapered material and piece-square tables, pawn structure, king safety (pawn shield, open files, king attack), mobility, bishop pair, rooks; no longer used by the search, kept for the tuner and as the first data generator's evaluation |
 | UCI | `src/uci` | Search runs on a worker thread so `stop` works at any time; see [`uci.md`](uci.md) |
 | Opening book | `src/book` | Polyglot reader and hashing, used when `OwnBook` is on and `BookFile` is set |
@@ -37,8 +37,9 @@ RUSTFLAGS="-C target-cpu=native -C target-feature=+bmi2,+popcnt" cargo build --r
 
 The release profile uses fat LTO and `panic = "abort"`. The CPU flags are for speed: with `bmi2` and
 `popcnt` enabled the bit scans and piece counts compile to single instructions, and with AVX2
-(implied by `target-cpu=native` on a modern x86 CPU) the NNUE runs vectorised. The engine still
-builds and runs without them, only slower. Build on the machine that will run it.
+(implied by `target-cpu=native` on a modern x86 CPU) the NNUE kernels inline into the search. The
+engine still builds and runs without them, only slower; the NNUE then picks its AVX2 kernels at run
+time if the CPU has AVX2. Build on the machine that will run it.
 
 On ARM (for example a Raspberry Pi 5) leave out the x86 flags, which do not exist there:
 `RUSTFLAGS="-C target-cpu=native" cargo build --release`. The engine has no architecture-specific
