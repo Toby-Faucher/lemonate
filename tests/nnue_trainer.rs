@@ -48,6 +48,12 @@ fn scratch(name: &str) -> PathBuf {
 
 /// Runs the trainer with the shared arguments plus `extra`; returns the net and float weights.
 fn train(name: &str, extra: &[&str]) -> (Vec<u8>, Vec<u8>) {
+    let (net, f32s, _) = train_logged(name, extra);
+    (net, f32s)
+}
+
+/// Like [`train`], and the trainer's log too.
+fn train_logged(name: &str, extra: &[&str]) -> (Vec<u8>, Vec<u8>, String) {
     let dir = scratch(name);
     let out = dir.join("net.nnue");
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/trainer-tiny");
@@ -62,7 +68,7 @@ fn train(name: &str, extra: &[&str]) -> (Vec<u8>, Vec<u8>) {
         .args(extra)
         .output()
         .expect("run nnue-trainer");
-    let log = String::from_utf8_lossy(&output.stderr);
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         output.status.success(),
         "nnue-trainer {extra:?} failed:\n{log}"
@@ -70,7 +76,7 @@ fn train(name: &str, extra: &[&str]) -> (Vec<u8>, Vec<u8>) {
     let net = std::fs::read(&out).unwrap();
     let f32s = std::fs::read(out.with_extension("f32")).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    (net, f32s)
+    (net, f32s, log)
 }
 
 /// The engine loads the net and evaluates a position with it.
@@ -555,5 +561,277 @@ fn dedupe_drops_repeated_boards_and_is_off_by_default() {
         1677 - held.len()
     );
     assert!(log.contains(&want), "{want:?} missing from:\n{log}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---- --stream ----
+
+/// The streaming options the tests use: 1733 positions through a buffer of 600 in chunks of 100.
+const STREAM: [&str; 5] = [
+    "--stream",
+    "--shuffle-buffer",
+    "600",
+    "--stream-chunk",
+    "100",
+];
+
+/// The part of the log line "loaded N positions (T train, V validation from G whole game(s))"
+/// that does not depend on the time or the mode.
+fn loaded_counts(log: &str) -> String {
+    let line = log
+        .lines()
+        .find(|l| l.starts_with("loaded"))
+        .unwrap_or_else(|| panic!("no loaded line in:\n{log}"));
+    line.split(" in ").next().unwrap().to_string()
+}
+
+/// The two numbers of "at most N of M positions at once" in a streaming log.
+fn buffer_use(log: &str) -> (usize, usize) {
+    let line = log
+        .lines()
+        .find(|l| l.starts_with("streamed"))
+        .unwrap_or_else(|| panic!("no streamed line in:\n{log}"));
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let at = words.iter().position(|w| *w == "most").unwrap();
+    (
+        words[at + 1].parse().unwrap(),
+        words[at + 3].parse().unwrap(),
+    )
+}
+
+/// `--stream` trains a net the engine loads, repeats bit for bit for a seed and a thread count,
+/// follows the seed, and holds out the same games as the in-memory run.
+#[test]
+fn stream_mode_trains_a_net_deterministically() {
+    let (net, f32s, log) = train_logged("stream", &STREAM);
+    assert_engine_loads(&net, "stream");
+    let (words, rest) = f32s.as_chunks::<4>();
+    assert!(rest.is_empty());
+    assert!(
+        words
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .all(|w| w.is_finite() && w.abs() <= 1.98)
+    );
+    // Epochs ran, and the buffer held at most what it was given, in several buffers.
+    assert_eq!(
+        log.lines().filter(|l| l.starts_with("epoch")).count(),
+        3,
+        "{log}"
+    );
+    assert!(
+        log.contains("streaming: shuffle buffer 600 positions"),
+        "{log}"
+    );
+    let (peak, capacity) = buffer_use(&log);
+    assert_eq!(capacity, 600);
+    assert!((500..=600).contains(&peak), "peak {peak}");
+    assert!(log.contains("streamed 3 buffers per epoch"), "{log}");
+
+    // The same seed and threads: the same bytes. Another seed, another net. Not the in-memory
+    // net either (the order differs), and the default run is untouched.
+    let hashes = |n: &[u8], f: &[u8]| (fnv1a(n), fnv1a(f));
+    let again = train_logged("stream-again", &STREAM);
+    assert_eq!(hashes(&net, &f32s), hashes(&again.0, &again.1));
+    let seeded = train_logged("stream-seed", &[&STREAM[..], &["--seed", "4"]].concat());
+    assert_ne!(hashes(&net, &f32s), hashes(&seeded.0, &seeded.1));
+    assert_ne!(
+        hashes(&net, &f32s),
+        (REFERENCE_NET_HASH, REFERENCE_F32_HASH)
+    );
+    // The thread count is part of the contract: three threads repeat too.
+    let three = [&STREAM[..], &["--threads", "3"]].concat();
+    let (n3, f3, _) = train_logged("stream-3a", &three);
+    let (n3b, f3b, _) = train_logged("stream-3b", &three);
+    assert_eq!(hashes(&n3, &f3), hashes(&n3b, &f3b));
+
+    // The held-out games are the in-memory run's: the same counts of positions and games.
+    let (_, _, ram_log) = train_logged("stream-ram", &[]);
+    assert_eq!(loaded_counts(&log), loaded_counts(&ram_log));
+    assert!(loaded_counts(&log).contains("1733 positions"), "{log}");
+    assert!(!loaded_counts(&log).contains(" 0 validation"), "{log}");
+    // ... and with --limit too, and without a validation set.
+    for extra in [&["--limit", "900"][..], &["--validation", "0"]] {
+        let (_, _, s) = train_logged("stream-lim", &[&STREAM[..], extra].concat());
+        let (_, _, r) = train_logged("stream-lim-ram", extra);
+        assert_eq!(loaded_counts(&s), loaded_counts(&r), "{extra:?}");
+    }
+}
+
+/// A buffer bigger than the data is one buffer per epoch: a full shuffle, like in memory.
+#[test]
+fn stream_buffer_larger_than_the_data_is_one_block() {
+    let (net, _, log) = train_logged("stream-big", &["--stream"]);
+    assert_engine_loads(&net, "stream-big");
+    assert!(log.contains("streamed 1 buffers per epoch"), "{log}");
+    let (peak, capacity) = buffer_use(&log);
+    assert_eq!(capacity, 50_000_000);
+    assert!(loaded_counts(&log).contains("1733 positions"), "{log}");
+    assert!(peak <= 1733 && peak > 1500, "peak {peak}");
+}
+
+/// `--stream` refuses the options it cannot honour, and the options that need it, with the
+/// reason, before reading any data.
+#[test]
+fn stream_flags_are_refused_with_the_reason() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/trainer-tiny");
+    for (flags, want) in [
+        (
+            &["--stream", "--dedupe"][..],
+            "--dedupe cannot be combined with --stream: finding repeated boards needs every board in memory",
+        ),
+        (
+            &["--shuffle-buffer", "100"],
+            "--shuffle-buffer only applies with --stream",
+        ),
+        (
+            &["--stream-chunk", "100"],
+            "--stream-chunk only applies with --stream",
+        ),
+        (
+            &["--stream", "--shuffle-buffer", "10", "--stream-chunk", "11"],
+            "--shuffle-buffer 10 must be at least --stream-chunk 11",
+        ),
+        (
+            &["--stream", "--stream-chunk", "0"],
+            "--stream-chunk must be at least 1",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nnue-trainer"))
+            .args([
+                "--data",
+                data.to_str().unwrap(),
+                "--out",
+                "/nonexistent/net",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{flags:?}: {log}");
+        assert!(
+            log.contains(want),
+            "{flags:?}: {want:?} missing from:\n{log}"
+        );
+        assert!(log.contains("usage:"), "{flags:?}");
+    }
+}
+
+/// Damaged data is the same clear error with `--stream`, found by the scan before training.
+#[test]
+fn stream_reports_damaged_data_like_the_in_memory_mode() {
+    let dir = scratch("stream-damaged");
+    let out = dir.join("n.nnue");
+    let run = |data: &Path| run_on(data, &out, &STREAM);
+    let check = |(code, log): (Option<i32>, String), want: &[&str]| {
+        assert_eq!(code, Some(2), "{log}");
+        assert!(!log.contains("panicked"), "{log}");
+        assert!(!log.contains("epoch"), "{log}");
+        for w in want {
+            assert!(log.contains(w), "{w} missing from:\n{log}");
+        }
+    };
+    check(run(&dir.join("missing")), &["data directory", "missing"]);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    check(run(&data), &["no .bin files"]);
+
+    let good = tiny_bytes();
+    let file = data.join("x.bin");
+    std::fs::write(&file, &good[..good.len() - 5]).unwrap();
+    check(run(&data), &["x.bin", "not a whole number", "truncated"]);
+    std::fs::write(&file, []).unwrap();
+    check(run(&data), &["the data holds no positions"]);
+
+    let mut bad = good.clone();
+    bad[32 * 3 + 26] = 9; // the result byte of record 3
+    std::fs::write(&file, &bad).unwrap();
+    check(run(&data), &["x.bin: record 3", "result 9"]);
+    let mut bad = good.clone();
+    bad[8] = 0x0f; // the first piece's code of record 0
+    std::fs::write(&file, &bad).unwrap();
+    check(run(&data), &["record 0", "not a piece"]);
+
+    // --stats reads (and so checks) the data the same way.
+    let output = Command::new(env!("CARGO_BIN_EXE_nnue-trainer"))
+        .args(["--stream", "--data", data.to_str().unwrap(), "--stats"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("record 0"));
+    assert!(!out.exists(), "no net is written from bad data");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--stream --stats` prints the in-memory run's bucket table without loading the data.
+#[test]
+fn stream_stats_match_the_in_memory_stats() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/trainer-tiny");
+    let stats = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_nnue-trainer"))
+            .args(["--data", data.to_str().unwrap(), "--stats"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let ram = stats(&[]);
+    assert!(ram.contains("positions per output bucket"), "{ram}");
+    assert_eq!(stats(&["--stream"]), ram);
+    let ram = stats(&["--limit", "500"]);
+    assert_eq!(stats(&["--stream", "--limit", "500"]), ram);
+    assert_ne!(ram, stats(&[]));
+}
+
+/// `--stream --val FILE` validates on the file as the in-memory mode does (same sha256, same
+/// board overlap count), refuses a file that is one of the training files, and does not offer
+/// `--dedupe`.
+#[test]
+fn stream_with_a_val_file_matches_the_in_memory_run() {
+    let dir = scratch("stream-valfile");
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/trainer-tiny");
+    let val = dir.join("val.bin");
+    std::fs::write(&val, &tiny_bytes()[..200 * 32]).unwrap();
+    let args = ["--val", val.to_str().unwrap(), "--seed", "3"];
+
+    let (code, ram) = run_on(&data, &dir.join("a.nnue"), &args);
+    assert_eq!(code, Some(0), "{ram}");
+    let (code, log) = run_on(&data, &dir.join("b.nnue"), &[&args[..], &STREAM].concat());
+    assert_eq!(code, Some(0), "{log}");
+    assert_eq!(logged_sha(&log), logged_sha(&ram));
+    assert!(
+        log.contains("loaded 1733 positions (1733 train, 200 validation from the --val file)"),
+        "{log}"
+    );
+    assert!(
+        log.contains("200 of 1733 training positions are also a board of the --val file"),
+        "{log}"
+    );
+    let (blend, result) = last_val(&log);
+    assert!(
+        blend.parse::<f64>().unwrap() > 0.0 && result.parse::<f64>().unwrap() > 0.0,
+        "{blend} {result}"
+    );
+    // Repeats for a second run.
+    let (code, again) = run_on(&data, &dir.join("c.nnue"), &[&args[..], &STREAM].concat());
+    assert_eq!(code, Some(0), "{again}");
+    assert_eq!(last_val(&again), (blend, result));
+    assert_eq!(
+        std::fs::read(dir.join("b.nnue")).unwrap(),
+        std::fs::read(dir.join("c.nnue")).unwrap()
+    );
+
+    // The val file may not be a training file.
+    let one = dir.join("one");
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::write(one.join("a.bin"), tiny_bytes()).unwrap();
+    let (code, log) = run_on(
+        &one,
+        &dir.join("d.nnue"),
+        &["--val", one.join("a.bin").to_str().unwrap(), "--stream"],
+    );
+    assert_eq!(code, Some(2), "{log}");
+    assert!(log.contains("is one of the training files"), "{log}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
