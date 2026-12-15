@@ -5,8 +5,8 @@
 //! The data is 1733 positions of 24 games from `datagen --games 24 --nodes 400 --seed 5` (with
 //! game ids, as `datagen` writes them), kept in `tests/data/trainer-tiny/`.
 
-use lemonate::Board;
-use lemonate::nnue::Network;
+use lemonate::nnue::{BUCKETS, HIDDEN, InputArch, NetHeader, Network, NnueStack, SCALE, bucket};
+use lemonate::{Board, Color, PieceType};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -102,6 +102,7 @@ fn default_run_is_identical_to_the_trainer_without_the_flags() {
         ["--loss-power", "2.0"],
         ["--loss-power", "2"],
         ["--sam-rho", "0"],
+        ["--arch", "v2"],
     ] {
         let (n, f) = train("off", &off);
         assert_eq!(
@@ -144,6 +145,112 @@ fn each_flag_trains_and_the_engine_loads_the_net() {
         );
         seen.push(hashes);
     }
+}
+
+/// The float net of a `.f32` file with inputs `arch`, evaluated from the definition: each
+/// perspective's accumulator sums the rows of its features (`InputArch::feature`), then the
+/// SCReLU output layer of the position's bucket, in centipawns for the side to move.
+fn float_eval(w: &[f32], arch: InputArch, board: &Board) -> f32 {
+    let h = HIDDEN;
+    let (fb, ow) = (arch.inputs() * h, arch.inputs() * h + h);
+    let ob = ow + BUCKETS * 2 * h;
+    assert_eq!(w.len(), ob + BUCKETS);
+    let orient = |c: Color, sq: usize| if c == Color::White { sq } else { sq ^ 56 };
+    let pts = [
+        PieceType::Pawn,
+        PieceType::Knight,
+        PieceType::Bishop,
+        PieceType::Rook,
+        PieceType::Queen,
+        PieceType::King,
+    ];
+    let acc = |persp: Color| {
+        let king = board
+            .piece_bitboard(persp, PieceType::King)
+            .first_square()
+            .unwrap();
+        let own_king = orient(persp, king.index());
+        let mut a = w[fb..fb + h].to_vec();
+        for color in [Color::White, Color::Black] {
+            for (pi, &pt) in pts.iter().enumerate() {
+                for sq in board.piece_bitboard(color, pt) {
+                    let f = arch.feature(
+                        own_king,
+                        usize::from(color != persp),
+                        pi,
+                        orient(persp, sq.index()),
+                    );
+                    a.iter_mut()
+                        .zip(&w[f * h..][..h])
+                        .for_each(|(x, y)| *x += y);
+                }
+            }
+        }
+        a
+    };
+    let stm = board.side_to_move();
+    let (us, them) = (acc(stm), acc(stm.opposite()));
+    let b = bucket(board.all_pieces().count_pieces());
+    let row = &w[ow + b * 2 * h..][..2 * h];
+    let screlu = |x: f32| x.clamp(0.0, 1.0).powi(2);
+    let out: f32 = us
+        .iter()
+        .chain(&them)
+        .zip(row)
+        .map(|(x, r)| screlu(*x) * r)
+        .sum();
+    (out + w[ob + b]) * SCALE as f32
+}
+
+/// A tiny v3 net with 4 king buckets trains, is written as a v3 file, loads in the engine, and
+/// the engine's evaluation (from scratch and incrementally along a game with castling and king
+/// walks across the d/e line) matches the trainer's float weights within quantisation error.
+#[test]
+fn v3_net_trains_and_the_engine_evaluates_it_like_the_trainer() {
+    let arch = InputArch::Mirrored { king_buckets: 4 };
+    let (net, f32s) = train("v3", &["--arch", "v3", "--king-buckets", "4"]);
+    let (header, _) = NetHeader::parse(&net).unwrap();
+    assert_eq!(
+        (header.version, header.inputs, header.king_buckets),
+        (3, 3072, 4)
+    );
+    let weights: Vec<f32> = f32s
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    let network: &'static Network = Box::leak(Network::from_bytes(&net).unwrap());
+    assert_eq!(network.arch(), arch);
+    // The plain run's net differs: the feature set really changed.
+    assert_ne!(fnv1a(&net), REFERENCE_NET_HASH);
+
+    let mut board =
+        Board::from_fen("r3k2r/ppp2ppp/2n1bn2/3pp3/3PP3/2N1BN2/PPP2PPP/R3K2R w KQkq - 0 1")
+            .unwrap();
+    let mut stack = NnueStack::with_net(network, 32);
+    stack.reset(&board);
+    let line = [
+        "e1c1", "e8g8", "c1b1", "g8h8", "d4e5", "f6e4", "b1a1", "h8g8", "c3e4", "d5e4", "a1b1",
+        "f8e8", "b1c1", "g8f8", "c1d2", "f8e7", "a2a3", "e7d7",
+    ];
+    let mut checked = 0;
+    for uci in line {
+        let moves = board.generate_legal_moves();
+        let mv = lemonate::uci::parse_uci_move(uci, &moves)
+            .unwrap_or_else(|| panic!("{uci} is not legal"));
+        stack.push(mv);
+        board.do_move(mv);
+        let (inc, full) = (stack.evaluate(&board), network.evaluate(&board));
+        assert_eq!(inc, full, "after {uci}");
+        let float = float_eval(&weights, arch, &board);
+        assert!(
+            (float - full as f32).abs() < 10.0 + 0.1 * float.abs(),
+            "after {uci}: trainer {float} engine {full}"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, line.len());
 }
 
 /// `--avg-last 1` averages one epoch: the final weights.

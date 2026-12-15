@@ -1,5 +1,9 @@
-//! NNUE evaluation: a `(768 -> HIDDEN) x 2 -> 1` network with SCReLU activation and
+//! NNUE evaluation: a `(768 * K -> HIDDEN) x 2 -> 1` network with SCReLU activation and
 //! [`BUCKETS`] output layers, chosen by the number of pieces on the board.
+//!
+//! The input feature set is a property of the net file ([`InputArch`]): v1 and v2 nets have the
+//! plain 768 inputs (K = 1); v3 nets mirror each perspective's board horizontally so that its
+//! own king is on files a-d, and may split the inputs into K king buckets by that king's rank.
 //!
 //! Each side has an accumulator: the hidden layer's input sums, seen from that side (its own
 //! pieces first, the board mirrored for Black). A move changes only a few input features, so
@@ -13,11 +17,13 @@
 pub mod data;
 
 use crate::board::{Move, MoveType};
-use crate::{Board, Color, Piece, PieceType, Square};
+use crate::{Bitboard, Board, Color, Piece, PieceType, Square};
 use std::sync::LazyLock;
 
-/// Input features: 2 colours (own, other) x 6 piece types x 64 squares.
+/// Input features per king bucket: 2 colours (own, other) x 6 piece types x 64 squares.
 pub const INPUTS: usize = 768;
+/// Most king buckets a v3 net may have; the king bucket counts a v3 net may have are 1, 2 and 4.
+pub const MAX_KING_BUCKETS: usize = 4;
 /// Hidden neurons per side.
 pub const HIDDEN: usize = 256;
 /// Output layers; the one used for a position depends on its piece count, see [`bucket`].
@@ -56,11 +62,102 @@ fn board_bucket(board: &Board) -> usize {
     bucket(board.all_pieces().count_pieces())
 }
 
+/// The input feature set of a net.
+///
+/// Every perspective sees the board from its own side: ranks flipped for Black, its own pieces
+/// in the first 384 inputs of a block. [`Mirrored`](Self::Mirrored) also flips the files
+/// (`square ^ 7`) while the perspective's own king is on files e-h, so the king is always on
+/// files a-d, and chooses one of `king_buckets` input blocks of 768 by that king's rank
+/// ([`king_bucket`]). Moving a king across the d/e line or into another king bucket changes
+/// every feature of its own perspective, so that perspective is recomputed (from a cache, see
+/// [`NnueStack`]) instead of updated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputArch {
+    /// 768 inputs (v1 and v2 nets).
+    Plain,
+    /// 768 * `king_buckets` inputs (v3 nets); `king_buckets` is 1, 2 or 4.
+    Mirrored { king_buckets: u8 },
+}
+
+impl InputArch {
+    /// Number of input blocks of [`INPUTS`].
+    pub const fn king_buckets(self) -> usize {
+        match self {
+            InputArch::Plain => 1,
+            InputArch::Mirrored { king_buckets } => king_buckets as usize,
+        }
+    }
+
+    /// Number of inputs.
+    pub const fn inputs(self) -> usize {
+        INPUTS * self.king_buckets()
+    }
+
+    /// How a perspective whose own king is on `own_king` (a square from that perspective's
+    /// side: rank 0 is its back rank) maps its features.
+    #[inline(always)]
+    pub const fn transform(self, own_king: usize) -> KingTransform {
+        match self {
+            InputArch::Plain => KingTransform { base: 0, flip: 0 },
+            InputArch::Mirrored { king_buckets } => KingTransform {
+                base: (king_bucket(king_buckets as usize, own_king) * INPUTS) as u16,
+                flip: if own_king % 8 >= 4 { 7 } else { 0 },
+            },
+        }
+    }
+
+    /// Input index of a piece seen by a perspective whose own king is on `own_king`: `theirs`
+    /// is 0 for that perspective's own pieces and 1 for the other side's, `piece` is 0..6
+    /// (P N B R Q K), and `own_king` and `sq` are squares from the perspective's side.
+    /// The trainer builds its features with this, the engine with [`KingTransform::index`].
+    pub const fn feature(self, own_king: usize, theirs: usize, piece: usize, sq: usize) -> usize {
+        self.transform(own_king).index(theirs, piece, sq)
+    }
+}
+
+/// King bucket of a perspective whose own king is on `own_king` (a square from its own side),
+/// by rank: with 2 buckets the back rank and the rest; with 4 the back rank, the second rank,
+/// ranks 3-4 and ranks 5-8. One bucket (or any other count) is always bucket 0.
+#[inline(always)]
+pub const fn king_bucket(king_buckets: usize, own_king: usize) -> usize {
+    let rank = own_king / 8;
+    match king_buckets {
+        2 => (rank > 0) as usize,
+        4 => [0, 1, 2, 2, 3, 3, 3, 3][rank],
+        _ => 0,
+    }
+}
+
+/// Where a perspective's features go for its current king square: the input block (`base`)
+/// and the file flip (`flip`, 0 or 7). Plain nets always use `base = 0, flip = 0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KingTransform {
+    base: u16,
+    flip: u8,
+}
+
+impl KingTransform {
+    /// Input index of `piece` (0..6) on `sq` (from the perspective's side), `theirs` 0 or 1.
+    #[inline(always)]
+    pub const fn index(self, theirs: usize, piece: usize, sq: usize) -> usize {
+        self.base as usize + theirs * 384 + piece * 64 + (sq ^ self.flip as usize)
+    }
+
+    /// Slot of this transform in a refresh cache of `2 * MAX_KING_BUCKETS` entries.
+    #[inline(always)]
+    const fn slot(self) -> usize {
+        self.base as usize / INPUTS * 2 + (self.flip != 0) as usize
+    }
+}
+
 /// Size of the header of a versioned net file.
 pub const HEADER_SIZE: usize = 32;
 const MAGIC: [u8; 4] = *b"LMNN";
-/// The only versioned format so far. Files without the magic are the headerless v1 format.
+/// The versioned format of the plain 768 inputs (nets 9 and later until v3). Files without the
+/// magic are the headerless v1 format.
 pub const VERSION: u16 = 2;
+/// The format with horizontally mirrored inputs and optional king buckets, see [`InputArch`].
+pub const VERSION_MIRRORED: u16 = 3;
 /// `bucket_scheme` value: one output layer for every position.
 pub const SCHEME_NONE: u8 = 0;
 /// `bucket_scheme` value: `(piece count - 2) / 4`, see [`bucket`].
@@ -76,10 +173,14 @@ pub const MAX_OUTPUT_WEIGHT: i16 = 127;
 /// The 32-byte header of a net file, little-endian:
 ///
 /// ```text
-///  0  magic "LMNN"        4  version u16 = 2      6  inputs u16 = 768
+///  0  magic "LMNN"        4  version u16 = 2 or 3 6  inputs u16 = 768 * king_buckets
 ///  8  hidden u16         10  buckets u16         12  qa i16, qb i16, scale i16
-/// 18  bucket_scheme u8   19  reserved [u8; 13] = 0
+/// 18  bucket_scheme u8   19  king_buckets u8 (v3: 1, 2 or 4; v2: 0)
+/// 20  reserved [u8; 12] = 0
 /// ```
+///
+/// Version 2 has the plain inputs, version 3 the mirrored ones with `king_buckets` input blocks
+/// (see [`InputArch`]); the feature weights are then `[king bucket][768][hidden]`.
 ///
 /// The payload follows as i16 words: feature weights `[inputs][hidden]`, feature bias
 /// `[hidden]`, output weights `[buckets][2 * hidden]` (side to move first), output bias
@@ -95,6 +196,8 @@ pub struct NetHeader {
     pub qb: i16,
     pub scale: i16,
     pub bucket_scheme: u8,
+    /// Byte 19: the v3 king bucket count, 0 in v1 and v2.
+    pub king_buckets: u8,
 }
 
 /// Why a net file was not loaded.
@@ -158,6 +261,32 @@ impl NetHeader {
             qb: QB as i16,
             scale: SCALE as i16,
             bucket_scheme: SCHEME_MATERIAL,
+            king_buckets: 0,
+        }
+    }
+
+    /// The header of a net in this build's architecture with input feature set `arch` (v2 for
+    /// [`InputArch::Plain`], v3 for [`InputArch::Mirrored`]).
+    pub const fn for_arch(arch: InputArch) -> NetHeader {
+        match arch {
+            InputArch::Plain => NetHeader::current(),
+            InputArch::Mirrored { king_buckets } => NetHeader {
+                version: VERSION_MIRRORED,
+                inputs: arch.inputs() as u16,
+                king_buckets,
+                ..NetHeader::current()
+            },
+        }
+    }
+
+    /// The input feature set this header describes (valid after [`parse`](Self::parse)).
+    pub const fn arch(&self) -> InputArch {
+        if self.version == VERSION_MIRRORED {
+            InputArch::Mirrored {
+                king_buckets: self.king_buckets,
+            }
+        } else {
+            InputArch::Plain
         }
     }
 
@@ -172,6 +301,7 @@ impl NetHeader {
         b[14..16].copy_from_slice(&self.qb.to_le_bytes());
         b[16..18].copy_from_slice(&self.scale.to_le_bytes());
         b[18] = self.bucket_scheme;
+        b[19] = self.king_buckets;
         b
     }
 
@@ -217,16 +347,20 @@ impl NetHeader {
             qb: u16_at(14) as i16,
             scale: u16_at(16) as i16,
             bucket_scheme: bytes[18],
+            king_buckets: bytes[19],
         };
-        if header.version != VERSION {
-            return Err(NetError::BadVersion(header.version));
-        }
+        let kb_ok = match header.version {
+            VERSION => header.king_buckets == 0,
+            VERSION_MIRRORED => matches!(header.king_buckets, 1 | 2 | 4),
+            v => return Err(NetError::BadVersion(v)),
+        };
         let current = NetHeader::current();
-        if header.inputs != current.inputs
+        if !kb_ok
+            || usize::from(header.inputs) != header.arch().inputs()
             || header.qa != current.qa
             || header.qb != current.qb
             || header.scale != current.scale
-            || bytes[19..HEADER_SIZE].iter().any(|&b| b != 0)
+            || bytes[20..HEADER_SIZE].iter().any(|&b| b != 0)
         {
             return Err(NetError::BadParameters);
         }
@@ -243,19 +377,22 @@ impl NetHeader {
 
 /// The quantised network. File layout: see [`NetHeader`]. Smaller or older nets are widened on
 /// load, exactly: zero-padded hidden neurons add nothing, and a one-bucket net's output layer
-/// is copied into every bucket.
+/// is copied into every bucket. The feature weights have room for the largest input feature
+/// set; a net uses the first `arch.inputs()` rows.
 #[repr(C, align(64))]
 pub struct Network {
-    feature_weights: [[i16; HIDDEN]; INPUTS],
+    feature_weights: [[i16; HIDDEN]; INPUTS * MAX_KING_BUCKETS],
     feature_bias: [i16; HIDDEN],
     output_weights: [[i16; 2 * HIDDEN]; BUCKETS],
     output_bias: [i16; BUCKETS],
+    arch: InputArch,
 }
 
 impl Network {
-    /// Parse a net file (v2 with header, or headerless v1).
+    /// Parse a net file (v2 or v3 with header, or headerless v1).
     pub fn from_bytes(bytes: &[u8]) -> Result<Box<Network>, NetError> {
         let (header, payload) = NetHeader::parse(bytes)?;
+        let arch = header.arch();
         let hidden = usize::from(header.hidden);
         if hidden > HIDDEN {
             return Err(NetError::HiddenTooLarge(hidden));
@@ -272,9 +409,11 @@ impl Network {
             .iter()
             .map(|b| i16::from_le_bytes(*b));
         let mut next = move || words.next().expect("payload size checked");
-        // SAFETY: Network is plain i16 arrays, for which all-zero bits are a valid value.
+        // SAFETY: Network is plain i16 arrays, for which all-zero bits are a valid value, and
+        // an `InputArch`, for which they are `Plain` (set below).
         let mut net: Box<Network> = unsafe { Box::new_zeroed().assume_init() };
-        for row in net.feature_weights.iter_mut() {
+        net.arch = arch;
+        for row in net.feature_weights[..arch.inputs()].iter_mut() {
             row[..hidden].iter_mut().for_each(|w| *w = next());
         }
         net.feature_bias[..hidden]
@@ -320,17 +459,16 @@ impl Network {
         Ok(())
     }
 
-    /// Largest and smallest value hidden neuron `n` can reach, over both perspectives and every
+    /// Largest and smallest value hidden neuron `n` can reach, over every king bucket and every
     /// position with at most one king, 15 other pieces, 8 pawns, 10 knights, bishops or rooks
-    /// and 9 queens per side.
+    /// and 9 queens per side. Both perspectives use the same rows, so one suffices.
     fn neuron_range(&self, n: usize) -> (i32, i32) {
         let bias = i32::from(self.feature_bias[n]);
         let (mut hi, mut lo) = (i32::MIN, i32::MAX);
-        for persp in [Color::White, Color::Black] {
+        for kb in 0..self.arch.king_buckets() {
             let sum = |sign| {
-                [Color::White, Color::Black]
-                    .iter()
-                    .map(|&side| self.extreme_side_sum(persp, side, n, sign))
+                (0..2)
+                    .map(|theirs| self.extreme_side_sum(kb, theirs, n, sign))
                     .sum::<i32>()
             };
             hi = hi.max(bias + sum(1));
@@ -340,20 +478,27 @@ impl Network {
     }
 
     /// Largest (or, with `sign = -1`, smallest) total one side's pieces can add to hidden neuron
-    /// `n` seen from `persp`: one king, at most 15 other pieces, at most 8 pawns (ranks 2-7),
-    /// 10 knights, bishops or rooks and 9 queens (promotions). Greedy is exact for these
-    /// per-type caps under one total cap.
-    fn extreme_side_sum(&self, persp: Color, side: Color, n: usize, sign: i32) -> i32 {
-        let piece = |pt| Piece {
-            piece_type: pt,
-            color: side,
+    /// `n` in king bucket `kb` (`theirs`: 0 the perspective's own pieces, 1 the other side's):
+    /// one king, at most 15 other pieces, at most 8 pawns (ranks 2-7), 10 knights, bishops or
+    /// rooks and 9 queens (promotions). Greedy is exact for these per-type caps under one total
+    /// cap. In a mirrored net the perspective's own king can only stand on files a-d of its
+    /// bucket's ranks; every other piece can stand anywhere.
+    fn extreme_side_sum(&self, kb: usize, theirs: usize, n: usize, sign: i32) -> i32 {
+        let base = kb * INPUTS + theirs * 384;
+        let row = |pt: PieceType, sq: usize| {
+            sign * i32::from(self.feature_weights[base + pt as usize * 64 + sq][n])
         };
-        let row = |pt, sq: usize| {
-            sign * i32::from(
-                self.feature_weights[feature(persp, piece(pt), Square::from_index(sq))][n],
-            )
+        let king_can_stand = |sq: usize| match self.arch {
+            InputArch::Mirrored { king_buckets } if theirs == 0 => {
+                sq % 8 < 4 && king_bucket(usize::from(king_buckets), sq) == kb
+            }
+            _ => true,
         };
-        let king = (0..64).map(|sq| row(PieceType::King, sq)).max().unwrap();
+        let king = (0..64)
+            .filter(|&sq| king_can_stand(sq))
+            .map(|sq| row(PieceType::King, sq))
+            .max()
+            .unwrap();
         let mut others: Vec<(i32, PieceType)> = Vec::new();
         for pt in [
             PieceType::Pawn,
@@ -403,20 +548,40 @@ impl Network {
         cp as i32
     }
 
+    /// The input feature set of this net.
+    pub fn arch(&self) -> InputArch {
+        self.arch
+    }
+
+    /// The feature mapping of perspective `persp` on `board` (by where its king stands).
+    #[inline]
+    fn king_transform(&self, board: &Board, persp: Color) -> KingTransform {
+        match self.arch {
+            InputArch::Plain => KingTransform::default(),
+            InputArch::Mirrored { .. } => {
+                match board.piece_bitboard(persp, PieceType::King).first_square() {
+                    Some(k) => self.arch.transform(orient(persp, k)),
+                    None => KingTransform::default(),
+                }
+            }
+        }
+    }
+
     /// Accumulators computed from scratch, indexed by perspective colour.
     pub fn refresh(&self, board: &Board) -> Accumulator {
         let mut acc = Accumulator {
             v: [self.feature_bias; 2],
         };
-        for color in [Color::White, Color::Black] {
-            for pt in PIECE_TYPES {
-                for sq in board.piece_bitboard(color, pt) {
-                    let piece = Piece {
-                        piece_type: pt,
-                        color,
-                    };
-                    for persp in [Color::White, Color::Black] {
-                        let row = &self.feature_weights[feature(persp, piece, sq)];
+        for persp in [Color::White, Color::Black] {
+            let t = self.king_transform(board, persp);
+            for color in [Color::White, Color::Black] {
+                for pt in PIECE_TYPES {
+                    for sq in board.piece_bitboard(color, pt) {
+                        let piece = Piece {
+                            piece_type: pt,
+                            color,
+                        };
+                        let row = &self.feature_weights[feature(t, persp, piece, sq)];
                         add_row(&mut acc.v[persp as usize], row);
                     }
                 }
@@ -441,16 +606,22 @@ const PIECE_TYPES: [PieceType; 6] = [
     PieceType::King,
 ];
 
-/// Input index of `piece` on `sq` as seen by `persp`: own pieces first, ranks mirrored for Black.
+/// `sq` seen from `persp`'s side: ranks flipped for Black.
 #[inline(always)]
-fn feature(persp: Color, piece: Piece, sq: Square) -> usize {
-    let theirs = usize::from(piece.color != persp);
-    let sq = if persp == Color::White {
+fn orient(persp: Color, sq: Square) -> usize {
+    if persp == Color::White {
         sq.index()
     } else {
         sq.index() ^ 56
-    };
-    theirs * 384 + piece.piece_type as usize * 64 + sq
+    }
+}
+
+/// Input index of `piece` on `sq` as seen by `persp` with king transform `t`: own pieces first,
+/// ranks mirrored for Black, then `t`'s file flip and king bucket.
+#[inline(always)]
+fn feature(t: KingTransform, persp: Color, piece: Piece, sq: Square) -> usize {
+    let theirs = usize::from(piece.color != persp);
+    t.index(theirs, piece.piece_type as usize, orient(persp, sq))
 }
 
 /// The hidden-layer sums for both perspectives (`v[Color as usize]`).
@@ -475,6 +646,13 @@ fn add_row(acc: &mut [i16; HIDDEN], row: &[i16; HIDDEN]) {
     acc.iter_mut()
         .zip(row)
         .for_each(|(a, w)| *a = a.wrapping_add(*w));
+}
+
+#[inline(always)]
+fn sub_row(acc: &mut [i16; HIDDEN], row: &[i16; HIDDEN]) {
+    acc.iter_mut()
+        .zip(row)
+        .for_each(|(a, w)| *a = a.wrapping_sub(*w));
 }
 
 /// `dst = src + sum(adds) - sum(subs)`, row by row; written as one pass so it vectorises.
@@ -511,11 +689,7 @@ fn apply(
         _ => {
             *dst = *src;
             adds.iter().for_each(|a| add_row(dst, a));
-            for s in subs {
-                dst.iter_mut()
-                    .zip(s.iter())
-                    .for_each(|(d, w)| *d = d.wrapping_sub(*w));
-            }
+            subs.iter().for_each(|s| sub_row(dst, s));
         }
     }
 }
@@ -576,10 +750,18 @@ unsafe fn screlu_dot_avx2(x: &[i16; HIDDEN], w: &[i16]) -> i32 {
 /// Accumulators along the line being searched. [`push`](Self::push) only records the move; the
 /// accumulators are brought up to date when a position is evaluated, so moves that are made
 /// and taken back without an evaluation (futility pruning, late move pruning) cost nothing.
+///
+/// Each perspective is brought up to date on its own. With a mirrored net ([`InputArch`]) a king
+/// move that crosses the d/e line or changes king bucket invalidates every feature of its own
+/// perspective; that perspective is then rebuilt at the position evaluated from a refresh cache
+/// (one accumulator per perspective and king transform, with the pieces it holds, so only the
+/// pieces that differ are added or removed), and the other perspective is updated as usual.
 pub struct NnueStack {
     net: &'static Network,
     entries: Vec<Entry>,
     top: usize,
+    /// Refresh cache, `[perspective * 2 * MAX_KING_BUCKETS + KingTransform::slot]`.
+    cache: Vec<CacheEntry>,
 }
 
 #[derive(Clone, Copy)]
@@ -587,41 +769,77 @@ struct Entry {
     acc: Accumulator,
     /// The move that led here from the entry below (unused at the root).
     mv: Move,
-    fresh: bool,
+    /// `acc.v[p]` is up to date.
+    fresh: [bool; 2],
+    /// Each perspective's king transform at this position.
+    kt: [KingTransform; 2],
+    /// `mv` changed perspective `p`'s king transform, so `acc.v[p]` cannot be updated from
+    /// the entry below.
+    king_moved: [bool; 2],
+}
+
+/// An accumulator of one perspective and king transform, and the pieces it holds.
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    acc: [i16; HIDDEN],
+    pieces: [[Bitboard; 6]; 2],
 }
 
 impl NnueStack {
-    /// Room for `plies` moves above the root.
+    /// Room for `plies` moves above the root, with the embedded net.
     pub fn new(plies: usize) -> Self {
-        let net = Network::embedded();
+        Self::with_net(Network::embedded(), plies)
+    }
+
+    /// Room for `plies` moves above the root, with `net`.
+    pub fn with_net(net: &'static Network, plies: usize) -> Self {
         let blank = Entry {
             acc: Accumulator {
                 v: [[0; HIDDEN]; 2],
             },
             mv: Move::NONE,
-            fresh: false,
+            fresh: [false; 2],
+            kt: [KingTransform::default(); 2],
+            king_moved: [false; 2],
+        };
+        // An empty board's accumulator is the bias, whatever the transform.
+        let empty = CacheEntry {
+            acc: net.feature_bias,
+            pieces: [[Bitboard(0); 6]; 2],
         };
         NnueStack {
             net,
             entries: vec![blank; plies + 1],
             top: 0,
+            cache: vec![empty; 2 * 2 * MAX_KING_BUCKETS],
         }
     }
 
     /// Start a new line at `board`.
     pub fn reset(&mut self, board: &Board) {
         self.top = 0;
-        self.entries[0].acc = self.net.refresh(board);
-        self.entries[0].fresh = true;
+        let e = &mut self.entries[0];
+        e.acc = self.net.refresh(board);
+        e.fresh = [true; 2];
+        e.kt = [Color::White, Color::Black].map(|c| self.net.king_transform(board, c));
     }
 
     /// `mv` is about to be made on the current position.
     #[inline]
     pub fn push(&mut self, mv: Move) {
+        let kt = self.entries[self.top].kt;
         self.top += 1;
         let e = &mut self.entries[self.top];
         e.mv = mv;
-        e.fresh = false;
+        e.fresh = [false; 2];
+        e.kt = kt;
+        e.king_moved = [false; 2];
+        if mv.piece.piece_type == PieceType::King && self.net.arch != InputArch::Plain {
+            let c = mv.piece.color;
+            let t = self.net.arch.transform(orient(c, mv.to));
+            e.kt[c as usize] = t;
+            e.king_moved[c as usize] = t != kt[c as usize];
+        }
     }
 
     /// The last pushed move was taken back.
@@ -632,14 +850,7 @@ impl NnueStack {
 
     /// Evaluation of the current position (which must be `board`) for the side to move.
     pub fn evaluate(&mut self, board: &Board) -> i32 {
-        let mut i = self.top;
-        while !self.entries[i].fresh {
-            i -= 1;
-        }
-        for j in i + 1..=self.top {
-            let (below, above) = self.entries.split_at_mut(j);
-            update(self.net, &below[j - 1].acc, &mut above[0]);
-        }
+        self.update_to_top(board);
         let acc = &self.entries[self.top].acc;
         debug_assert!(
             {
@@ -650,10 +861,87 @@ impl NnueStack {
         );
         acc.evaluate(self.net, board.side_to_move(), board_bucket(board))
     }
+
+    /// Bring both perspectives of the top entry up to date.
+    #[inline]
+    fn update_to_top(&mut self, board: &Board) {
+        let top = self.top;
+        // Per perspective: the entry to update from, or a rebuild at the top when a king move
+        // on the way down changed its transform.
+        let mut from = [top; 2];
+        let mut rebuild = [false; 2];
+        for p in 0..2 {
+            let mut i = top;
+            while !self.entries[i].fresh[p] {
+                if self.entries[i].king_moved[p] {
+                    rebuild[p] = true;
+                    break;
+                }
+                i -= 1;
+            }
+            from[p] = i;
+        }
+        let lowest = (0..2)
+            .filter(|&p| !rebuild[p])
+            .map(|p| from[p])
+            .min()
+            .unwrap_or(top);
+        for j in lowest + 1..=top {
+            let which = [0, 1].map(|p| !rebuild[p] && from[p] < j);
+            let (below, above) = self.entries.split_at_mut(j);
+            update(self.net, &below[j - 1].acc, &mut above[0], which);
+        }
+        for (p, _) in rebuild.iter().enumerate().filter(|(_, r)| **r) {
+            self.rebuild(board, p);
+        }
+    }
+
+    /// Recompute perspective `p` of the top entry (whose position is `board`) from the refresh
+    /// cache, and leave the result in the cache.
+    fn rebuild(&mut self, board: &Board, p: usize) {
+        let net = self.net;
+        let e = &mut self.entries[self.top];
+        let t = e.kt[p];
+        let persp = if p == 0 { Color::White } else { Color::Black };
+        let slot = &mut self.cache[p * 2 * MAX_KING_BUCKETS + t.slot()];
+        for color in [Color::White, Color::Black] {
+            for pt in PIECE_TYPES {
+                let now = board.piece_bitboard(color, pt);
+                let had = slot.pieces[color as usize][pt as usize];
+                let piece = Piece {
+                    piece_type: pt,
+                    color,
+                };
+                for sq in now & !had {
+                    add_row(
+                        &mut slot.acc,
+                        &net.feature_weights[feature(t, persp, piece, sq)],
+                    );
+                }
+                for sq in had & !now {
+                    sub_row(
+                        &mut slot.acc,
+                        &net.feature_weights[feature(t, persp, piece, sq)],
+                    );
+                }
+                slot.pieces[color as usize][pt as usize] = now;
+            }
+        }
+        e.acc.v[p] = slot.acc;
+        e.fresh[p] = true;
+    }
+
+    /// The accumulators of the current position after bringing them up to date (tests).
+    #[cfg(test)]
+    fn accumulator(&mut self, board: &Board) -> Accumulator {
+        self.update_to_top(board);
+        self.entries[self.top].acc
+    }
 }
 
-/// Fill `e.acc` from `prev` and the move `e.mv`.
-fn update(net: &Network, prev: &Accumulator, e: &mut Entry) {
+/// Fill the perspectives `which` of `e.acc` from `prev` and the move `e.mv`.
+#[inline]
+fn update(net: &Network, prev: &Accumulator, e: &mut Entry, which: [bool; 2]) {
     let mv = e.mv;
     let us = mv.piece.color;
     let moved_to = match mv.move_type {
@@ -696,13 +984,17 @@ fn update(net: &Network, prev: &Accumulator, e: &mut Entry) {
         }
     }
     for persp in [Color::White, Color::Black] {
-        let row = |(pc, sq): (Piece, Square)| &net.feature_weights[feature(persp, pc, sq)];
+        let p = persp as usize;
+        if !which[p] {
+            continue;
+        }
+        let t = e.kt[p];
+        let row = |(pc, sq): (Piece, Square)| &net.feature_weights[feature(t, persp, pc, sq)];
         let a = [row(adds[0]), row(adds[1])];
         let s = [row(subs[0]), row(subs[1])];
-        let p = persp as usize;
         apply(&mut e.acc.v[p], &prev.v[p], &a[..n_add], &s[..n_sub]);
+        e.fresh[p] = true;
     }
-    e.fresh = true;
 }
 
 #[cfg(test)]
@@ -787,13 +1079,28 @@ mod tests {
     /// captures, castling, en passant and promotions, and after taking moves back.
     #[test]
     fn incremental_matches_refresh() {
-        let net = Network::embedded();
-        let fens = [
-            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
-            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
-            "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",
-            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-        ];
+        check_incremental(Network::embedded(), &INCREMENTAL_FENS, 20);
+    }
+
+    const INCREMENTAL_FENS: [&str; 4] = [
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    ];
+
+    /// Positions where the kings walk about: they cross the d/e line and change rank often.
+    const KING_WALK_FENS: [&str; 3] = [
+        "8/8/3k4/2p5/4P3/3K4/8/8 w - - 0 1",
+        "4k3/2r5/8/3p4/3P4/8/5R2/3K4 b - - 0 1",
+        "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+    ];
+
+    /// Plays `games` random games of 40 plies from each of `fens` with `net`, evaluating at
+    /// random plies (so several moves, and king moves, are applied at once) and after random
+    /// take-backs, and checks the incremental accumulators and evaluation against a refresh.
+    /// Returns the number of king moves that changed their side's king transform.
+    fn check_incremental(net: &'static Network, fens: &[&str], games: usize) -> usize {
         let mut seed = 0x1234_5678u64;
         let mut rand = |n: usize| {
             seed ^= seed << 13;
@@ -801,33 +1108,280 @@ mod tests {
             seed ^= seed << 17;
             (seed % n as u64) as usize
         };
+        let mut crossings = 0;
         for fen in fens {
-            for _ in 0..20 {
+            for _ in 0..games {
                 let mut board = Board::from_fen(fen).unwrap();
-                let mut stack = NnueStack::new(64);
+                let mut stack = NnueStack::with_net(net, 64);
                 stack.reset(&board);
                 let mut undo = Vec::new();
+                let check = |stack: &mut NnueStack, board: &Board| {
+                    assert_eq!(stack.evaluate(board), net.evaluate(board), "{fen}");
+                    assert!(
+                        stack.accumulator(board).v == net.refresh(board).v,
+                        "{fen}: accumulators differ"
+                    );
+                };
                 for _ in 0..40 {
                     let moves = board.generate_legal_moves();
                     if moves.is_empty() {
                         break;
                     }
                     let mv = moves[rand(moves.len())];
+                    if mv.piece.piece_type == PieceType::King {
+                        let c = mv.piece.color;
+                        let (a, b) = (orient(c, mv.from), orient(c, mv.to));
+                        crossings += usize::from(net.arch.transform(a) != net.arch.transform(b));
+                    }
                     stack.push(mv);
                     undo.push((mv, board.do_move(mv)));
-                    // Evaluate only sometimes, so several moves are applied at once.
                     if rand(3) == 0 {
-                        assert_eq!(stack.evaluate(&board), net.evaluate(&board), "{fen}");
+                        check(&mut stack, &board);
                     }
                     if rand(4) == 0 {
                         let (m, st) = undo.pop().unwrap();
                         board.undo_move(m, st);
                         stack.pop();
-                        assert_eq!(stack.evaluate(&board), net.evaluate(&board), "{fen}");
+                        check(&mut stack, &board);
                     }
                 }
             }
         }
+        crossings
+    }
+
+    /// A v3 net with `king_buckets` king buckets and random weights from `seed`, small enough
+    /// to pass the range checks: a stand-in for a trained net.
+    fn random_v3_bytes(king_buckets: u8, seed: u64) -> Vec<u8> {
+        let header = NetHeader::for_arch(InputArch::Mirrored { king_buckets });
+        let mut s = seed | 1;
+        let mut rand = |lo: i32, hi: i32| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (lo + (s % (hi - lo + 1) as u64) as i32) as i16
+        };
+        let mut v = header.to_bytes().to_vec();
+        let mut push = |w: i16| v.extend_from_slice(&w.to_le_bytes());
+        for _ in 0..usize::from(header.inputs) * HIDDEN {
+            push(rand(-40, 40));
+        }
+        for _ in 0..HIDDEN {
+            push(rand(0, 300));
+        }
+        for _ in 0..BUCKETS * 2 * HIDDEN {
+            push(rand(-60, 60));
+        }
+        for _ in 0..BUCKETS {
+            push(rand(-2000, 2000));
+        }
+        assert_eq!(v.len(), HEADER_SIZE + 2 * header.payload_words() as usize);
+        v
+    }
+
+    fn leaked(bytes: &[u8]) -> &'static Network {
+        Box::leak(Network::from_bytes(bytes).unwrap())
+    }
+
+    /// A v3 net's incremental accumulators agree with a refresh through king moves across the
+    /// d/e line and between king buckets, through castling both ways, with 1, 2 and 4 buckets;
+    /// such moves really happen in the games played.
+    #[test]
+    fn v3_incremental_matches_refresh_across_king_moves() {
+        for kb in [1u8, 2, 4] {
+            let net = leaked(&random_v3_bytes(kb, 0x9e37 + u64::from(kb)));
+            assert_eq!(net.arch(), InputArch::Mirrored { king_buckets: kb });
+            let walks = check_incremental(net, &KING_WALK_FENS, 12);
+            assert!(
+                walks > 50,
+                "{kb} buckets: only {walks} king transform changes"
+            );
+            check_incremental(net, &INCREMENTAL_FENS, 6);
+        }
+    }
+
+    /// One position reached by king moves that change the transform several times in a row
+    /// (e1-d1-e1-d2-e3 and back), so the refresh cache is reused with pieces changed in
+    /// between.
+    #[test]
+    fn v3_refresh_cache_follows_the_board() {
+        let net = leaked(&random_v3_bytes(4, 77));
+        let mut board = Board::from_fen("4k3/3pp3/8/8/8/8/3PP3/4K3 w - - 0 1").unwrap();
+        let mut stack = NnueStack::with_net(net, 64);
+        stack.reset(&board);
+        let mut undo = Vec::new();
+        let line = [
+            "e1d1", "e8d8", "d1e1", "d8e8", "e2e4", "e7e5", "e1e2", "e8e7", "e2d3", "e7d6", "d3c3",
+            "d6c6", "c3d3", "c6d6", "d3e3", "d6e7",
+        ];
+        for uci in line {
+            let moves = board.generate_legal_moves();
+            let mv = crate::uci::parse_uci_move(uci, &moves)
+                .unwrap_or_else(|| panic!("{uci} is not legal"));
+            stack.push(mv);
+            undo.push((mv, board.do_move(mv)));
+            assert!(
+                stack.accumulator(&board).v == net.refresh(&board).v,
+                "{uci}"
+            );
+        }
+        while let Some((m, st)) = undo.pop() {
+            board.undo_move(m, st);
+            stack.pop();
+            assert!(stack.accumulator(&board).v == net.refresh(&board).v);
+        }
+    }
+
+    /// Swapping the colours and flipping the board gives the same evaluation, in a v3 net too.
+    #[test]
+    fn v3_evaluation_is_colour_symmetric() {
+        let net = leaked(&random_v3_bytes(4, 5));
+        let pairs = [
+            (
+                "r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R w KQkq - 0 1",
+                "r1bqk2r/ppp1bppp/2n1pn2/3p4/3P4/2P2N2/PP1NBPPP/R1BQK2R b KQkq - 0 1",
+            ),
+            (
+                "8/5k2/8/3Pp3/8/8/2K5/8 w - - 0 1",
+                "8/2k5/8/8/3pP3/8/5K2/8 b - - 0 1",
+            ),
+            (
+                "8/8/2k5/8/4P3/8/6K1/8 b - - 0 1",
+                "8/6k1/8/4p3/8/2K5/8/8 w - - 0 1",
+            ),
+        ];
+        for (a, b) in pairs {
+            let ea = net.evaluate(&Board::from_fen(a).unwrap());
+            let eb = net.evaluate(&Board::from_fen(b).unwrap());
+            assert_eq!(ea, eb, "{a} vs {b}");
+        }
+    }
+
+    /// `fen` with its files mirrored (a <-> h); castling rights and en passant are dropped.
+    fn mirror_files(fen: &str) -> String {
+        let mut parts = fen.split(' ');
+        let rows: Vec<String> = parts
+            .next()
+            .unwrap()
+            .split('/')
+            .map(|r| r.chars().rev().collect())
+            .collect();
+        format!("{} {} - - 0 1", rows.join("/"), parts.next().unwrap())
+    }
+
+    /// A mirrored net cannot tell a position from its file mirror image; the plain net 9 can
+    /// (so the comparison is not empty).
+    #[test]
+    fn v3_evaluation_is_mirror_symmetric() {
+        let fens = [
+            "r1bq1rk1/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQ1RK1 w - - 0 1",
+            "8/5k2/8/3Pp3/8/8/2K5/8 w - - 0 1",
+            "2kr4/ppp5/8/8/8/8/5PPP/4R1K1 b - - 0 1",
+            "8/8/8/2k5/8/4K3/6P1/8 w - - 0 1",
+        ];
+        for kb in [1u8, 2, 4] {
+            let net = leaked(&random_v3_bytes(kb, 11));
+            for fen in fens {
+                let m = mirror_files(fen);
+                let a = net.evaluate(&Board::from_fen(fen).unwrap());
+                let b = net.evaluate(&Board::from_fen(&m).unwrap());
+                assert_eq!(a, b, "{kb} buckets: {fen} vs {m}");
+            }
+        }
+        let plain = Network::embedded();
+        let differs = fens.iter().any(|f| {
+            plain.evaluate(&Board::from_fen(f).unwrap())
+                != plain.evaluate(&Board::from_fen(&mirror_files(f)).unwrap())
+        });
+        assert!(
+            differs,
+            "net 9 is not mirrored, so some position should differ"
+        );
+    }
+
+    /// The mapping itself: files e-h flip, ranks pick the king bucket, plain nets never move.
+    #[test]
+    fn king_transform_mapping() {
+        let sq = |name: &str| Square::from_algebraic(name).unwrap().index();
+        let kb4 = InputArch::Mirrored { king_buckets: 4 };
+        let kb1 = InputArch::Mirrored { king_buckets: 1 };
+        assert_eq!(kb4.inputs(), 3072);
+        assert_eq!(kb1.inputs(), 768);
+        assert_eq!(InputArch::Plain.inputs(), 768);
+        // White knight on b1, own king on e1: mirrored to g1 (6), bucket 0.
+        assert_eq!(kb4.feature(sq("e1"), 0, 1, sq("b1")), 64 + 6);
+        assert_eq!(kb4.feature(sq("d1"), 0, 1, sq("b1")), 64 + 1);
+        assert_eq!(InputArch::Plain.feature(sq("e1"), 0, 1, sq("b1")), 64 + 1);
+        // Enemy queen on h8, own king on c2 (bucket 1) and on f5 (bucket 3, mirrored to a8).
+        assert_eq!(kb4.feature(sq("c2"), 1, 4, sq("h8")), 768 + 384 + 256 + 63);
+        assert_eq!(
+            kb4.feature(sq("f5"), 1, 4, sq("h8")),
+            3 * 768 + 384 + 256 + 56
+        );
+        assert_eq!(kb1.feature(sq("f5"), 1, 4, sq("h8")), 384 + 256 + 56);
+        let ranks: Vec<usize> = (0..8).map(|r| king_bucket(4, r * 8)).collect();
+        assert_eq!(ranks, [0, 1, 2, 2, 3, 3, 3, 3]);
+        let ranks: Vec<usize> = (0..8).map(|r| king_bucket(2, r * 8 + 7)).collect();
+        assert_eq!(ranks, [0, 1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(king_bucket(1, 63), 0);
+        // Every (king, theirs, piece, square) of a 4-bucket net lands in range.
+        let max = (0..64)
+            .flat_map(|k| (0..64).map(move |s| kb4.feature(k, 1, 5, s)))
+            .max();
+        assert_eq!(max, Some(3071));
+    }
+
+    /// v3 headers: written by `for_arch`, read back with their feature set, and malformed ones
+    /// are rejected.
+    #[test]
+    fn v3_headers_round_trip_and_bad_ones_are_rejected() {
+        for kb in [1u8, 2, 4] {
+            let bytes = random_v3_bytes(kb, 3);
+            let (h, _) = NetHeader::parse(&bytes).unwrap();
+            assert_eq!(
+                (h.version, h.inputs, h.king_buckets),
+                (3, 768 * u16::from(kb), kb)
+            );
+            assert_eq!(h.arch(), InputArch::Mirrored { king_buckets: kb });
+            assert_eq!(bytes[19], kb);
+            assert_eq!(
+                Network::from_bytes(&bytes).unwrap().arch(),
+                InputArch::Mirrored { king_buckets: kb }
+            );
+        }
+        let good = random_v3_bytes(2, 3);
+        // Three buckets is no supported count; inputs that do not match the count; reserved
+        // bytes; a size for another count.
+        assert_eq!(err(&patched(&good, 19, &[3])), NetError::BadParameters);
+        assert_eq!(err(&patched(&good, 19, &[0])), NetError::BadParameters);
+        assert_eq!(err(&patched(&good, 6, &[0, 3])), NetError::BadParameters);
+        assert_eq!(err(&patched(&good, 20, &[1])), NetError::BadParameters);
+        assert_eq!(err(&patched(&good, 19, &[4])), NetError::BadParameters);
+        let four = patched(&patched(&good, 19, &[4]), 6, &3072u16.to_le_bytes());
+        assert_eq!(err(&four), NetError::BadSize);
+        assert_eq!(
+            NetHeader::for_arch(InputArch::Plain),
+            NetHeader::current(),
+            "plain nets are still written as v2"
+        );
+    }
+
+    /// In a mirrored net the own king never stands on files e-h, so those rows cannot reach an
+    /// accumulator and do not count towards the range check; in a plain net they do.
+    #[test]
+    fn v3_range_check_skips_unreachable_king_squares() {
+        let base = random_v3_bytes(1, 9);
+        // Own king on h8 (mirrored nets never use it), and on a8 (used), neuron 0.
+        let at = |sq: usize| HEADER_SIZE + 2 * ((5 * 64 + sq) * HIDDEN);
+        let big = i16::MAX.to_le_bytes();
+        Network::from_bytes(&patched(&base, at(63), &big)).unwrap();
+        assert!(
+            matches!(
+                err(&patched(&base, at(56), &big)),
+                NetError::AccumulatorRange { neuron: 0, .. }
+            ),
+            "a8 is reachable"
+        );
     }
 
     #[test]
@@ -948,7 +1502,10 @@ mod tests {
         assert_eq!(err(&good[..10]), NetError::BadSize);
         assert_eq!(err(&[1, 2, 3]), NetError::UnknownFormat);
         assert_eq!(err(&LEGACY[..LEGACY.len() - 2]), NetError::UnknownFormat);
-        assert_eq!(err(&patched(&good, 4, &[3, 0])), NetError::BadVersion(3));
+        assert_eq!(err(&patched(&good, 4, &[4, 0])), NetError::BadVersion(4));
+        // A v2 header with a king bucket count, or a v3 header with 768 inputs and none.
+        assert_eq!(err(&patched(&good, 19, &[1])), NetError::BadParameters);
+        assert_eq!(err(&patched(&good, 4, &[3, 0])), NetError::BadParameters);
         assert_eq!(err(&patched(&good, 6, &[0, 4])), NetError::BadParameters);
         assert_eq!(err(&patched(&good, 12, &[254, 0])), NetError::BadParameters);
         assert_eq!(err(&patched(&good, 25, &[1])), NetError::BadParameters);
