@@ -27,6 +27,10 @@
 //! - `--stream [--shuffle-buffer N] [--stream-chunk N]`: read the data in chunks instead of
 //!   loading it, so memory is bounded by the shuffle buffer and not by the amount of data (see
 //!   the `stream` module).
+//! - `--arch v3 [--king-buckets N]`: the v3 input feature set (`lemonate::nnue::InputArch`):
+//!   each perspective's board mirrored so its king is on files a-d, and N king buckets (1, 2 or
+//!   4, by that king's rank; default 1) of 768 inputs each. The net is written as a v3 file.
+//!   `--arch v2` (the default) is the plain 768 inputs.
 //!
 //! Every run logs the validation loss against the blended target (`val`, the quantity trained
 //! on) and against the game result alone (`val_result`).
@@ -35,7 +39,7 @@ mod stream;
 
 use lemonate::nnue::data::{ChessBoard, RECORD_SIZE};
 use lemonate::nnue::{
-    BUCKETS, HIDDEN, INPUTS, MAX_OUTPUT_WEIGHT, NetHeader, QA, QB, SCALE, bucket,
+    BUCKETS, HIDDEN, INPUTS, InputArch, MAX_OUTPUT_WEIGHT, NetHeader, QA, QB, SCALE, bucket,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -86,6 +90,8 @@ struct Config {
     shuffle_buffer: usize,
     /// Positions per chunk, the unit the streaming mode reads and orders.
     stream_chunk: usize,
+    /// Input feature set (`--arch`, `--king-buckets`).
+    arch: InputArch,
 }
 
 impl Default for Config {
@@ -113,6 +119,7 @@ impl Default for Config {
             stream: false,
             shuffle_buffer: stream::DEFAULT_SHUFFLE_BUFFER,
             stream_chunk: stream::DEFAULT_CHUNK,
+            arch: InputArch::Plain,
         }
     }
 }
@@ -120,8 +127,8 @@ impl Default for Config {
 const USAGE: &str = "usage: nnue-trainer --data DIR [--data DIR ...] --out FILE [--epochs 40] \
 [--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N] \
 [--init FILE.f32 [--replicate-output]] [--avg-last N] [--init-sparse] [--loss-power 2.0] \
-[--val FILE.bin] [--dedupe] [--sam-rho 0] [--stream [--shuffle-buffer 50000000] \
-[--stream-chunk 65536]]
+[--val FILE.bin] [--dedupe] [--sam-rho 0] [--arch v2|v3] [--king-buckets 1|2|4] \
+[--stream [--shuffle-buffer 50000000] [--stream-chunk 65536]]
        nnue-trainer --data DIR [--data DIR ...] --stats [--limit N]";
 
 fn parse_args() -> Result<Config, String> {
@@ -133,6 +140,8 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
     let mut validation_given = false;
     // The first of --shuffle-buffer and --stream-chunk on the line; both need --stream.
     let mut stream_only: Option<&str> = None;
+    let mut arch_name = String::from("v2");
+    let mut king_buckets: Option<u8> = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -182,6 +191,8 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             "--avg-last" => cfg.avg_last = v.parse().map_err(|_| bad.clone())?,
             "--loss-power" => cfg.loss_power = v.parse().map_err(|_| bad.clone())?,
             "--sam-rho" => cfg.sam_rho = v.parse().map_err(|_| bad.clone())?,
+            "--arch" => arch_name = v.clone(),
+            "--king-buckets" => king_buckets = Some(v.parse().map_err(|_| bad.clone())?),
             "--shuffle-buffer" => {
                 cfg.shuffle_buffer = v.parse().map_err(|_| bad.clone())?;
                 stream_only.get_or_insert("--shuffle-buffer");
@@ -195,6 +206,17 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
     }
     if cfg.data.is_empty() {
         return Err("--data is required".into());
+    }
+    cfg.arch = match (arch_name.as_str(), king_buckets) {
+        ("v2", None) => InputArch::Plain,
+        ("v2", Some(_)) => return Err("--king-buckets needs --arch v3".into()),
+        ("v3", None) => InputArch::Mirrored { king_buckets: 1 },
+        ("v3", Some(n @ (1 | 2 | 4))) => InputArch::Mirrored { king_buckets: n },
+        ("v3", Some(n)) => return Err(format!("--king-buckets {n} must be 1, 2 or 4")),
+        (a, _) => return Err(format!("--arch {a} must be v2 or v3")),
+    };
+    if cfg.replicate_output && cfg.arch != InputArch::Plain {
+        return Err("--replicate-output widens a one-bucket v1 net, so it needs --arch v2".into());
     }
     if cfg.threads == 0 || cfg.threads > MAX_THREADS {
         return Err(format!("--threads must be 1 to {MAX_THREADS}"));
@@ -294,7 +316,17 @@ struct Sample {
     target: f32,
 }
 
+/// [`decode_for`] with the plain v2 inputs.
+#[cfg(test)]
 fn decode(cb: &ChessBoard, wdl: f32) -> Sample {
+    decode_for(InputArch::Plain, cb, wdl)
+}
+
+/// The sample of `cb` with input feature set `arch`. The record is side-to-move relative, so
+/// the side to move's view is the record as it is and the other side's is the board flipped
+/// (`sq ^ 56`) with the colours swapped; each view's own king square picks its transform.
+fn decode_for(arch: InputArch, cb: &ChessBoard, wdl: f32) -> Sample {
+    let (stm_king, ntm_king) = (usize::from(cb.ksq), usize::from(cb.opp_ksq));
     let mut s = Sample {
         stm: [0; MAX_ACTIVE],
         ntm: [0; MAX_ACTIVE],
@@ -306,8 +338,8 @@ fn decode(cb: &ChessBoard, wdl: f32) -> Sample {
         let colour = usize::from(pc >> 3);
         let piece = usize::from(pc & 7);
         let sq = usize::from(sq);
-        s.stm[s.len] = (colour * 384 + piece * 64 + sq) as u16;
-        s.ntm[s.len] = ((colour ^ 1) * 384 + piece * 64 + (sq ^ 56)) as u16;
+        s.stm[s.len] = arch.feature(stm_king, colour, piece, sq) as u16;
+        s.ntm[s.len] = arch.feature(ntm_king, colour ^ 1, piece, sq ^ 56) as u16;
         s.len += 1;
     }
     let score = sigmoid(f32::from(cb.score) / SCALE as f32);
@@ -682,6 +714,42 @@ const PARAMS: usize = OB + BUCKETS;
 /// Parameters of the one-bucket (v1) layout, the `.f32` files of nets 1-8.
 const V1_PARAMS: usize = OW + 2 * H + 1;
 
+/// Offsets of the parameter blocks for any input count; the constants above are those of the
+/// plain 768 inputs. The order is the same for every feature set, so the `.f32` file is the
+/// engine file's order in f32: feature weights `[inputs][H]`, feature bias, output weights,
+/// output bias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    fb: usize,
+    ow: usize,
+    ob: usize,
+    params: usize,
+}
+
+impl Layout {
+    const fn new(arch: InputArch) -> Layout {
+        Layout::with_inputs(arch.inputs())
+    }
+
+    const fn with_inputs(inputs: usize) -> Layout {
+        let fb = FW + inputs * H;
+        let ow = fb + H;
+        let ob = ow + BUCKETS * 2 * H;
+        Layout {
+            fb,
+            ow,
+            ob,
+            params: ob + BUCKETS,
+        }
+    }
+
+    /// The layout of a parameter vector of `len` weights (one made by [`init_for`]).
+    #[inline]
+    const fn of(len: usize) -> Layout {
+        Layout::with_inputs((len - BUCKETS - BUCKETS * 2 * H - H) / H)
+    }
+}
+
 /// Random starting weights.
 ///
 /// The first layer is uniform in `+-a`, so each weight has variance `a^2 / 3`. A dense layer
@@ -693,16 +761,26 @@ const V1_PARAMS: usize = OW + 2 * H + 1;
 /// `sparse` sizes the first layer for `k = MAX_ACTIVE` instead: `a = 1/sqrt(MAX_ACTIVE)`, so
 /// `Var(pre) = MAX_ACTIVE * a^2 / 3 = 1/3`, the value the dense init assumes (a board with
 /// fewer pieces gets proportionally less). The output layer is the same either way.
+///
+/// A v3 net draws its larger first layer with the same bound: only one king bucket's 768
+/// inputs are active in a position, so the fan in a hidden neuron sees is unchanged.
+#[cfg(test)]
 fn init(rng: &mut Rng, sparse: bool) -> Vec<f32> {
-    let mut p = vec![0f32; PARAMS];
+    init_for(InputArch::Plain, rng, sparse)
+}
+
+/// [`init`] for input feature set `arch`.
+fn init_for(arch: InputArch, rng: &mut Rng, sparse: bool) -> Vec<f32> {
+    let l = Layout::new(arch);
+    let mut p = vec![0f32; l.params];
     // Uniform in +-1/sqrt(fan_in), as for a dense layer (fan in 768 and 2H).
     let fan_in = if sparse { MAX_ACTIVE } else { INPUTS };
     let a = 1.0 / (fan_in as f32).sqrt();
-    for w in &mut p[FW..FB] {
+    for w in &mut p[FW..l.fb] {
         *w = (rng.uniform() * 2.0 - 1.0) * a;
     }
     let b = 1.0 / ((2 * H) as f32).sqrt();
-    for w in &mut p[OW..OW + 2 * H] {
+    for w in &mut p[l.ow..l.ow + 2 * H] {
         *w = (rng.uniform() * 2.0 - 1.0) * b;
     }
     replicate_output(&mut p);
@@ -711,9 +789,10 @@ fn init(rng: &mut Rng, sparse: bool) -> Vec<f32> {
 
 /// Copy bucket 0's output row and bias into every other bucket.
 fn replicate_output(p: &mut [f32]) {
+    let l = Layout::of(p.len());
     for b in 1..BUCKETS {
-        p.copy_within(OW..OW + 2 * H, OW + b * 2 * H);
-        p[OB + b] = p[OB];
+        p.copy_within(l.ow..l.ow + 2 * H, l.ow + b * 2 * H);
+        p[l.ob + b] = p[l.ob];
     }
 }
 
@@ -725,10 +804,23 @@ fn check_finite(p: &[f32]) -> Result<(), String> {
     }
 }
 
-/// Float weights from a `.f32` file written by [`save`]. A file of the one-bucket layout (nets
-/// 1-8) is widened with `replicate`; it is an error without it, so a bucketed run never
-/// starts from a different layout by accident.
+/// [`load_init_for`] with the plain v2 inputs.
+#[cfg(test)]
 fn load_init(path: &std::path::Path, replicate: bool) -> Result<Vec<f32>, String> {
+    load_init_for(InputArch::Plain, path, replicate)
+}
+
+/// Float weights from a `.f32` file written by [`save`] for a net with inputs `arch`. A file of
+/// the one-bucket layout (nets 1-8) is widened with `replicate`; it is an error without it, so
+/// a bucketed run never starts from a different layout by accident. The file only gives the
+/// weight count, so a v2 file also loads as a v3 net with one king bucket (same count): a warm
+/// start whose features on the e-h king side then start from the mirrored squares' weights.
+fn load_init_for(
+    arch: InputArch,
+    path: &std::path::Path,
+    replicate: bool,
+) -> Result<Vec<f32>, String> {
+    let params = Layout::new(arch).params;
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let (words, rest) = bytes.as_chunks::<4>();
     if !rest.is_empty() {
@@ -737,8 +829,8 @@ fn load_init(path: &std::path::Path, replicate: bool) -> Result<Vec<f32>, String
     let mut w: Vec<f32> = words.iter().map(|b| f32::from_le_bytes(*b)).collect();
     check_finite(&w).map_err(|e| format!("{}: {e}", path.display()))?;
     match (w.len(), replicate) {
-        (PARAMS, false) => Ok(w),
-        (V1_PARAMS, true) => {
+        (n, false) if n == params => Ok(w),
+        (V1_PARAMS, true) if arch == InputArch::Plain => {
             let old_bias = w[V1_PARAMS - 1];
             w.truncate(OW + 2 * H);
             w.resize(PARAMS, 0.0);
@@ -750,12 +842,13 @@ fn load_init(path: &std::path::Path, replicate: bool) -> Result<Vec<f32>, String
             "{} has one output layer; pass --replicate-output to copy it into all {BUCKETS} buckets",
             path.display()
         )),
-        (PARAMS, true) => Err(format!(
+        (n, true) if n == params => Err(format!(
             "{} already has {BUCKETS} buckets; drop --replicate-output",
             path.display()
         )),
         (n, _) => Err(format!(
-            "{}: {n} weights, expected {PARAMS} (or {V1_PARAMS} for one bucket) at hidden {H}",
+            "{}: {n} weights, expected {params} (or {V1_PARAMS} for one bucket) at hidden {H} \
+             for {arch:?}",
             path.display()
         )),
     }
@@ -768,9 +861,10 @@ fn screlu(x: f32) -> f32 {
 
 /// Forward pass; fills the two accumulators and returns the raw output.
 fn forward(p: &[f32], s: &Sample, acc: &mut [f32; 2 * H]) -> f32 {
+    let l = Layout::of(p.len());
     let (us, them) = acc.split_at_mut(H);
-    us.copy_from_slice(&p[FB..OW]);
-    them.copy_from_slice(&p[FB..OW]);
+    us.copy_from_slice(&p[l.fb..l.ow]);
+    them.copy_from_slice(&p[l.fb..l.ow]);
     for &f in &s.stm[..s.len] {
         let row = &p[FW + f as usize * H..][..H];
         us.iter_mut().zip(row).for_each(|(a, w)| *a += w);
@@ -779,8 +873,8 @@ fn forward(p: &[f32], s: &Sample, acc: &mut [f32; 2 * H]) -> f32 {
         let row = &p[FW + f as usize * H..][..H];
         them.iter_mut().zip(row).for_each(|(a, w)| *a += w);
     }
-    let ow = &p[OW + s.bucket * 2 * H..][..2 * H];
-    let mut out = p[OB + s.bucket];
+    let ow = &p[l.ow + s.bucket * 2 * H..][..2 * H];
+    let mut out = p[l.ob + s.bucket];
     for i in 0..2 * H {
         out += screlu(acc[i]) * ow[i];
     }
@@ -803,14 +897,15 @@ fn power_loss(err: f32, power: f32) -> (f32, f32) {
 
 /// Adds this sample's gradient into `g` and returns its loss (`|err|^power`).
 fn backward(p: &[f32], s: &Sample, g: &mut [f32], acc: &mut [f32; 2 * H], power: f32) -> f32 {
+    let l = Layout::of(p.len());
     let out = forward(p, s, acc);
     let pred = sigmoid(out);
     let err = pred - s.target;
     let (loss, d_err) = power_loss(err, power);
     let d_out = d_err * pred * (1.0 - pred);
-    g[OB + s.bucket] += d_out;
-    let ow = &p[OW + s.bucket * 2 * H..][..2 * H];
-    let g_ow = &mut g[OW + s.bucket * 2 * H..][..2 * H];
+    g[l.ob + s.bucket] += d_out;
+    let ow = &p[l.ow + s.bucket * 2 * H..][..2 * H];
+    let g_ow = &mut g[l.ow + s.bucket * 2 * H..][..2 * H];
     let mut d_acc = [0f32; 2 * H];
     for i in 0..2 * H {
         let x = acc[i];
@@ -822,7 +917,7 @@ fn backward(p: &[f32], s: &Sample, g: &mut [f32], acc: &mut [f32; 2 * H], power:
         };
     }
     let (d_us, d_them) = d_acc.split_at(H);
-    for (gb, (a, b)) in g[FB..OW].iter_mut().zip(d_us.iter().zip(d_them)) {
+    for (gb, (a, b)) in g[l.fb..l.ow].iter_mut().zip(d_us.iter().zip(d_them)) {
         *gb += a + b;
     }
     for &f in &s.stm[..s.len] {
@@ -847,7 +942,20 @@ fn loss_only(p: &[f32], s: &Sample, power: f32) -> f32 {
 /// result alone (`result / 2`), both `|error|^power`; NaN for an empty set. The sums run over
 /// fixed blocks of positions that are added in order, so the figures do not depend on `threads`
 /// and the same weights always give the same bits.
+#[cfg(test)]
 fn val_losses(p: &[f32], val: &[ChessBoard], wdl: f32, power: f32, threads: usize) -> (f64, f64) {
+    val_losses_for(InputArch::Plain, p, val, wdl, power, threads)
+}
+
+/// [`val_losses`] for input feature set `arch`.
+fn val_losses_for(
+    arch: InputArch,
+    p: &[f32],
+    val: &[ChessBoard],
+    wdl: f32,
+    power: f32,
+    threads: usize,
+) -> (f64, f64) {
     const BLOCK: usize = 4096;
     if val.is_empty() {
         return (f64::NAN, f64::NAN);
@@ -856,7 +964,7 @@ fn val_losses(p: &[f32], val: &[ChessBoard], wdl: f32, power: f32, threads: usiz
         let mut acc = [0f32; 2 * H];
         let (mut blend, mut result) = (0f64, 0f64);
         for b in blk {
-            let s = decode(b, wdl);
+            let s = decode_for(arch, b, wdl);
             let pred = sigmoid(forward(p, &s, &mut acc));
             blend += f64::from(power_loss(pred - s.target, power).0);
             result += f64::from(power_loss(pred - f32::from(b.result) / 2.0, power).0);
@@ -938,7 +1046,9 @@ impl<'a> Batch<'a> {
 /// Gradient of the mean loss over `batch` at `params`, written to `total`; returns the summed
 /// loss. Each thread sums its slice of the batch, then the slices are added in thread order, so
 /// the result depends on the data, the weights and `grads.len()` and on nothing else.
+#[allow(clippy::too_many_arguments)]
 fn batch_gradient(
+    arch: InputArch,
     params: &[f32],
     batch: Batch,
     wdl: f32,
@@ -960,7 +1070,7 @@ fn batch_gradient(
                     let mut acc = [0f32; 2 * H];
                     let mut l = 0f64;
                     for k in part {
-                        let smp = decode(batch.get(k), wdl);
+                        let smp = decode_for(arch, batch.get(k), wdl);
                         l += f64::from(backward(params, &smp, g, &mut acc, power));
                     }
                     l
@@ -1035,13 +1145,20 @@ fn lr_at(cfg: &Config, epoch: usize) -> f32 {
 /// A weight that does not fit its quantised range is an error naming it, never a silent clamp:
 /// the clip during training keeps every weight inside, so one outside means a bad warm start
 /// or a diverged run, and a clamped net would play differently from the one trained.
+#[cfg(test)]
 fn quantise(p: &[f32]) -> Result<Vec<u8>, String> {
-    if p.len() != PARAMS {
-        return Err(format!("{} weights, expected {PARAMS}", p.len()));
+    quantise_for(InputArch::Plain, p)
+}
+
+/// [`quantise`] for input feature set `arch`: a v2 file for the plain inputs, v3 otherwise.
+fn quantise_for(arch: InputArch, p: &[f32]) -> Result<Vec<u8>, String> {
+    let l = Layout::new(arch);
+    if p.len() != l.params {
+        return Err(format!("{} weights, expected {}", p.len(), l.params));
     }
     check_finite(p)?;
-    let mut out = Vec::with_capacity(lemonate::nnue::HEADER_SIZE + 2 * PARAMS);
-    out.extend_from_slice(&NetHeader::current().to_bytes());
+    let mut out = Vec::with_capacity(lemonate::nnue::HEADER_SIZE + 2 * l.params);
+    out.extend_from_slice(&NetHeader::for_arch(arch).to_bytes());
     let mut block = |name: &str, weights: &[f32], scale: i32, max: i16| {
         for (i, &x) in weights.iter().enumerate() {
             let v = (x * scale as f32).round();
@@ -1054,10 +1171,10 @@ fn quantise(p: &[f32]) -> Result<Vec<u8>, String> {
         }
         Ok(())
     };
-    block("feature weight", &p[FW..FB], QA, i16::MAX)?;
-    block("feature bias", &p[FB..OW], QA, i16::MAX)?;
-    block("output weight", &p[OW..OB], QB, MAX_OUTPUT_WEIGHT)?;
-    block("output bias", &p[OB..], QA * QB, i16::MAX)?;
+    block("feature weight", &p[FW..l.fb], QA, i16::MAX)?;
+    block("feature bias", &p[l.fb..l.ow], QA, i16::MAX)?;
+    block("output weight", &p[l.ow..l.ob], QB, MAX_OUTPUT_WEIGHT)?;
+    block("output bias", &p[l.ob..], QA * QB, i16::MAX)?;
     // What the engine would do with the file: the only check that covers its whole range
     // rules (the accumulator sums, not just each weight).
     lemonate::nnue::Network::from_bytes(&out)
@@ -1066,7 +1183,7 @@ fn quantise(p: &[f32]) -> Result<Vec<u8>, String> {
 }
 
 fn save(cfg: &Config, p: &[f32], suffix: &str) {
-    let net = quantise(p).unwrap_or_else(|e| {
+    let net = quantise_for(cfg.arch, p).unwrap_or_else(|e| {
         eprintln!("not writing the net: {e}");
         std::process::exit(1);
     });
@@ -1118,16 +1235,22 @@ fn print_bucket_stats(counts: &[u64; BUCKETS]) {
 /// The weights a run starts from: the `--init` file or a random net (exits on a bad file).
 fn starting_weights(cfg: &Config, rng: &mut Rng) -> Vec<f32> {
     match &cfg.init {
-        Some(path) => load_init(path, cfg.replicate_output).unwrap_or_else(|e| {
+        Some(path) => load_init_for(cfg.arch, path, cfg.replicate_output).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(2);
         }),
-        None => init(rng, cfg.init_sparse),
+        None => init_for(cfg.arch, rng, cfg.init_sparse),
     }
 }
 
 /// Says which recipe options are on.
 fn log_recipe(cfg: &Config) {
+    if let InputArch::Mirrored { king_buckets } = cfg.arch {
+        eprintln!(
+            "inputs v3: mirrored to the king's side, {king_buckets} king bucket(s), {} inputs",
+            cfg.arch.inputs()
+        );
+    }
     if cfg.loss_power != 2.0 {
         eprintln!(
             "loss |error|^{} (train and val columns use it)",
@@ -1433,19 +1556,22 @@ fn run_epochs(
 ) -> Result<Vec<f32>, String> {
     let wdl = cfg.wdl;
     let power = cfg.loss_power;
+    let arch = cfg.arch;
+    let params = Layout::new(arch).params;
+    assert_eq!(p.len(), params, "weights for another input feature set");
     let mut adam = Adam {
-        m: vec![0.0; PARAMS],
-        v: vec![0.0; PARAMS],
+        m: vec![0.0; params],
+        v: vec![0.0; params],
         t: 0,
     };
-    let mut grads: Vec<Vec<f32>> = (0..cfg.threads).map(|_| vec![0f32; PARAMS]).collect();
-    let mut total = vec![0f32; PARAMS];
+    let mut grads: Vec<Vec<f32>> = (0..cfg.threads).map(|_| vec![0f32; params]).collect();
+    let mut total = vec![0f32; params];
     let mut saved = if cfg.sam_rho > 0.0 {
-        vec![0f32; PARAMS]
+        vec![0f32; params]
     } else {
         Vec::new()
     };
-    let mut avg = WeightAvg::new(PARAMS);
+    let mut avg = WeightAvg::new(params);
     let mut export = p.clone();
 
     for epoch in 0..cfg.epochs {
@@ -1453,19 +1579,19 @@ fn run_epochs(
         let lr = lr_at(cfg, epoch);
         let mut train_loss = 0f64;
         epoch_batches(epoch, &mut |batch: Batch| {
-            train_loss += batch_gradient(&p, batch, wdl, power, &mut grads, &mut total);
+            train_loss += batch_gradient(arch, &p, batch, wdl, power, &mut grads, &mut total);
             if cfg.sam_rho > 0.0 {
                 // SAM: the step uses the gradient at the perturbed weights, then the weights
                 // go back to where they were. The train loss above is the unperturbed one.
                 saved.copy_from_slice(&p);
                 if sam_perturb(&mut p, &total, cfg.sam_rho) {
-                    batch_gradient(&p, batch, wdl, power, &mut grads, &mut total);
+                    batch_gradient(arch, &p, batch, wdl, power, &mut grads, &mut total);
                     p.copy_from_slice(&saved);
                 }
             }
             adam.step(&mut p, &total, lr);
         })?;
-        let (val_now, val_result) = val_losses(&p, val, wdl, power, cfg.threads);
+        let (val_now, val_result) = val_losses_for(arch, &p, val, wdl, power, cfg.threads);
         let secs = te.elapsed().as_secs_f64();
         eprintln!(
             "epoch {:>3}/{} lr {lr:.6} train {:.6} val {val_now:.6} val_result {val_result:.6} {secs:.1} s ({:.0} pos/s)",
@@ -1477,7 +1603,7 @@ fn run_epochs(
         if cfg.avg_last > 0 && epoch + cfg.avg_last >= cfg.epochs {
             avg.add(&p);
             export = avg.mean();
-            let (v, vr) = val_losses(&export, val, wdl, power, cfg.threads);
+            let (v, vr) = val_losses_for(arch, &export, val, wdl, power, cfg.threads);
             eprintln!(
                 "          mean of the last {} epoch(s): val {v:.6} val_result {vr:.6}",
                 avg.n
@@ -1498,17 +1624,23 @@ mod tests {
     /// The analytic gradient of the loss `|err|^power` matches a central finite difference in
     /// every parameter block.
     fn check_gradient(power: f32) {
+        check_gradient_for(InputArch::Plain, power);
+    }
+
+    fn check_gradient_for(arch: InputArch, power: f32) {
         let mut rng = Rng(42);
-        let mut p = init(&mut rng, false);
+        let mut p = init_for(arch, &mut rng, false);
+        let l = Layout::new(arch);
         // Larger feature weights so many hidden units sit inside SCReLU's (0, 1) range.
-        p[FB..OW]
+        p[l.fb..l.ow]
             .iter_mut()
             .for_each(|b| *b = 0.3 + 0.4 * rng.uniform());
+        // Both kings are on the e-file, so a v3 net uses flipped features in both views.
         let board =
             Board::from_fen("r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R b KQkq - 0 1")
                 .unwrap();
-        let s = decode(&ChessBoard::from_board(&board, 85, 2), 0.25);
-        let mut g = vec![0f32; PARAMS];
+        let s = decode_for(arch, &ChessBoard::from_board(&board, 85, 2), 0.25);
+        let mut g = vec![0f32; l.params];
         let mut acc = [0f32; 2 * H];
         let loss = backward(&p, &s, &mut g, &mut acc, power);
         assert_eq!(loss, loss_only(&p, &s, power));
@@ -1519,10 +1651,10 @@ mod tests {
         let checks = [
             FW + s.stm[3] as usize * H + 7,
             FW + s.ntm[5] as usize * H + 100,
-            FB + 11,
-            OW + s.bucket * 2 * H + 3,
-            OW + s.bucket * 2 * H + H + 40,
-            OB + s.bucket,
+            l.fb + 11,
+            l.ow + s.bucket * 2 * H + 3,
+            l.ow + s.bucket * 2 * H + H + 40,
+            l.ob + s.bucket,
         ];
         assert!(
             checks.iter().all(|&i| g[i] != 0.0),
@@ -1548,6 +1680,15 @@ mod tests {
     #[test]
     fn gradient_matches_finite_difference() {
         check_gradient(2.0);
+    }
+
+    /// The v3 layouts put the bias and output layer after a larger first layer; the gradient
+    /// lands on the right weights in each.
+    #[test]
+    fn v3_gradient_matches_finite_difference() {
+        for king_buckets in [1, 4] {
+            check_gradient_for(InputArch::Mirrored { king_buckets }, 2.0);
+        }
     }
 
     /// Powers on both sides of 2, including 1 (absolute error) and a large one.
@@ -2018,6 +2159,156 @@ mod tests {
                 "{fen}: trainer {float} engine {int}"
             );
         }
+    }
+
+    /// A v3 net: the engine reading the quantised file agrees with the trainer's float forward
+    /// pass, with kings on both sides of the d/e line and in every king bucket, for 1, 2 and 4
+    /// king buckets; the file is a v3 file of the right size.
+    #[test]
+    fn engine_matches_trainer_with_v3_inputs() {
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r1bq1rk1/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/2KR3R b - - 0 1",
+            "8/5k2/8/3Pp3/8/8/2K5/8 w - - 0 1",
+            "8/8/2k5/8/4P3/6K1/8/8 b - - 0 1",
+            "4r3/8/3k4/8/2P5/1K6/8/4R3 w - - 0 1",
+            "8/1k6/8/8/5Q2/8/8/6K1 b - - 0 1",
+        ];
+        for king_buckets in [1u8, 2, 4] {
+            let arch = InputArch::Mirrored { king_buckets };
+            let l = Layout::new(arch);
+            let mut rng = Rng(11);
+            let mut p = init_for(arch, &mut rng, false);
+            assert_eq!(p.len(), l.params);
+            p[l.fb..l.ow]
+                .iter_mut()
+                .for_each(|b| *b = 0.3 + 0.4 * rng.uniform());
+            for b in 0..BUCKETS {
+                for w in &mut p[l.ow + b * 2 * H..][..2 * H] {
+                    *w = (rng.uniform() * 2.0 - 1.0) * 0.15;
+                }
+                p[l.ob + b] = 0.5 * (b as f32 - 3.5);
+            }
+            let bytes = quantise_for(arch, &p).unwrap();
+            assert_eq!(bytes.len(), lemonate::nnue::HEADER_SIZE + 2 * l.params);
+            let (header, _) = NetHeader::parse(&bytes).unwrap();
+            assert_eq!(
+                (header.version, header.king_buckets, header.arch()),
+                (3, king_buckets, arch)
+            );
+            let net = lemonate::nnue::Network::from_bytes(&bytes).unwrap();
+            assert_eq!(net.arch(), arch);
+            for fen in fens {
+                let board = Board::from_fen(fen).unwrap();
+                let s = decode_for(arch, &ChessBoard::from_board(&board, 0, 1), 0.25);
+                let float = forward(&p, &s, &mut [0f32; 2 * H]) * SCALE as f32;
+                let int = net.evaluate(&board) as f32;
+                assert!(
+                    (float - int).abs() < 10.0 + 0.1 * float.abs(),
+                    "{king_buckets} buckets, {fen}: trainer {float} engine {int}"
+                );
+            }
+        }
+    }
+
+    /// The v3 features of a position and of its file mirror image are the same; the v2 ones
+    /// are not. Both views' features stay inside the input count.
+    #[test]
+    fn v3_features_are_mirror_invariant() {
+        let pairs = [
+            (
+                "r1bq1rk1/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/2KR3R b - - 0 1",
+                "1kr1qb1r/pppbn1pp/2n2p2/4p3/4P3/2NP1N2/PPPB1PPP/R3RK2 b - - 0 1",
+            ),
+            (
+                "8/5k2/8/3Pp3/8/8/2K5/8 w - - 0 1",
+                "8/2k5/8/3pP3/8/8/5K2/8 w - - 0 1",
+            ),
+        ];
+        let sorted = |arch, fen: &str| {
+            let cb = ChessBoard::from_board(&Board::from_fen(fen).unwrap(), 0, 1);
+            let s = decode_for(arch, &cb, 0.25);
+            let (mut a, mut b) = (s.stm[..s.len].to_vec(), s.ntm[..s.len].to_vec());
+            a.sort_unstable();
+            b.sort_unstable();
+            assert!(a.iter().chain(&b).all(|&f| usize::from(f) < arch.inputs()));
+            (a, b)
+        };
+        for (fen, mirrored) in pairs {
+            for king_buckets in [1, 2, 4] {
+                let arch = InputArch::Mirrored { king_buckets };
+                assert_eq!(sorted(arch, fen), sorted(arch, mirrored), "{fen}");
+            }
+            assert_ne!(
+                sorted(InputArch::Plain, fen),
+                sorted(InputArch::Plain, mirrored)
+            );
+        }
+    }
+
+    /// `--arch` and `--king-buckets`: the default is the plain v2 inputs; v3 takes 1, 2 or 4
+    /// king buckets (1 without the flag); other values and combinations are refused by name.
+    #[test]
+    fn arch_flags_are_parsed_and_checked() {
+        assert_eq!(parse(&[]).unwrap().arch, InputArch::Plain);
+        assert_eq!(parse(&["--arch", "v2"]).unwrap().arch, InputArch::Plain);
+        assert_eq!(
+            parse(&["--arch", "v3"]).unwrap().arch,
+            InputArch::Mirrored { king_buckets: 1 }
+        );
+        for n in [1u8, 2, 4] {
+            let cfg = parse(&["--arch", "v3", "--king-buckets", &n.to_string()]).unwrap();
+            assert_eq!(cfg.arch, InputArch::Mirrored { king_buckets: n });
+        }
+        for (flags, want) in [
+            (&["--arch", "v4"][..], "--arch v4 must be v2 or v3"),
+            (&["--king-buckets", "2"], "--king-buckets needs --arch v3"),
+            (
+                &["--arch", "v3", "--king-buckets", "3"],
+                "--king-buckets 3 must be 1, 2 or 4",
+            ),
+            (
+                &["--arch", "v3", "--king-buckets", "0"],
+                "--king-buckets 0 must be 1, 2 or 4",
+            ),
+            (
+                &["--arch", "v3", "--king-buckets", "x"],
+                "--king-buckets: bad value x",
+            ),
+            (
+                &["--arch", "v3", "--init", "a.f32", "--replicate-output"],
+                "--replicate-output widens a one-bucket v1 net, so it needs --arch v2",
+            ),
+        ] {
+            assert_eq!(parse(flags).unwrap_err(), want, "{flags:?}");
+        }
+    }
+
+    /// Warm starts check the weight count of the feature set: a v2 file does not load into a
+    /// 4-bucket v3 run, and a v3 file loads into its own.
+    #[test]
+    fn v3_init_files_must_match_the_layout() {
+        let arch = InputArch::Mirrored { king_buckets: 4 };
+        let params = Layout::new(arch).params;
+        let v2: Vec<f32> = (0..PARAMS).map(|i| (i % 89) as f32 * 0.01).collect();
+        let path = write_f32("v2-into-v3.f32", &v2);
+        let e = load_init_for(arch, &path, false).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(e.contains(&format!("expected {params}")), "{e}");
+        let v3: Vec<f32> = (0..params).map(|i| (i % 83) as f32 * 0.01).collect();
+        let path = write_f32("v3.f32", &v3);
+        assert_eq!(load_init_for(arch, &path, false).unwrap(), v3);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(Layout::of(params), Layout::new(arch));
+        assert_eq!(
+            Layout::of(PARAMS),
+            Layout {
+                fb: FB,
+                ow: OW,
+                ob: OB,
+                params: PARAMS
+            }
+        );
     }
 
     /// NaN or infinite weights are rejected with their index, on load and before saving.

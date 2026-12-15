@@ -437,3 +437,58 @@ When you train a new net, copy the nearest recipe, fill every field from the run
 when the data is made, the trainer commit with `git rev-parse HEAD` before building it, the log's last lines, the
 score on the fixed val file) and commit it with the net. Datagen runs next to a match are pinned with `taskset -c 16-19`
 (the E-cores) while an SPRT uses CPUs 0-15.
+
+## v3 inputs: king mirroring and king buckets (i-p16, 2026-12-15)
+
+The next input-architecture step after net 9's output buckets. The net file selects it, so net 9 (v2) loads and
+plays bit-identically (`bench 12` 1,192,499 nodes before and after).
+
+**Feature set** (`lemonate::nnue::InputArch`, shared by the engine and the trainer):
+
+- *Mirroring.* Each perspective sees the board from its own side (ranks flipped for Black, as before) and also
+  flips files (`square ^ 7`) while its own king is on files e-h, so its king is always on files a-d. The net
+  learns one king side instead of two.
+- *King buckets.* `K` input blocks of 768, chosen by the perspective's own king rank (from its side): `K = 1`
+  no buckets; `K = 2` back rank / the rest; `K = 4` rank 1 / rank 2 / ranks 3-4 / ranks 5-8. Feature index:
+  `bucket * 768 + theirs * 384 + piece * 64 + (square ^ flip)`.
+- *File format v3.* The v2 header with `version = 3`, `inputs = 768 * K` and byte 19 = `K` (1, 2 or 4); the
+  payload is the same with `K` feature-weight blocks. `K = 1` is 401,968 bytes like net 9; `K = 4` is
+  1,581,616 bytes. v1 and v2 files load as before (byte 19 must be 0 in v2).
+
+**Engine.** The accumulator stack brings each perspective up to date on its own. A king move that changes its
+own side's transform (crossing the d/e line or changing king bucket) cannot be applied as an update; that
+perspective is rebuilt at the evaluated position from a refresh cache ("Finny table": one accumulator per
+perspective and transform, 16 entries, with the pieces it holds), so a rebuild adds and removes only the pieces
+that changed since that transform was last used, usually a few rows instead of 30. The other perspective updates
+as usual. Plain v2 nets never rebuild; their only extra work is the per-perspective bookkeeping. Cost: the network
+struct reserves room for 4 blocks (1.5 MB instead of 0.4 MB, untouched by v2 nets), and the stack holds the
+cache (about 10 KB).
+
+**Trainer.** `nnue-trainer --arch v3 [--king-buckets N]` (N = 1, 2 or 4; default 1) builds the matching features
+from the records' king squares (no data change) and writes a v3 file. `--arch v2` is the default and the default
+run is bit-identical (the reference hashes in `tests/nnue_trainer.rs`). A v2 `.f32` has the same size as a `K = 1`
+v3 one and loads as `--init`, but its e-h king side features then start from the mirrored squares' weights.
+
+**Tests.** `v3_incremental_matches_refresh_across_king_moves` (random games with king walks and castling, 1, 2
+and 4 buckets, accumulators compared with a refresh at random plies and after take-backs; fails if the rebuild is
+disabled), `v3_refresh_cache_follows_the_board`, colour symmetry and file-mirror symmetry of v3 nets (net 9 is
+not mirror symmetric, so the check is not empty), the feature mapping, v3 header round trip and rejects, the
+range check skipping unreachable king squares, trainer gradient check and engine-vs-trainer agreement for v3,
+and `v3_net_trains_and_the_engine_evaluates_it_like_the_trainer` (a tiny 4-bucket net trains, saves, loads, and
+the engine's incremental and full evaluations match the trainer's float weights along a game). Perft unchanged.
+
+**Speed (4-CPU VM, rough).** `bench 12`, 30 interleaved runs pinned to one CPU, mean nps with 95% interval:
+
+| binary | nodes | nps |
+|---|---|---|
+| main, net 9 | 1,192,499 | 1,160,085 ± 38,885 |
+| this branch, net 9 | 1,192,499 | 1,156,605 ± 29,450 (paired ratio 1.004 ± 0.037) |
+| this branch, net 9's weights as v3 `K = 1` | 958,778 | 1,149,073 ± 29,064 |
+| this branch, net 9's weights as v3 `K = 4` (block copied 4x) | 958,778 | 1,084,496 ± 37,448 |
+
+The two dummy v3 nets search the same tree (958,778 nodes), as they must: their 4 blocks are equal. So `K = 1`
+costs about 1% and `K = 4` about 6% in nps here, within this VM's noise for `K = 1`; the real speed gate is
+`bench/bench.py compare` on bawn.
+
+**Plan.** `nets/net10-plan.json` (draft): net 9's exact data and recipe with `--arch v3` (net10a), then the
+same with `--king-buckets 4` (net10b); score both on the fixed val file, SPRT the better against main.
