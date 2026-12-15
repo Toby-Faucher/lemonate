@@ -563,3 +563,12 @@ zstdcat lichess_db_eval.jsonl.zst | nice -n 19 target/release/import-lichess-eva
   shards); `tests/import_lichess_evals.rs` converts lines end to end and trains on them mixed with
   `tests/data/trainer-tiny`, in memory and with `--stream`; the trainer's
   `records_without_a_result_use_the_score_alone` checks the target and the validation losses.
+
+**The full database (2026-12-15).** `lichess_db_eval.jsonl.zst` as downloaded on 2026-12-15 (22,553,228,074 bytes,
+sha256 `55d6c50ce86a6a45bb65e1938763fbb0270bd9b099c46872f6522a521078233a`): 418,731,891 positions in, **256,612,072
+written** (61.3%), 64 shards of 4.01M each (8.2 GB). Dropped: 91.66M best move a capture or promotion, 35.64M in
+check, 32.78M mate scores, 1.98M boards already written, 64,480 with more than 32 pieces, 941 FENs the engine refuses.
+Buckets 0-7 (2-5 ... 30+ pieces): 2.1, 6.9, 9.6, 11.9, 14.6, 18.9, 21.2, 14.8%. On bawn in
+`~/data/lemonate-nnue/lichess-evals/` (`data/` with `manifest.txt` and `SHA256SUMS`, `SOURCE.txt`, the raw file in
+`raw/`). The conversion took about 55 minutes on one core; most of the wall time went to sharing the CPUs with datagen.
+A 10% share of a 200M-position mix is about 5 shards.
