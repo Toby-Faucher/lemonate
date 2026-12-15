@@ -501,3 +501,13 @@ bucket), 25 epochs, 2105 s on 16 threads. On the fixed val file it scores val 0.
 0.008220 | 0.074301: level on val, 0.5% better on val_result). SPRT 0125 [0, 10] at 10+0.1 against main with net 9:
 **+10.0 ± 8.0 Elo, H1 in 2942 games** (LLR 2.99); the candidate ran v3's ~1% higher CPU per node, so that is net of
 the speed cost. It ships as `nets/lemonate-1.nnue` (v3 header, 401,968 bytes). net10b (`--king-buckets 4`) follows.
+
+**net10b, net10c, net10d (2026-12-15).** With K = 4 and K = 2 king buckets (`--king-buckets`) on the same data the
+fixed val file is worse than net10a's (0.008461 and 0.008346 against 0.008227) while the trainer's own train loss is
+lower: they overfit 120.9M positions, so neither was played. The first-layer width is the other axis:
+`nets/net10d.json` is net 10a's recipe with `HIDDEN = 384` (a constant in `src/nnue/mod.rs`; the trainer follows it),
+25 epochs, 2934 s on 16 threads. Fixed val: **0.008153 | 0.073733** (net10a 0.008227 | 0.073931), better on both.
+SPRT 0132 [0, 10] against main with net10a: **+36.1 ± 19.3 Elo, H1 in 434 games**. E-core speed gate: bench nodes
+-10.1%, CPU per node +3.2%, time to depth -7.0%. It ships as `nets/lemonate-1.nnue` (v3 header, hidden 384, 602,928
+bytes). The width is a constant, so a build trains and ships one width; the v1 test fixtures keep their 256 width and the
+loader pads narrower nets.
