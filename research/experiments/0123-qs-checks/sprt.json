@@ -1,0 +1,30 @@
+{
+  "games": 2500,
+  "wins": 652,
+  "losses": 610,
+  "draws": 1238,
+  "elo": 5.84,
+  "elo_err": 7.62,
+  "llr": 0.5508598933133129,
+  "verdict": "inconclusive",
+  "penta": [
+    25,
+    272,
+    613,
+    316,
+    24
+  ],
+  "nelo": 10.43,
+  "nelo_err": 13.62,
+  "wall_s": 9126,
+  "machine": "proxmox",
+  "tool": "fastchess",
+  "model": "logistic",
+  "tc": "10+0.1",
+  "bounds": [
+    0.0,
+    10.0
+  ],
+  "game_cap": 16000,
+  "budget": 2500
+}

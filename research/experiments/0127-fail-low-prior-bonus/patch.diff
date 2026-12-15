@@ -1,0 +1,195 @@
+diff --git a/research/experiments/0127-fail-low-prior-bonus/hypothesis.md b/research/experiments/0127-fail-low-prior-bonus/hypothesis.md
+new file mode 100644
+index 0000000..c7d4c80
+--- /dev/null
++++ b/research/experiments/0127-fail-low-prior-bonus/hypothesis.md
+@@ -0,0 +1,15 @@
++# Fail-low prior bonus: a node that fails low rewards the opponent's quiet move that led to it (exp 0127)
++
++Lemonate trains its quiet histories only on beta cutoffs. When a node fails low (no move reaches alpha), the parent's move was refuted by the opponent's previous quiet move, but that move gets nothing unless the parent itself cuts. Stockfish has rewarded this "prior move that caused a fail low" since 2015. At the end of `negamax`, a node of depth >= 3 (`FAIL_LOW_BONUS_MIN_DEPTH`) that is not a singular verification and whose score stayed at or below the original alpha gives the quiet move played one ply earlier (not a capture or promotion, not a null move) the cutoff bonus `HISTORY_BONUS_MUL * depth^2 / 32`. The bonus goes to that side's main history and to its continuation history after the moves one and two plies before it. `played` now keeps the whole `Move` instead of only its `PieceTo`, so the main history (from/to) can be updated.
++
++Hypothesis: better-trained histories order and reduce the refutations better, for a gain of at least 0 Elo. Stockfish's own history:
++- Introduction, combined with a history-formula fix (8fd34d77, 2015): +3.5 Elo STC (21,802 games), +2.2 LTC (46,036 games).
++- The bonus given more often (a3d425cf, 2021): +1.6 STC.
++- Double bonus for bad fail lows (64656f85, 2022): +1.1 STC.
++- Extended to the main history (d97a02ea, 2023): +0.7 STC.
++
++Lemonate has none of these, so the gain should be at least the introduction's.
++
++Bounds: [0, 10] (gain experiment), logistic Elo, pentanomial, 10+0.1, fastchess on bawn. Built on main 1f94c7f.
++
++bench 12 nodes: 895,500 -> 1,043,642.
+diff --git a/research/experiments/0127-fail-low-prior-bonus/trace.md b/research/experiments/0127-fail-low-prior-bonus/trace.md
+new file mode 100644
+index 0000000..e045098
+--- /dev/null
++++ b/research/experiments/0127-fail-low-prior-bonus/trace.md
+@@ -0,0 +1,20 @@
++## Summary
++
++A fail-low node (depth >= 3) gives the opponent's prior quiet move a cutoff-sized bonus in the main and continuation histories, as Stockfish does.
++
++## Tried
++
++1. Gap analysis against Stockfish master (research/sf-gap-2026-12-14.md): ranked second by Elo per effort.
++2. `played` widened from `PieceTo` to `Move`; `continuation_context` maps it back to `PieceTo`, so the move ordering is unchanged.
++3. `ContinuationHistory::reward` (bonus with no malus) and `SearchEngine::reward_fail_low_prior`.
++4. Depth gate 3, as in Stockfish's 2015 version; the bonus is the existing cutoff bonus, so there is no new tunable.
++5. Unit test `a_fail_low_node_rewards_the_prior_quiet_move`: a ply-2 node searched against a near-mate alpha rewards 1.e4 in both tables, and one searched against a near-mated alpha does not. With the gate set to 99 the test fails (main history 0).
++
++## Dropped
++
++- Stockfish's current bonus scaling (statScore, moveCount > 8, eval margins) and the pawn-history and capture-history parts: lemonate has no pawn or capture history.
++- The extra bonus for the best move of PV/cut nodes: a separate idea.
++
++## Surprises
++
++`bench 12` nodes rise by 16.5% (895,500 -> 1,043,642): the ordering changes a lot for a small patch.
+diff --git a/src/search/history.rs b/src/search/history.rs
+index 1002060..c817b8d 100644
+--- a/src/search/history.rs
++++ b/src/search/history.rs
+@@ -210,6 +210,14 @@ impl ContinuationHistory {
+         &self.table[prev.0 as usize]
+     }
+ 
++    /// `mv` earned a cutoff-sized bonus after `prev`, with no quiets to penalise.
++    pub fn reward(&mut self, prev: PieceTo, mv: &Move, depth: i32) {
++        gravity_i16(
++            &mut self.table[prev.0 as usize][PieceTo::of(mv).0 as usize],
++            history_bonus(depth),
++        );
++    }
++
+     /// `best` caused a cutoff after `prev`; the quiets in `failed` were tried before it.
+     pub fn update(&mut self, prev: PieceTo, best: &Move, failed: &[Move], depth: i32) {
+         let row = &mut self.table[prev.0 as usize];
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index a344d73..0e4aef5 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -70,6 +70,9 @@ pub const INFINITY: i32 = MATE_SCORE + 1000;
+ /// Maximum search depth.
+ pub const MAX_DEPTH: u8 = 128;
+ 
++/// Minimum depth of a fail-low node whose prior quiet move gets a history bonus.
++const FAIL_LOW_BONUS_MIN_DEPTH: i32 = 3;
++
+ /// Minimum depth for null move pruning.
+ pub const NULL_MOVE_MIN_DEPTH: i32 = 3;
+ 
+@@ -277,9 +280,9 @@ pub struct SearchEngine {
+     history: HistoryTable,
+     /// Continuation history (replies to the moves one and two plies back).
+     continuation: ContinuationHistory,
+-    /// The move made at each ply of the searched line, as continuation-history context
+-    /// (`None` for a null move).
+-    played: [Option<PieceTo>; PV_SIZE + 2],
++    /// The move made at each ply of the searched line, the continuation-history context and
++    /// the move a fail-low child rewards (`None` for a null move).
++    played: [Option<Move>; PV_SIZE + 2],
+     /// Learnt static-eval corrections per pawn structure.
+     correction: CorrectionHistory,
+     /// NNUE accumulators along the line being searched.
+@@ -1326,7 +1329,7 @@ impl SearchEngine {
+             // Make the move (unchecked: it comes from this position's
+             // legal set, already validated during generation).
+             let undo = self.make(board, mv);
+-            self.played[ply as usize] = Some(PieceTo::of(&mv));
++            self.played[ply as usize] = Some(mv);
+             // Bring the child's TT line in while pruning/reduction bookkeeping runs.
+             self.tt_prefetch(board.position_hash());
+ 
+@@ -1517,9 +1520,32 @@ impl SearchEngine {
+             );
+         }
+ 
++        // Fail low: every move here stayed at or below alpha, so the opponent's quiet move that
++        // led here refuted our previous move. Reward it as if it had caused a cutoff in the
++        // parent (Stockfish's bonus for the prior move that caused a fail low).
++        if excluded.is_none()
++            && ply > 0
++            && depth >= FAIL_LOW_BONUS_MIN_DEPTH
++            && best_score <= original_alpha
++            && let Some(prior) = self.played[ply as usize - 1]
++            && !self.is_tactical(&prior)
++        {
++            self.reward_fail_low_prior(prior, ply - 1, depth);
++        }
++
+         best_score
+     }
+ 
++    /// History bonus for `prior`, the quiet move played at `prior_ply` whose reply node failed
++    /// low at `depth`: the main history of its side and its continuation history after the
++    /// moves one and two plies before it.
++    fn reward_fail_low_prior(&mut self, prior: Move, prior_ply: u8, depth: i32) {
++        self.history.update_cutoff(prior.piece.color, &prior, depth);
++        for prev in self.continuation_context(prior_ply).into_iter().flatten() {
++            self.continuation.reward(prev, &prior, depth);
++        }
++    }
++
+     /// Quiescence search.
+     ///
+     /// Extends the search at leaf nodes by examining captures
+@@ -1769,7 +1795,7 @@ impl SearchEngine {
+                 continue;
+             }
+             let undo = self.make(board, mv);
+-            self.played[ply as usize] = Some(PieceTo::of(&mv));
++            self.played[ply as usize] = Some(mv);
+             self.path.push(hash);
+             let score = -self.negamax(board, pc_depth, -pc_beta, -pc_beta + 1, ply + 1, None);
+             self.path.pop();
+@@ -1893,7 +1919,11 @@ impl SearchEngine {
+     /// The moves one and two plies before `ply` on the searched line, where there were any.
+     #[inline]
+     fn continuation_context(&self, ply: u8) -> [Option<PieceTo>; 2] {
+-        let back = |n: u8| ply.checked_sub(n).and_then(|p| self.played[p as usize]);
++        let back = |n: u8| {
++            ply.checked_sub(n)
++                .and_then(|p| self.played[p as usize])
++                .map(|m| PieceTo::of(&m))
++        };
+         [back(1), back(2)]
+     }
+ 
+@@ -2096,6 +2126,37 @@ pub fn search(board: &Board, depth: u8) -> Option<Move> {
+ mod tests {
+     use super::*;
+ 
++    /// A node that fails low rewards the opponent's quiet move that led to it, in the main
++    /// history and the continuation history; a node that does not fail low leaves it alone.
++    #[test]
++    fn a_fail_low_node_rewards_the_prior_quiet_move() {
++        let mut start = Board::starting_position();
++        let mut scratch = Vec::new();
++        let prior = crate::uci::resolve_uci_move(&mut start, "e2e4", &mut scratch).unwrap();
++        let context = crate::uci::resolve_uci_move(&mut start, "g1f3", &mut scratch).unwrap();
++        let search_reply = |alpha: i32| {
++            let mut engine = SearchEngine::new();
++            engine.time_manager = TimeManager::new(&SearchLimits::depth(4));
++            engine.time_manager.start();
++            let mut board = start.clone();
++            engine.nnue.reset(&board);
++            engine.played[0] = Some(context);
++            engine.played[1] = Some(prior);
++            engine.make(&mut board, prior);
++            // Black to move at ply 2 cannot reach a mate score: the node fails low.
++            engine.negamax(&mut board, 4, alpha, alpha + 1, 2, None);
++            (
++                engine.history.get(crate::Color::White, &prior),
++                engine.continuation.row(PieceTo::of(&context))[PieceTo::of(&prior).index()],
++            )
++        };
++        let (main, cont) = search_reply(MATE_SCORE - 100);
++        assert!(main > 0, "main history {main}");
++        assert!(cont > 0, "continuation history {cont}");
++        // Far below the score, the node fails high instead: no bonus for e2e4.
++        assert_eq!(search_reply(-(MATE_SCORE - 100)), (0, 0));
++    }
++
+     #[test]
+     fn test_mate_in_one() {
+         // White to move, Qa8# is mate (back rank mate).

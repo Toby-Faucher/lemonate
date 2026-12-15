@@ -1,0 +1,315 @@
+diff --git a/src/search/history.rs b/src/search/history.rs
+index 2f1e67e..8049c21 100644
+--- a/src/search/history.rs
++++ b/src/search/history.rs
+@@ -36,6 +36,20 @@ fn history_malus(depth: i32) -> i32 {
+     tp!(HISTORY_MALUS_MUL) * depth * depth / 32
+ }
+ 
++/// The main-history update for a quiet move that took a position of static eval `parent_eval`
++/// (side to move: the mover) to one of `child_eval` (side to move: the opponent): the mover's
++/// gain `-child_eval - parent_eval` over `EVAL_GAIN_DIV`, clamped to +-`EVAL_GAIN_MAX`. `None`
++/// when either eval is unset (`i32::MIN`: the side to move was in check) or the update is zero.
++pub fn eval_gain_update(parent_eval: i32, child_eval: i32) -> Option<i32> {
++    if parent_eval == i32::MIN || child_eval == i32::MIN {
++        return None;
++    }
++    let gain = -child_eval - parent_eval;
++    let max = tp!(EVAL_GAIN_MAX);
++    let delta = (gain / tp!(EVAL_GAIN_DIV)).clamp(-max, max);
++    (delta != 0).then_some(delta)
++}
++
+ /// History table for quiet move ordering.
+ pub struct HistoryTable {
+     /// History scores: [color][from_square][to_square]
+@@ -88,6 +102,15 @@ impl HistoryTable {
+             new_score.clamp(-MAX_HISTORY_SCORE, MAX_HISTORY_SCORE);
+     }
+ 
++    /// Add a signed `delta` to a move's score with the usual gravity (a negative `delta` is a
++    /// penalty). Used by the eval-gain update, which has no depth.
++    pub fn update_signed(&mut self, color: Color, mv: &Move, delta: i32) {
++        gravity(
++            &mut self.history[color as usize][mv.from.index()][mv.to.index()],
++            delta,
++        );
++    }
++
+     /// Apply a penalty to moves that didn't cause a cutoff.
+     ///
+     /// Called for quiet moves tried before the cutoff move.
+@@ -400,4 +423,39 @@ mod tests {
+         assert!(table.get(Color::White, &failed1) < 0);
+         assert!(table.get(Color::White, &failed2) < 0);
+     }
++
++    #[test]
++    fn eval_gain_update_signs_follow_the_movers_gain() {
++        // The mover stood at +20 and the child, seen by the opponent, is -100: the mover gained
++        // 80 centipawns, 80 / 16 = 5. Same numbers whichever colour moves.
++        assert_eq!(eval_gain_update(20, -100), Some(5));
++        // The mover stood at +20 and the opponent now stands at +60: the mover lost 80.
++        assert_eq!(eval_gain_update(20, 60), Some(-5));
++        // Clamped to +-EVAL_GAIN_MAX, and a gain below one step is no update.
++        assert_eq!(eval_gain_update(0, -10_000), Some(tp!(EVAL_GAIN_MAX)));
++        assert_eq!(eval_gain_update(0, 10_000), Some(-tp!(EVAL_GAIN_MAX)));
++        assert_eq!(eval_gain_update(10, -5), None);
++        // An unset eval (in check) trains nothing.
++        assert_eq!(eval_gain_update(i32::MIN, 0), None);
++        assert_eq!(eval_gain_update(0, i32::MIN), None);
++    }
++
++    #[test]
++    fn signed_update_moves_only_that_colours_entry_in_the_delta_direction() {
++        for color in [Color::White, Color::Black] {
++            let mut table = HistoryTable::new();
++            let mut mv = make_move("e2", "e4", PieceType::Pawn);
++            mv.piece.color = color;
++            table.update_signed(color, &mv, 5);
++            assert_eq!(table.get(color, &mv), 5);
++            table.update_signed(color, &mv, -8);
++            assert!(table.get(color, &mv) < 5);
++            let other = if color == Color::White {
++                Color::Black
++            } else {
++                Color::White
++            };
++            assert_eq!(table.get(other, &mv), 0);
++        }
++    }
+ }
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 79f6798..833aaae 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -52,10 +52,11 @@ pub use time_manager::{
+ pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTable};
+ 
+ use crate::Board;
++use crate::bitboard::{ADJACENT_FILES, Bitboard, FILES};
+ use crate::board::BoardState;
+ use crate::board::{Move, MoveType};
+ use crate::nnue::NnueStack;
+-use crate::types::PieceType;
++use crate::types::{Color, PieceType};
+ use correction::CorrectionHistory;
+ use fixed_list::FixedList;
+ use params::tp;
+@@ -131,6 +132,28 @@ fn next_discrepancies(parent: u8, move_count: usize) -> u8 {
+     parent.saturating_add(u8::from(move_count > 1))
+ }
+ 
++/// A quiet pawn push to the 6th or 7th rank (counted from the mover's side) by a passed pawn:
++/// no enemy pawn on its file or the adjacent files stands ahead of it.
++///
++/// Such pushes decide races but look like any other quiet move to the pruning rules, so
++/// futility pruning and late move pruning leave them alone.
++fn is_advanced_passer_push(board: &Board, mv: &Move) -> bool {
++    if mv.piece.piece_type != PieceType::Pawn {
++        return false;
++    }
++    let us = mv.piece.color;
++    let (to_rank, ahead) = match us {
++        Color::White => (mv.to.rank(), !0u64 << (8 * (mv.from.rank() as u32 + 1))),
++        Color::Black => (7 - mv.to.rank(), (1u64 << (8 * mv.from.rank() as u32)) - 1),
++    };
++    if !(5..=6).contains(&to_rank) {
++        return false;
++    }
++    let file = mv.from.file() as usize;
++    let front = Bitboard((FILES[file] | ADJACENT_FILES[file]).0 & ahead);
++    (board.piece_bitboard(us.opposite(), PieceType::Pawn) & front).is_empty()
++}
++
+ /// LMR table entry in 1/1024 ply (`d` <= 128, `m` <= 255).
+ #[inline]
+ fn lmr_lookup(d: usize, m: usize) -> i32 {
+@@ -322,6 +345,8 @@ pub struct SearchEngine {
+     discrepancies: [u8; PV_SIZE + 2],
+     /// MultiPV lines of the last finished iteration.
+     prev_lines: Vec<PvLine>,
++    /// Eval-gain history updates made (see `train_eval_gain`).
++    eval_gain_updates: u64,
+ }
+ 
+ impl SearchEngine {
+@@ -352,6 +377,7 @@ impl SearchEngine {
+             double_exts: [0; PV_SIZE + 2],
+             discrepancies: [0; PV_SIZE + 2],
+             prev_lines: Vec::new(),
++            eval_gain_updates: 0,
+         }
+     }
+ 
+@@ -1300,13 +1326,15 @@ impl SearchEngine {
+                 && move_count > 1
+                 && !is_tactical
+                 && lmr_depth <= tp!(FUTILITY_MAX_DEPTH)
+-                && static_eval + self.futility_margin(lmr_depth) <= alpha;
++                && static_eval + self.futility_margin(lmr_depth) <= alpha
++                && !is_advanced_passer_push(board, &mv);
+             let lmp_prunable = !is_pv
+                 && !in_check
+                 && depth <= tp!(LMP_MAX_DEPTH)
+                 && !is_tactical
+                 && move_count > (tp!(LMP_BASE) + depth * depth) as usize
+-                && best_score > -(MATE_SCORE - MAX_DEPTH as i32);
++                && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
++                && !is_advanced_passer_push(board, &mv);
+             let gives_check =
+                 (futility_prunable || lmp_prunable || lmr_applies).then(|| board.gives_check(&mv));
+             if futility_prunable && gives_check == Some(false) {
+@@ -1317,6 +1345,9 @@ impl SearchEngine {
+             // legal set, already validated during generation).
+             let undo = self.make(board, mv);
+             self.played[ply as usize] = Some(PieceTo::of(&mv));
++            // The child records its own eval here; a child that returns before evaluating
++            // (draw, TT cutoff, in check) leaves it unset and trains nothing.
++            self.eval_stack[ply as usize + 1] = NO_EVAL;
+             // Bring the child's TT line in while pruning/reduction bookkeeping runs.
+             self.tt_prefetch(board.position_hash());
+ 
+@@ -1387,6 +1418,11 @@ impl SearchEngine {
+                 return best_score;
+             }
+ 
++            // Eval-gain history: once per edge, after every retry above.
++            if excluded.is_none() {
++                self.train_eval_gain(ply, &mv, static_eval);
++            }
++
+             // Track quiet moves for history updates.
+             if !is_capture && score <= alpha {
+                 let pushed = quiets_tried.push(mv);
+@@ -1869,6 +1905,23 @@ impl SearchEngine {
+         }
+     }
+ 
++    /// Eval-gain history: how much the quiet move `mv`, made at `ply` from a position of static
++    /// eval `parent_eval`, improved the mover's position, read off the child's static eval
++    /// (`eval_stack[ply + 1]`, unset when the child was in check or never evaluated). The gain,
++    /// scaled down and clamped, is added to the main history entry. Called once per edge after
++    /// all of its re-searches, never from a verification search.
++    fn train_eval_gain(&mut self, ply: u8, mv: &Move, parent_eval: i32) {
++        if self.is_tactical(mv) {
++            return;
++        }
++        let child_eval = self.eval_stack.get(ply as usize + 1).copied();
++        let Some(delta) = child_eval.and_then(|c| history::eval_gain_update(parent_eval, c)) else {
++            return;
++        };
++        self.eval_gain_updates += 1;
++        self.history.update_signed(mv.piece.color, mv, delta);
++    }
++
+     /// The moves one and two plies before `ply` on the searched line, where there were any.
+     #[inline]
+     fn continuation_context(&self, ply: u8) -> [Option<PieceTo>; 2] {
+@@ -3068,4 +3121,90 @@ mod tests {
+         );
+         assert!(reductions(&bad).into_iter().any(|(r, t)| r > t));
+     }
++
++    #[test]
++    fn eval_gain_history_trains_only_unexcluded_quiet_edges_once_each() {
++        let board =
++            Board::from_fen("r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4")
++                .unwrap();
++        let legal = board.generate_legal_moves();
++        let quiet_root = legal.iter().filter(|m| m.captured.is_none()).count() as u64;
++
++        let fresh = || {
++            let mut engine = SearchEngine::new();
++            engine.time_manager = TimeManager::new(&SearchLimits::depth(2));
++            engine.time_manager.start();
++            engine.nnue.reset(&board);
++            engine
++        };
++
++        // A verification search (a move excluded) trains nothing.
++        let mut engine = fresh();
++        let mut b = board.clone();
++        engine.negamax(&mut b, 2, -INFINITY, INFINITY, 0, Some(legal[0]));
++        assert_eq!(engine.eval_gain_updates, 0);
++
++        // A depth-2 search evaluates only the root's children; each quiet root move pays at
++        // most once however many times the scout, the reduced re-search and the full re-search
++        // visit it.
++        let mut engine = fresh();
++        let mut b = board.clone();
++        engine.negamax(&mut b, 2, -INFINITY, INFINITY, 0, None);
++        assert!(engine.eval_gain_updates > 0);
++        assert!(engine.eval_gain_updates <= quiet_root);
++
++        // Captures and promotions never train; a lone capture position at depth 2 with only the
++        // capture legal would have no update, so test the method directly.
++        let capture = legal.iter().find(|m| m.captured.is_some());
++        if let Some(cap) = capture {
++            let mut engine = SearchEngine::new();
++            engine.eval_stack[1] = -500;
++            engine.train_eval_gain(0, cap, 0);
++            assert_eq!(engine.eval_gain_updates, 0);
++        }
++        let quiet = legal.iter().find(|m| m.captured.is_none()).unwrap();
++        let mut engine = SearchEngine::new();
++        engine.eval_stack[1] = -500;
++        engine.train_eval_gain(0, quiet, 0);
++        assert_eq!(engine.eval_gain_updates, 1);
++        assert_eq!(
++            engine.history.get(quiet.piece.color, quiet),
++            tp!(EVAL_GAIN_MAX)
++        );
++        // In check at the child: no eval, no update.
++        engine.eval_stack[1] = NO_EVAL;
++        engine.train_eval_gain(0, quiet, 0);
++        assert_eq!(engine.eval_gain_updates, 1);
++    }
++
++    #[test]
++    fn advanced_passer_pushes_are_passed_pawns_reaching_the_6th_or_7th_rank() {
++        let passed = Board::from_fen("4k3/8/8/4P3/8/8/8/4K3 w - - 0 1").unwrap();
++        assert!(is_advanced_passer_push(
++            &passed,
++            &find_move(&passed, "e5e6")
++        ));
++        assert!(!is_advanced_passer_push(
++            &passed,
++            &find_move(&passed, "e1d2")
++        ));
++        // An enemy pawn on an adjacent file ahead of the pawn: not passed.
++        let guarded = Board::from_fen("4k3/3p4/8/4P3/8/8/8/4K3 w - - 0 1").unwrap();
++        assert!(!is_advanced_passer_push(
++            &guarded,
++            &find_move(&guarded, "e5e6")
++        ));
++        // An enemy pawn beside or behind it does not stop it being passed.
++        let behind = Board::from_fen("4k3/8/8/3pP3/3p4/8/8/4K3 w - - 0 1").unwrap();
++        assert!(is_advanced_passer_push(
++            &behind,
++            &find_move(&behind, "e5e6")
++        ));
++        // Only the push onto the 6th or 7th rank counts.
++        let early = Board::from_fen("4k3/8/8/8/4P3/8/8/4K3 w - - 0 1").unwrap();
++        assert!(!is_advanced_passer_push(&early, &find_move(&early, "e4e5")));
++        // Black counts ranks from its own side: e3-e2 is a push to its 7th.
++        let black = Board::from_fen("4k3/8/8/8/8/4p3/8/K7 b - - 0 1").unwrap();
++        assert!(is_advanced_passer_push(&black, &find_move(&black, "e3e2")));
++    }
+ }
+diff --git a/src/search/params.rs b/src/search/params.rs
+index 218b00f..198f810 100644
+--- a/src/search/params.rs
++++ b/src/search/params.rs
+@@ -102,6 +102,11 @@ tunables! {
+     HISTORY_BONUS_MUL = 29, 8, 96, 3.0;
+     /// History: penalty for quiets tried before the cutoff is `mul * depth^2 / 32`.
+     HISTORY_MALUS_MUL = 31, 8, 96, 3.0;
++    /// Eval-gain history: a quiet move's eval gain (centipawns) is divided by this to give its
++    /// main-history update.
++    EVAL_GAIN_DIV = 16, 4, 64, 2.0;
++    /// Eval-gain history: largest update either way.
++    EVAL_GAIN_MAX = 8, 1, 32, 1.0;
+     /// Quiescence delta pruning: slack added to the captured piece's value.
+     QS_DELTA_MARGIN = 230, 50, 400, 12.0;
+     /// Material scaling of the static eval: constant term of the scale, out of 1024.

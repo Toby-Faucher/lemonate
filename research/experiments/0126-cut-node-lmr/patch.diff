@@ -1,0 +1,283 @@
+diff --git a/research/experiments/0126-cut-node-lmr/hypothesis.md b/research/experiments/0126-cut-node-lmr/hypothesis.md
+new file mode 100644
+index 0000000..cd2b054
+--- /dev/null
++++ b/research/experiments/0126-cut-node-lmr/hypothesis.md
+@@ -0,0 +1,9 @@
++# Cut-node LMR: track Stockfish's cut nodes and reduce their late quiet moves 2 plies more (exp 0126)
++
++Lemonate's search does not know which non-PV nodes are expected to fail high (cut nodes) and which are expected to fail low (all nodes); every scout is reduced alike. Stockfish has carried a `cutNode` flag since 2013 and reduces late moves at cut nodes more: at a cut node the first good move usually refutes the parent's move, so the late moves are unlikely to matter. `negamax` gets a `cut_node` argument with Stockfish's assignment: the root and every full-window child are PV (never cut); a reduced LMR scout is a cut node; any other null-window child flips the parent's type (`!cut_node`; the first child of a PV node is PV, later full-depth scouts of a PV node are cut nodes); the null-move child is `!cut_node`; the singular verification keeps the node's own type; ProbCut children are cut nodes. A late quiet move at a cut node gets `CUT_NODE_LMR` (2, a new tunable) more plies of reduction, on top of the table, history, `!improving` and discrepancy terms. Nothing else reads the flag.
++
++Hypothesis: the deeper search freed from cut nodes' late moves outweighs the few refutations they miss, for a gain of at least 0 Elo. Stockfish's own history: "Reduce more CUT nodes" (4bebb15e, 2013) passed STC +3.8 Elo (13097 games) and LTC +6.8 Elo (7281 games) at +1 ply; later Stockfish versions used +2 plies, and today's master adds about 4 plies (`r += 4267 + 1031 * !ttMove`, in 1/1024 ply). Lemonate never had the distinction, so the gain could be larger here.
++
++Bounds: [0, 10] (gain experiment), logistic Elo, pentanomial, 10+0.1, fastchess on bawn. Built on main 1f94c7f.
++
++bench 12 nodes: 895,500 -> 939,913.
+diff --git a/research/experiments/0126-cut-node-lmr/trace.md b/research/experiments/0126-cut-node-lmr/trace.md
+new file mode 100644
+index 0000000..6902b18
+--- /dev/null
++++ b/research/experiments/0126-cut-node-lmr/trace.md
+@@ -0,0 +1,19 @@
++## Summary
++
++`negamax` tracks Stockfish's cut-node flag and reduces late quiet moves at cut nodes `CUT_NODE_LMR` = 2 plies more.
++
++## Tried
++
++1. Gap analysis against Stockfish master (research/sf-gap-2026-12-14.md): the missing cut/all node distinction ranked first by Elo per effort.
++2. `cut_node: bool` threaded through `negamax`, `null_move_prune` and `probcut` with Stockfish's child assignment (see hypothesis.md); a `debug_assert!` that a PV node is never flagged cut.
++3. The reduction as a tunable (`CUT_NODE_LMR`, range 0-4) so SPSA can retune it; 2 plies is Stockfish 10-12's value.
++4. Unit test `cut_node_reductions_keep_a_mate_in_two_and_never_flag_a_pv_node`: a rook-sacrifice mate in 2 is still found at depth 6, and a quiet middlegame searched to depth 7 in a debug build (`cargo test --lib`) never trips the assert.
++
++## Dropped
++
++- IIR only at PV and cut nodes (Stockfish's current rule): a second change to the same flag, kept for a follow-up.
++- Stockfish's extra ply at cut nodes with no hash move, and its cut-node LMR for captures: same reason.
++
++## Surprises
++
++`bench 12` nodes go up (895,500 -> 939,913): more reduced scouts fail high and are re-searched at full depth.
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index c318874..6b53b1c 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -588,7 +588,15 @@ impl SearchEngine {
+                 self.aspiration_search(&mut board, depth, result.score)
+             } else {
+                 // Full window search.
+-                let score = self.negamax(&mut board, depth as i32, -INFINITY, INFINITY, 0, None);
++                let score = self.negamax(
++                    &mut board,
++                    depth as i32,
++                    -INFINITY,
++                    INFINITY,
++                    0,
++                    None,
++                    false,
++                );
+                 let best_move = match self.pv_first_move() {
+                     Some(mv) => Some(mv),
+                     None => self.get_hash_move(&board),
+@@ -729,7 +737,8 @@ impl SearchEngine {
+                     self.aspiration_search(board, depth, s)
+                 }
+                 _ => {
+-                    let score = self.negamax(board, depth as i32, -INFINITY, INFINITY, 0, None);
++                    let score =
++                        self.negamax(board, depth as i32, -INFINITY, INFINITY, 0, None, false);
+                     (score, self.pv_first_move())
+                 }
+             };
+@@ -794,7 +803,7 @@ impl SearchEngine {
+         let mut beta = (previous_score + delta).min(INFINITY);
+ 
+         loop {
+-            let score = self.negamax(board, depth as i32, alpha, beta, 0, None);
++            let score = self.negamax(board, depth as i32, alpha, beta, 0, None, false);
+ 
+             // Check for time out.
+             if self.should_stop_now() {
+@@ -905,9 +914,14 @@ impl SearchEngine {
+     /// * `ply` - Distance from root (for mate scoring)
+     /// * `excluded` - Move to skip (singular verification search only); such a node
+     ///   neither reads nor writes the transposition table and does no null move or IIR
++    /// * `cut_node` - A non-PV node expected to fail high (Stockfish's cutNode): the first
++    ///   null-window child of a PV node, the reduced scouts, and every other ply below them.
++    ///   Its late moves are reduced `CUT_NODE_LMR` plies more. Never set in a PV node.
+     ///
+     /// # Returns
+     /// The score of the position from the current player's perspective.
++    // The node's window, depth and type are its search state; a struct would only rename them.
++    #[allow(clippy::too_many_arguments)]
+     fn negamax(
+         &mut self,
+         board: &mut Board,
+@@ -916,6 +930,7 @@ impl SearchEngine {
+         beta: i32,
+         ply: u8,
+         excluded: Option<Move>,
++        cut_node: bool,
+     ) -> i32 {
+         // Save original alpha for TT entry type determination.
+         let original_alpha = alpha;
+@@ -958,6 +973,7 @@ impl SearchEngine {
+ 
+         let hash = board.position_hash();
+         let is_pv = beta - alpha > 1;
++        debug_assert!(!(is_pv && cut_node), "a PV node is never a cut node");
+ 
+         // Draws by rule. Checked before the TT probe so a stale stored score cannot
+         // hide them. Never at the root: the engine must still pick a move there.
+@@ -1090,7 +1106,7 @@ impl SearchEngine {
+             && depth >= NULL_MOVE_MIN_DEPTH
+             && static_eval >= beta
+             && self.can_null_move(board, ply)
+-            && let Some(score) = self.null_move_prune(board, depth, beta, ply)
++            && let Some(score) = self.null_move_prune(board, depth, beta, ply, cut_node)
+         {
+             return score;
+         }
+@@ -1126,6 +1142,7 @@ impl SearchEngine {
+                 singular_beta,
+                 ply,
+                 Some(hm),
++                cut_node,
+             );
+             if self.should_stop() {
+                 return 0;
+@@ -1294,6 +1311,7 @@ impl SearchEngine {
+                 self.late_move_reduction(depth, move_count, &mv, ply)
+                     + i32::from(!improving)
+                     + if strayed { tp!(DISC_LMR_EXTRA) } else { 0 }
++                    + if cut_node { tp!(CUT_NODE_LMR) } else { 0 }
+             } else {
+                 0
+             };
+@@ -1359,9 +1377,22 @@ impl SearchEngine {
+             } else {
+                 0
+             };
++            // Node types of the children (Stockfish's cut/all nodes): the first move of a PV
++            // node is PV; a full-depth null-window child flips this node's type (the child of a
++            // cut node is expected to fail low, and so on); a reduced scout is a cut node, as
++            // it is expected to fail low here and so to fail high below.
++            let child_cut = !is_pv && !cut_node;
+             let mut score;
+             if move_count == 1 {
+-                score = -self.negamax(board, depth - 1 + ext, -beta, -alpha, ply + 1, None);
++                score = -self.negamax(
++                    board,
++                    depth - 1 + ext,
++                    -beta,
++                    -alpha,
++                    ply + 1,
++                    None,
++                    child_cut,
++                );
+             } else {
+                 score = -self.negamax(
+                     board,
+@@ -1370,16 +1401,25 @@ impl SearchEngine {
+                     -alpha,
+                     ply + 1,
+                     None,
++                    reduction > 0 || !cut_node,
+                 );
+                 // A reduced scout that beat alpha is repeated at full depth, still null-window.
+                 if score > alpha && reduction > 0 {
+-                    score =
+-                        -self.negamax(board, depth - 1 + ext, -alpha - 1, -alpha, ply + 1, None);
++                    score = -self.negamax(
++                        board,
++                        depth - 1 + ext,
++                        -alpha - 1,
++                        -alpha,
++                        ply + 1,
++                        None,
++                        !cut_node,
++                    );
+                 }
+                 // Only a move that lands strictly inside the window needs the full-window search
+                 // (in a non-PV node beta == alpha + 1, so this never fires there).
+                 if score > alpha && score < beta {
+-                    score = -self.negamax(board, depth - 1 + ext, -beta, -alpha, ply + 1, None);
++                    score =
++                        -self.negamax(board, depth - 1 + ext, -beta, -alpha, ply + 1, None, false);
+                 }
+             }
+ 
+@@ -1709,6 +1749,7 @@ impl SearchEngine {
+         depth: i32,
+         beta: i32,
+         ply: u8,
++        cut_node: bool,
+     ) -> Option<i32> {
+         // Make null move (just switch side to move). The position we leave joins the
+         // path so child distances stay aligned with real plies.
+@@ -1724,6 +1765,7 @@ impl SearchEngine {
+             -beta + 1,
+             ply + 1,
+             None,
++            !cut_node,
+         );
+ 
+         // Unmake null move.
+@@ -1771,7 +1813,7 @@ impl SearchEngine {
+             let undo = self.make(board, mv);
+             self.played[ply as usize] = Some(PieceTo::of(&mv));
+             self.path.push(hash);
+-            let score = -self.negamax(board, pc_depth, -pc_beta, -pc_beta + 1, ply + 1, None);
++            let score = -self.negamax(board, pc_depth, -pc_beta, -pc_beta + 1, ply + 1, None, true);
+             self.path.pop();
+             self.unmake(board, mv, undo);
+             if self.should_stop() {
+@@ -2096,6 +2138,28 @@ pub fn search(board: &Board, depth: u8) -> Option<Move> {
+ mod tests {
+     use super::*;
+ 
++    /// Cut-node reductions must not hide a short forced line: a back-rank mate in 2 whose
++    /// key move is a rook sacrifice is still found. In a debug build (`cargo test --lib`) the
++    /// search also asserts that no PV node is ever flagged as a cut node.
++    #[test]
++    fn cut_node_reductions_keep_a_mate_in_two_and_never_flag_a_pv_node() {
++        let board = Board::from_fen("r5k1/5ppp/8/8/8/8/1R3PPP/1R4K1 w - - 0 1").unwrap();
++        let result = SearchEngine::new().search(&board, SearchLimits::depth(6));
++        assert_eq!(mate_in(result.score), Some(2), "score {}", result.score);
++        assert_eq!(
++            result.best_move.map(|m| crate::uci::move_to_uci(&m)),
++            Some("b2b8".to_string())
++        );
++
++        // A quiet middlegame searched deep enough for LMR, null move and singular searches.
++        let board =
++            Board::from_fen("r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP2BPPP/R2QKB1R w KQ - 0 8")
++                .unwrap();
++        let result = SearchEngine::new().search(&board, SearchLimits::depth(7));
++        assert_eq!(result.depth, 7);
++        assert!(!is_mate_score(result.score), "score {}", result.score);
++    }
++
+     #[test]
+     fn test_mate_in_one() {
+         // White to move, Qa8# is mate (back rank mate).
+@@ -2413,7 +2477,7 @@ mod tests {
+         );
+ 
+         let mut b = board.clone();
+-        let score = engine.negamax(&mut b, 3, MATE_SCORE - 9, MATE_SCORE - 8, 6, None);
++        let score = engine.negamax(&mut b, 3, MATE_SCORE - 9, MATE_SCORE - 8, 6, None, false);
+ 
+         assert_eq!(score, MATE_SCORE - 7, "probe at ply 6 returned {score}");
+     }
+@@ -2516,7 +2580,7 @@ mod tests {
+         let alpha = bound + 50;
+ 
+         let mut b = board.clone();
+-        let score = engine.negamax(&mut b, 2, alpha, alpha + 1, 0, None);
++        let score = engine.negamax(&mut b, 2, alpha, alpha + 1, 0, None, false);
+         (engine, board, score, bound, alpha)
+     }
+ 
+@@ -2581,7 +2645,7 @@ mod tests {
+             .tt_probe(hash, &board)
+             .map(|e| (e.score, e.depth, e.best_move));
+         let mut b = board.clone();
+-        engine.negamax(&mut b, 4, -INFINITY, INFINITY, 0, Some(best));
++        engine.negamax(&mut b, 4, -INFINITY, INFINITY, 0, Some(best), false);
+         assert!(engine.pv_len[0] > 0);
+         assert!(
+             !is_same_move(&engine.pv[0][0], &best),
+diff --git a/src/search/params.rs b/src/search/params.rs
+index 218b00f..b137d91 100644
+--- a/src/search/params.rs
++++ b/src/search/params.rs
+@@ -68,6 +68,8 @@ tunables! {
+     DISC_LMR_THRESHOLD = 3, 1, 10, 0.5;
+     /// LMR: extra plies of reduction on a line at or past `DISC_LMR_THRESHOLD` discrepancies.
+     DISC_LMR_EXTRA = 1, 0, 3, 0.5;
++    /// LMR: extra plies of reduction for late moves of a cut node (expected to fail high).
++    CUT_NODE_LMR = 2, 0, 4, 0.5;
+     /// LMR: a quiet move's combined history score worth one ply less reduction.
+     HIST_LMR_DIV = 16384, 4096, 49152, 2000.0;
+     /// Null move: base reduction (plus `depth / NULL_MOVE_DEPTH_DIV`).

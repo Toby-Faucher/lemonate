@@ -1,0 +1,251 @@
+diff --git a/research/experiments/0123-qs-checks/hypothesis.md b/research/experiments/0123-qs-checks/hypothesis.md
+new file mode 100644
+index 0000000..17c9523
+--- /dev/null
++++ b/research/experiments/0123-qs-checks/hypothesis.md
+@@ -0,0 +1,11 @@
++# Quiescence checks: search quiet checking moves at the first quiescence ply (exp 0123)
++
++A review of the engine's lichess games found it let tactical wins slip (3 games): quiescence only searches captures and promotions, so a quiet check that wins material or mates (a fork by check, a back-rank mate) is invisible at the leaves. At the first quiescence ply only (`qs_depth` 0, the node `negamax` hands over) and when not in check, `quiescence` now also searches, after the captures, the quiet moves that give check and whose SEE is not negative (`see_quiet`: the checking piece is not lost on its square). Their replies are ordinary quiescence nodes (in check, so all evasions; no further checks). `quiescence` gets a `qs_depth` argument; `see` is split so `see_quiet` shares its exchange loop (same result for captures).
++
++Hypothesis: the one ply of checks finds mates and forks by check that the leaf evaluation misses, for a gain of at least 0 Elo; the cost is a full legal move generation and a check test at every first-ply quiescence node, so nodes per second drop (the speed gate will show how much).
++
++Known approximation: qs TT entries from the first ply (with checks) and deeper plies (without) share one key, so a probe may use either.
++
++Bounds: [0, 10] (gain experiment), logistic Elo, pentanomial, 10+0.1. Base main 1f40a9b.
++
++bench 12 nodes: 1,032,266 -> 968,787. 371 lib tests pass.
+diff --git a/research/experiments/0123-qs-checks/trace.md b/research/experiments/0123-qs-checks/trace.md
+new file mode 100644
+index 0000000..c15ace7
+--- /dev/null
++++ b/research/experiments/0123-qs-checks/trace.md
+@@ -0,0 +1,18 @@
++## Summary
++
++The first quiescence ply also searches quiet checking moves (SEE >= 0) after the captures, so mates and wins by check are seen at the leaves.
++
++## Tried
++
++1. `qs_depth` argument on `quiescence` (0 from `negamax`, +1 per quiescence ply), checks only at 0 and out of check.
++2. `see` split into `see` and `exchange`; `see_quiet` is the exchange with a first gain of 0.
++3. Child search factored into `qs_child`, shared by the captures and the checks.
++4. Tests: `quiescence_searches_quiet_checks_only_at_its_first_ply` (back-rank mate found at qs depth 0, not at 1), `see_quiet_is_negative_only_when_the_piece_can_be_taken_for_less`.
++
++## Dropped
++
++Checks at deeper quiescence plies (explosion risk; the brief says the first ply only). A cheaper pseudo-legal generation of quiet checks (`generate_legal_moves_into` is used for now; measure the nps cost in the speed gate first).
++
++## Surprises
++
++`bench 12` nodes go down, not up: mates found at the leaves cut the searches above short.
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 79f6798..5012fa7 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -42,7 +42,7 @@ pub use history::{ContinuationHistory, HistoryTable, PieceTo};
+ pub use killer_moves::KillerMoveTable;
+ pub use move_ordering::{
+     MAX_MOVES, MoveOrderer, ScoredMove, ScoredMoves, is_good_capture, order_captures_into, see,
+-    take_best,
++    see_quiet, take_best,
+ };
+ pub use smp::{MAX_THREADS, parallel_search};
+ pub use time_manager::{
+@@ -939,7 +939,7 @@ impl SearchEngine {
+ 
+         // Leaf node - use quiescence search.
+         if depth <= 0 {
+-            return self.quiescence(board, alpha, beta, ply);
++            return self.quiescence(board, alpha, beta, ply, 0);
+         }
+ 
+         // Enforce node limit exactly (the periodic check below can
+@@ -1512,10 +1512,18 @@ impl SearchEngine {
+     /// * `alpha` - Lower bound
+     /// * `beta` - Upper bound
+     /// * `ply` - Distance from root
++    /// * `qs_depth` - Quiescence plies searched so far: 0 for the node `negamax` hands over
+     ///
+     /// # Returns
+     /// The score after all tactical sequences resolve.
+-    fn quiescence(&mut self, board: &mut Board, mut alpha: i32, beta: i32, ply: u8) -> i32 {
++    fn quiescence(
++        &mut self,
++        board: &mut Board,
++        mut alpha: i32,
++        beta: i32,
++        ply: u8,
++        qs_depth: u8,
++    ) -> i32 {
+         // Enforce node limit exactly, before counting this node.
+         if self.time_manager.limit_reached() {
+             return 0;
+@@ -1650,10 +1658,7 @@ impl SearchEngine {
+             }
+ 
+             // Make the move (unchecked: from this position's legal set).
+-            let undo = self.make(board, mv);
+-            self.tt_prefetch(board.position_hash());
+-            let score = -self.quiescence(board, -beta, -alpha, ply + 1);
+-            self.unmake(board, mv, undo);
++            let score = self.qs_child(board, mv, alpha, beta, ply, qs_depth);
+ 
+             // An interrupted child returned 0, not a score: neither use nor store it.
+             if self.aborted() {
+@@ -1669,6 +1674,31 @@ impl SearchEngine {
+             }
+         }
+ 
++        // At the first quiescence ply, out of check, the quiet moves that give check are
++        // searched after the captures: a check the opponent must answer can win material or
++        // mate that no capture shows. Their SEE must not lose the checking piece, and the
++        // replies (checks included) are searched as ordinary quiescence nodes.
++        if qs_depth == 0 && !in_check {
++            board.generate_legal_moves_into(&mut self.move_buffers[ply as usize]);
++            for i in 0..self.move_buffers[ply as usize].len() {
++                let mv = self.move_buffers[ply as usize][i];
++                if mv.is_tactical() || !board.gives_check(&mv) || see_quiet(board, &mv) < 0 {
++                    continue;
++                }
++                let score = self.qs_child(board, mv, alpha, beta, ply, qs_depth);
++                if self.aborted() {
++                    return 0;
++                }
++                if score >= beta {
++                    self.tt_store_qs(hash, beta, EntryType::LowerBound, tt_eval);
++                    return beta;
++                }
++                if score > alpha {
++                    alpha = score;
++                }
++            }
++        }
++
+         let entry_type = if alpha > original_alpha {
+             EntryType::Exact
+         } else {
+@@ -1678,6 +1708,24 @@ impl SearchEngine {
+         alpha
+     }
+ 
++    /// Make `mv` and search the position it leads to in quiescence, from the parent's point of
++    /// view. The move comes from this position's legal set, so it is made unchecked.
++    fn qs_child(
++        &mut self,
++        board: &mut Board,
++        mv: Move,
++        alpha: i32,
++        beta: i32,
++        ply: u8,
++        qs_depth: u8,
++    ) -> i32 {
++        let undo = self.make(board, mv);
++        self.tt_prefetch(board.position_hash());
++        let score = -self.quiescence(board, -beta, -alpha, ply + 1, qs_depth.saturating_add(1));
++        self.unmake(board, mv, undo);
++        score
++    }
++
+     /// Null move pruning.
+     ///
+     /// If giving the opponent a free move still results in a position
+@@ -2341,7 +2389,7 @@ mod tests {
+         let mut engine = SearchEngine::new();
+         engine.nnue.reset(&board);
+ 
+-        let score = engine.quiescence(&mut board, -INFINITY, INFINITY, 0);
++        let score = engine.quiescence(&mut board, -INFINITY, INFINITY, 0, 0);
+ 
+         assert!(engine.stats.qnodes > 1, "quiescence searched no promotion");
+         assert!(
+@@ -2361,7 +2409,7 @@ mod tests {
+         engine.time_manager = TimeManager::new(&SearchLimits::infinite().with_nodes(1));
+         engine.time_manager.start();
+ 
+-        engine.quiescence(&mut board, -INFINITY, INFINITY, 1);
++        engine.quiescence(&mut board, -INFINITY, INFINITY, 1, 0);
+ 
+         let entry = engine.tt_probe(board.position_hash(), &board);
+         assert!(
+@@ -3068,4 +3116,18 @@ mod tests {
+         );
+         assert!(reductions(&bad).into_iter().any(|(r, t)| r > t));
+     }
++
++    #[test]
++    fn quiescence_searches_quiet_checks_only_at_its_first_ply() {
++        // Ra8 is a quiet check and mate; no capture exists.
++        let fen = "6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1";
++        let run = |qs_depth: u8| {
++            let mut board = Board::from_fen(fen).unwrap();
++            let mut engine = SearchEngine::new();
++            engine.nnue.reset(&board);
++            engine.quiescence(&mut board, -INFINITY, INFINITY, 0, qs_depth)
++        };
++        assert_eq!(run(0), MATE_SCORE - 1);
++        assert!(!is_mate_score(run(1)));
++    }
+ }
+diff --git a/src/search/move_ordering.rs b/src/search/move_ordering.rs
+index a1bb28c..1dac34e 100644
+--- a/src/search/move_ordering.rs
++++ b/src/search/move_ordering.rs
+@@ -352,7 +352,20 @@ pub fn see(board: &Board, mv: &Move) -> i32 {
+         Some(c) => c,
+         None => return 0,
+     };
++    exchange(board, mv, SEE_PIECE_VALUES[captured.piece_type as usize])
++}
++
++/// SEE of a quiet move: what the mover keeps after the opponent's best sequence of captures on
++/// the destination square. 0 when nothing can capture there, negative when the piece (or more)
++/// is lost, so `>= 0` means the move does not drop material on its square.
++pub fn see_quiet(board: &Board, mv: &Move) -> i32 {
++    debug_assert!(mv.captured.is_none());
++    exchange(board, mv, 0)
++}
+ 
++/// The exchange on `mv.to` after `mv`, whose first gain is `first_gain`: the captured piece's
++/// value, or 0 for a quiet move.
++fn exchange(board: &Board, mv: &Move, first_gain: i32) -> i32 {
+     let target_square = mv.to;
+     let mut occupied = board.all_pieces().0;
+ 
+@@ -370,7 +383,7 @@ pub fn see(board: &Board, mv: &Move) -> i32 {
+     // Get the value of the initial capture.
+     let mut gain = [0i32; 32];
+     let mut depth = 0;
+-    gain[depth] = SEE_PIECE_VALUES[captured.piece_type as usize];
++    gain[depth] = first_gain;
+     // A promotion also turns the pawn into the promoted piece. Count that gain, because the
+     // recapture below takes the promoted piece, not a pawn; leaving it out would charge the
+     // capturing side a queen for a pawn's worth of trade.
+@@ -1036,4 +1049,27 @@ mod tests {
+         // Hash move should be first.
+         assert_eq!(orderer.next(&board), Some(quiet));
+     }
++
++    #[test]
++    fn see_quiet_is_negative_only_when_the_piece_can_be_taken_for_less() {
++        // The d4 pawn guards c3 and e3 but not b2.
++        let board = Board::from_fen("4k3/8/8/8/3p4/8/8/3NK3 w - - 0 1").unwrap();
++        let to = |sq: &str| {
++            let sq = Square::from_algebraic(sq).unwrap();
++            board
++                .generate_legal_moves()
++                .into_iter()
++                .find(|m| m.from == Square::from_algebraic("d1").unwrap() && m.to == sq)
++                .unwrap()
++        };
++        assert_eq!(see_quiet(&board, &to("b2")), 0);
++        assert_eq!(
++            see_quiet(&board, &to("e3")),
++            -SEE_PIECE_VALUES[PieceType::Knight as usize]
++        );
++        assert_eq!(
++            see_quiet(&board, &to("c3")),
++            -SEE_PIECE_VALUES[PieceType::Knight as usize]
++        );
++    }
+ }
