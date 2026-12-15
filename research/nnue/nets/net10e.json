@@ -1,0 +1,160 @@
+{
+  "schema": 1,
+  "net": "net10e",
+  "architecture": "v3 inputs (i-p16): 768 -> 512 x2 SCReLU -> 1 with 8 output buckets by piece count; each perspective mirrored to put its king on files a-d; 1 king bucket (K = 1). v3 header with hidden = 512, 803,888 bytes. HIDDEN is a compile-time constant (src/nnue/mod.rs), so the engine and trainer of this commit are 512 wide.",
+  "note": "Net 9's exact 120.94M positions and recipe (random init, no --init); net 10d's recipe with the first layer widened again, 384 -> 512 (HIDDEN = 512). The width test of net 512a (54.2M positions, 0056) lost; net 10d (384, 121M positions) won +36.1; this is the next step.",
+  "sprt": {
+    "id": "0133-nnue-net10e-h512",
+    "result": "+10.4 +- 8.4 Elo vs main 1ed0a6e (net 10d, 384 wide), H1 in 2740 games, [0,10] at 10+0.1; the candidate is this net with HIDDEN = 512, so the cost of the wider layer is inside the result"
+  },
+  "data": {
+    "total_records": 120944067,
+    "dirs": [
+      {
+        "path": "batch7",
+        "files": 1711,
+        "records": 15957012,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "note": "bin/datagen-net6 on bawn was built 2026-11-29 09:27, after net 6; it is probably this binary, but that was not recorded",
+          "flags": "--nodes 5000 --seed 7 --threads 4 --chunk 100 --games 2000000 (batch7.log header; other flags at the defaults of that build)"
+        }
+      },
+      {
+        "path": "pool7/node1/data",
+        "files": 401,
+        "records": 3735460,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "flags": "batch-pool job nnue7, seeds 7001/7003/7004 across node1, node3 and proxmox (0068 hypothesis); which host used which seed was not recorded"
+        }
+      },
+      {
+        "path": "pool7/node3/data",
+        "files": 574,
+        "records": 5350870,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "flags": "batch-pool job nnue7, seeds 7001/7003/7004 across node1, node3 and proxmox (0068 hypothesis); which host used which seed was not recorded"
+        }
+      },
+      {
+        "path": "pool7/proxmox/data",
+        "files": 3831,
+        "records": 35766099,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "flags": "batch-pool job nnue7, seeds 7001/7003/7004 across node1, node3 and proxmox (0068 hypothesis); which host used which seed was not recorded"
+        }
+      },
+      {
+        "path": "net8-set/e",
+        "files": 1055,
+        "records": 19878216,
+        "datagen": {
+          "commit": "bb2fd09",
+          "binary": "bin/datagen-net8-native (bawn) and bin/datagen-net8-musl (Proxmox), both from main bb2fd09 incl. #179; native and musl bytes verified equal on 251 positions",
+          "scored_by": "net 7",
+          "note": "The 0099 text says main at 5800e2e; the binaries were built 2026-12-13 11:36 from bb2fd09 (ledger), before 5800e2e existed (16:00), so bb2fd09 is the datagen commit.",
+          "flags": "--out batch8 --games 600000 --chunk 200 --nodes 5000 --threads 4 --seed 8001 (batch8.log header); run as taskset -c 16-19 nice -n 19 ionice -c3",
+          "chunks_note": "Still growing after the net 8 run started; net 8 read the first 1055 chunks (manifest)."
+        }
+      },
+      {
+        "path": "net8-set/p",
+        "files": 1736,
+        "records": 32701892,
+        "datagen": {
+          "commit": "bb2fd09",
+          "binary": "bin/datagen-net8-native (bawn) and bin/datagen-net8-musl (Proxmox), both from main bb2fd09 incl. #179; native and musl bytes verified equal on 251 positions",
+          "scored_by": "net 7",
+          "note": "The 0099 text says main at 5800e2e; the binaries were built 2026-12-13 11:36 from bb2fd09 (ledger), before 5800e2e existed (16:00), so bb2fd09 is the datagen commit.",
+          "flags": "--out batch8p --games 600000 --chunk 200 --nodes 5000 --threads 16 --seed 8201 (batch8p.log header); run as taskset -c 0-15 nice -n 19",
+          "chunks_note": "Stopped at 20:00 on 2026-12-13 with 1736 chunks; all of them went into net 8."
+        }
+      },
+      {
+        "path": "net8-set/x",
+        "files": 400,
+        "records": 7554518,
+        "datagen": {
+          "commit": "bb2fd09",
+          "binary": "bin/datagen-net8-native (bawn) and bin/datagen-net8-musl (Proxmox), both from main bb2fd09 incl. #179; native and musl bytes verified equal on 251 positions",
+          "scored_by": "net 7",
+          "note": "The 0099 text says main at 5800e2e; the binaries were built 2026-12-13 11:36 from bb2fd09 (ledger), before 5800e2e existed (16:00), so bb2fd09 is the datagen commit.",
+          "flags": "job nnue8 on the Proxmox batch slot: --games 600000 --nodes 5000 --threads 8 --seed 8101; chunk size not recorded; chunks pulled to bawn with sha256 checks by bin/pool8-sync.sh"
+        }
+      }
+    ],
+    "manifests": [
+      {
+        "file": "net7-data.sha256",
+        "sha256": "9190c783bb918fe1d907613f39b3a079e10b15f35ef8fcd6d764d2c7882ce566",
+        "lines": 10380,
+        "kind": "sha256 per chunk",
+        "covers": "batch6, batch7, pool6/*, pool7/* (net 7's 97.6M); net 8 reuses the batch7 and pool7 part"
+      },
+      {
+        "file": "net8-new-data.manifest",
+        "sha256": "c209839e975246b84a1c9057ef9e561fea39816bcda9f5ea68adf9aa75c07e11",
+        "lines": 3191,
+        "kind": "path and size in bytes per chunk (no hashes)",
+        "covers": "the 3191 chunks of batch8 (first 1055), batch8p (1736) and pool8/proxmox/data (400) that net 8 trained on"
+      }
+    ]
+  },
+  "trainer": {
+    "commit": "7db4df7 with HIDDEN = 512 (the net 10d branch before it merged)",
+    "binary": "bin/nnue-trainer-h512-7db4df7 on bawn, built from that commit with the constant set to 512",
+    "args": [
+      "--epochs",
+      "25",
+      "--arch",
+      "v3"
+    ],
+    "defaults": "same as net 9: lr 0.001 (x0.3 at 50%, 75%, 90%), wdl 0.25, batch 16384, random init (no --init: net 9's .f32 has the same size as K = 1 but its features on the e-h king side mean other squares)",
+    "script": "research/nnue/train.sh research/nnue/nets/net10-plan.json --out ~/data/lemonate-nnue/nets/net10e.nnue --trainer bin/nnue-trainer-h512-7db4df7 --run"
+  },
+  "run": {
+    "threads": 16,
+    "cpus": "0-15",
+    "nice": 5,
+    "comment": "taskset -c 0-15 nice -n 5 TRAINER ARGS, run by research/nnue/train.sh as the user unit lemonate-net10e on bawn, 2026-12-15 03:41-04:47 MST (slowed by builds and tests on the same cores)."
+  },
+  "result": {
+    "wall_s": 3953,
+    "epochs": 25,
+    "final": {
+      "train": 0.007836,
+      "val": 0.008451,
+      "note": "the trainer's own held-out split of that run; not comparable between nets"
+    },
+    "positions_per_bucket": [
+      12783383,
+      20770500,
+      17302538,
+      14439540,
+      12923789,
+      12793084,
+      14495200,
+      15436033
+    ],
+    "fixed_val": {
+      "file": "val/val-seed9999-1M.bin",
+      "sha256": "be6131a7397997d548bb9e130368625e9c8e680b57d0b4961afb8a67ab95f67e",
+      "positions": 1018621,
+      "val": 0.008111,
+      "val_result": 0.073555,
+      "method": "nnue-trainer --val as for net 9, with --arch v3, from the net's .f32 at lr 1e-12 (the HIDDEN = 512 trainer); net 10d scored 0.008153 | 0.073733 by the same method"
+    },
+    "output_row_bound": "worst half-row dot product 444,836,025 (limit 2,147,483,647), checked from the shipped file"
+  }
+}

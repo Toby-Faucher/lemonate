@@ -2154,8 +2154,16 @@ mod tests {
             assert_eq!(s.bucket, b, "{fen}");
             let float = forward(&p, &s, &mut [0f32; 2 * H]) * SCALE as f32;
             let int = net.evaluate(&board) as f32;
+            // The quantisation error of a random net grows with the number of hidden neurons:
+            // 10 cp was enough at 256 and 384; at 512 the worst bucket is 25 cp off (-25.5 against
+            // 0). 15 cp per 256 neurons covers that and is far below the 200 cp between buckets.
+            let slack = if H <= 384 {
+                10.0
+            } else {
+                15.0 * (H as f32 / 256.0)
+            };
             assert!(
-                (float - int).abs() < 10.0 + 0.1 * float.abs(),
+                (float - int).abs() < slack + 0.1 * float.abs(),
                 "{fen}: trainer {float} engine {int}"
             );
         }

@@ -511,3 +511,8 @@ SPRT 0132 [0, 10] against main with net10a: **+36.1 ± 19.3 Elo, H1 in 434 games
 -10.1%, CPU per node +3.2%, time to depth -7.0%. It ships as `nets/lemonate-1.nnue` (v3 header, hidden 384, 602,928
 bytes). The width is a constant, so a build trains and ships one width; the v1 test fixtures keep their 256 width and the
 loader pads narrower nets.
+
+**net10e (2026-12-15).** `nets/net10e.json`: the same recipe with `HIDDEN = 512`, 25 epochs, 3953 s on 16 threads.
+Fixed val: **0.008111 | 0.073555** (net10d 0.008153 | 0.073733). SPRT 0133 [0, 10] against main with net10d:
+**+10.4 ± 8.4 Elo, H1 in 2740 games** (LLR 2.953, a marginal pass). It ships as `nets/lemonate-1.nnue` (v3 header,
+hidden 512, 803,888 bytes); the loader's output-row bound has room (worst half-row dot product 4.4e8 of 2.1e9).
