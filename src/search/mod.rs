@@ -151,6 +151,22 @@ pub const PROBCUT_MIN_DEPTH: i32 = 5;
 /// ProbCut: plies removed from the verification search.
 pub const PROBCUT_REDUCTION: i32 = 4;
 
+/// Depth change of the full-depth re-search after a reduced scout scored `score` > alpha, with
+/// `best_score` the best score of the moves before it: +1 when the scout beat it by more than
+/// `LMR_DEEPER_MARGIN`, -1 when by less than `LMR_SHALLOWER_MARGIN`, else 0. With no scored
+/// move before it (all pruned) nothing is changed.
+fn lmr_depth_adjustment(score: i32, best_score: i32) -> i32 {
+    if best_score == -INFINITY {
+        0
+    } else if score > best_score + tp!(LMR_DEEPER_MARGIN) {
+        1
+    } else if score < best_score + tp!(LMR_SHALLOWER_MARGIN) {
+        -1
+    } else {
+        0
+    }
+}
+
 /// Continuation scores used where there is no earlier move (root, after a null move).
 static NO_CONTINUATION: history::PieceToScores = [0; 12 * 64];
 
@@ -1371,10 +1387,16 @@ impl SearchEngine {
                     ply + 1,
                     None,
                 );
-                // A reduced scout that beat alpha is repeated at full depth, still null-window.
+                // A reduced scout that beat alpha is repeated at full depth, still null-window,
+                // adjusted by how well the scout did (Stockfish's doDeeperSearch and
+                // doShallowerSearch): a ply deeper when it beat the best score so far by a wide
+                // margin, a ply shallower when it barely beat it. No re-search when the adjusted
+                // depth is no deeper than the scout.
                 if score > alpha && reduction > 0 {
-                    score =
-                        -self.negamax(board, depth - 1 + ext, -alpha - 1, -alpha, ply + 1, None);
+                    let new_depth = depth - 1 + ext + lmr_depth_adjustment(score, best_score);
+                    if new_depth > depth - 1 - reduction {
+                        score = -self.negamax(board, new_depth, -alpha - 1, -alpha, ply + 1, None);
+                    }
                 }
                 // Only a move that lands strictly inside the window needs the full-window search
                 // (in a non-PV node beta == alpha + 1, so this never fires there).
@@ -2319,6 +2341,18 @@ mod tests {
         engine.search(&Board::starting_position(), SearchLimits::depth(4));
         assert_eq!(engine.discrepancies[0], 1);
         assert!(engine.discrepancies[1] <= 2);
+    }
+
+    #[test]
+    fn lmr_re_search_goes_deeper_on_a_big_win_and_shallower_on_a_narrow_one() {
+        let deeper = tp!(LMR_DEEPER_MARGIN);
+        let shallower = tp!(LMR_SHALLOWER_MARGIN);
+        assert_eq!(lmr_depth_adjustment(100 + deeper + 1, 100), 1);
+        assert_eq!(lmr_depth_adjustment(100 + deeper, 100), 0);
+        assert_eq!(lmr_depth_adjustment(100 + shallower, 100), 0);
+        assert_eq!(lmr_depth_adjustment(100 + shallower - 1, 100), -1);
+        // No best score yet (every earlier move was pruned): the plain re-search.
+        assert_eq!(lmr_depth_adjustment(500, -INFINITY), 0);
     }
 
     #[test]

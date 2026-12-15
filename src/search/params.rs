@@ -68,6 +68,10 @@ tunables! {
     DISC_LMR_THRESHOLD = 3, 1, 10, 0.5;
     /// LMR: extra plies of reduction on a line at or past `DISC_LMR_THRESHOLD` discrepancies.
     DISC_LMR_EXTRA = 1, 0, 3, 0.5;
+    /// LMR re-search: one ply deeper when the reduced scout beat the best score by more than this.
+    LMR_DEEPER_MARGIN = 58, 10, 200, 8.0;
+    /// LMR re-search: one ply shallower when the reduced scout beat the best score by less.
+    LMR_SHALLOWER_MARGIN = 8, -20, 40, 3.0;
     /// LMR: a quiet move's combined history score worth one ply less reduction.
     HIST_LMR_DIV = 16384, 4096, 49152, 2000.0;
     /// Null move: base reduction (plus `depth / NULL_MOVE_DEPTH_DIV`).
