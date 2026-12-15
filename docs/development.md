@@ -18,7 +18,7 @@ New to the code? Start with [`GUIDE.md`](GUIDE.md), a guided tour in learning or
 ## Repository layout
 
 ```text
-src/            engine library, the `lemonate` binary, and the `relay`, `tuner`, `datagen` and `nnue-trainer` binaries
+src/            engine library, the `lemonate` binary, and the `relay`, `tuner`, `datagen`, `nnue-trainer` and `import-lichess-evals` binaries
 nets/           the embedded NNUE net
 tests/          perft, end-to-end UCI, STS, datagen and relay tests; differential perft against Stockfish
 benches/        criterion benchmarks

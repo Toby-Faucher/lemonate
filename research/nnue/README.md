@@ -524,3 +524,42 @@ Fixed val: **0.007696 | 0.073000** (net 10e 0.008111 | 0.073555). SPRT 0137 [0, 
 **+57.7 ± 24.8 Elo, H1 in 328 games**. The data experiments behind it: 0135 (40M v2 against 40M older positions,
 same net: +54.4) and 0136 (49.7M v2 alone against the 121M older: -65.5). It ships as `nets/lemonate-1.nnue`
 (v3 header, hidden 512, 803,888 bytes); no code changes.
+
+## Lichess evaluation data (2026-12-15)
+
+Toby approved (2026-12-15) training partly on Stockfish-scored positions from the Lichess evaluation database
+(<https://database.lichess.org/#evals>, CC0, `lichess_db_eval.jsonl.zst`). The plan: mix about 10% into the next net
+(net11b) and keep it only if it wins an SPRT. `src/bin/import-lichess-evals.rs` converts the database to the 32-byte
+records:
+
+```bash
+cargo build --release --bin import-lichess-evals
+zstdcat lichess_db_eval.jsonl.zst | nice -n 19 target/release/import-lichess-evals --out DIR [--shards 64] \
+    [--cp-scale 0.94] [--max-score 4000] [--mate-score N] [--limit N]
+```
+
+- **Which evaluation:** per position the deepest one (most `depth`, then most `knodes`) and its first line.
+- **Filters, as datagen's:** the side to move in check, a best move that captures or promotes, and a mate score are
+  dropped (`--mate-score N` keeps mates at +-N instead), and so are dead drawn material (the engine scores it 0
+  without asking the net), a FEN the engine refuses and hand-made positions with more than 32 pieces.
+- **Score scale:** the database's centipawns are White-relative Stockfish units; the record's score is side-to-move
+  relative `round(cp * 0.94)`, clamped to +-4000. Lichess's own win model is `sigmoid(cp / 271.6)` (its "winning
+  chances"); a least-squares fit of `result ~ sigmoid(score / K)` on 268k positions of net 11a2's data
+  (`mix-v2p`, `mix-v2e`) gives K = 255 (K from 220 to 310 in steps of 10: the loss is flat between 250 and 260), and
+  255 / 271.6 = 0.94 puts both on the same expected score.
+- **Dedupe:** a board already written is dropped (`ChessBoard::board_key`, the trainer's `--dedupe` key: castling
+  rights, en passant and a colour mirror do not make a board different).
+- **No game result:** the record's `result` byte is 3, `RESULT_NONE` (bulletformat only uses 0-2). The trainer's
+  target for such a record is the score alone, `sigmoid(score / 400)`, whatever `--wdl` is, and `val_result` (the
+  result-only validation loss) averages over the positions that have a result. Records with a result are unchanged,
+  so a default run on datagen data is bit-identical (`tests/nnue_trainer.rs` hashes). The other option, a
+  pseudo-result drawn from the eval through the trainer's sigmoid, would only add noise to the same target.
+- **Shards:** the record goes to `shard-NNNN.bin` by `board_key % shards`, so every shard is a uniform random subset
+  whatever order the database is in, and a share of the data is a number of shards. Within a shard records are
+  grouped into pseudo-games of 128 (the `extra` bytes), which keeps the trainer's validation split cheap; the
+  positions are unrelated, so any grouping keeps training and validation apart. `manifest.txt` lists the settings,
+  the drops per reason and the positions per shard.
+- **Tests:** unit tests in the binary (JSON, deepest eval, FEN round trip, score mapping, mates, filters, dedupe,
+  shards); `tests/import_lichess_evals.rs` converts lines end to end and trains on them mixed with
+  `tests/data/trainer-tiny`, in memory and with `--stream`; the trainer's
+  `records_without_a_result_use_the_score_alone` checks the target and the validation losses.

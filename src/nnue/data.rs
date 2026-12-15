@@ -12,13 +12,20 @@ use crate::{Board, Color, PieceType};
 /// Bytes per position on disk.
 pub const RECORD_SIZE: usize = 32;
 
+/// `result` of a position that has no game result, such as a position imported from an
+/// evaluation database (`import-lichess-evals`). bulletformat itself only knows 0, 1 and 2, so
+/// bullet-utils would read it as a result of 1.5; lemonate's trainer gives such a record a target
+/// from its score alone (no WDL share) and leaves it out of the result-only validation loss.
+pub const RESULT_NONE: u8 = 3;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChessBoard {
     pub occ: u64,
     pub pcs: [u8; 16],
     /// Search score in centipawns, side to move relative.
     pub score: i16,
-    /// Game result, side to move relative: 0 loss, 1 draw, 2 win.
+    /// Game result, side to move relative: 0 loss, 1 draw, 2 win, or [`RESULT_NONE`] for a
+    /// position without a game (imported evaluations), which a trainer fits on the score alone.
     pub result: u8,
     /// Side to move's king square (side-to-move relative).
     pub ksq: u8,
@@ -97,12 +104,39 @@ impl ChessBoard {
         self.extra.copy_from_slice(&game.to_le_bytes()[..3]);
     }
 
+    /// Whether the record carries a game result (0, 1 or 2), i.e. its result is not
+    /// [`RESULT_NONE`].
+    pub fn has_result(&self) -> bool {
+        self.result != RESULT_NONE
+    }
+
+    /// A 64-bit hash of the 24 board bytes (occupancy and piece nibbles), not the score, result
+    /// or game id. Pieces are side-to-move relative, so a position and its colour mirror with
+    /// the other side to move are the same board to the net, and the same key. Castling rights,
+    /// en passant and the move counters are not in the record, so they do not count either.
+    pub fn board_key(&self) -> u64 {
+        let b = self.to_bytes();
+        let mut h = 0x9E37_79B9_7F4A_7C15u64;
+        for w in b[..24].as_chunks::<8>().0 {
+            h ^= u64::from_le_bytes(*w);
+            // splitmix64 finaliser
+            h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            h ^= h >> 31;
+        }
+        h
+    }
+
     /// Checks that the record is a position a trainer can use: a legal piece count, valid piece
-    /// codes, one king per side, king squares that match, and a result of 0, 1 or 2. Anything
-    /// else means a corrupt or foreign file, and a trainer would index out of bounds on it.
+    /// codes, one king per side, king squares that match, and a result of 0, 1, 2 or
+    /// [`RESULT_NONE`]. Anything else means a corrupt or foreign file, and a trainer would index
+    /// out of bounds on it.
     pub fn validate(&self) -> Result<(), String> {
-        if self.result > 2 {
-            return Err(format!("result {} is not 0, 1 or 2", self.result));
+        if self.result > RESULT_NONE {
+            return Err(format!(
+                "result {} is not 0, 1, 2 or {RESULT_NONE} (none)",
+                self.result
+            ));
         }
         let n = self.occ.count_ones() as usize;
         if !(2..=32).contains(&n) {
@@ -281,7 +315,11 @@ mod tests {
             f(&mut cb);
             cb.validate().unwrap_err()
         };
-        assert!(bad(&|c| c.result = 3).contains("result 3"));
+        assert!(bad(&|c| c.result = 4).contains("result 4"));
+        let mut none = good;
+        none.result = RESULT_NONE;
+        assert_eq!(none.validate(), Ok(()));
+        assert!(!none.has_result() && good.has_result());
         assert!(bad(&|c| c.occ = 0).contains("0 pieces"));
         assert!(bad(&|c| c.occ = u64::MAX).contains("64 pieces"));
         // Piece code 6 (a "seventh" piece) would index past the 768 inputs.
