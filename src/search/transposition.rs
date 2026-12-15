@@ -102,6 +102,9 @@ pub struct TranspositionEntry {
     pub best_move: Option<Move>,
     /// Age counter for replacement decisions.
     pub age: u8,
+    /// The position was on the principal variation when stored, or was stored by a fail-low
+    /// child of such a node (Stockfish's `ttPv`). Read by LMR, which reduces these less.
+    pub is_pv: bool,
     /// Static eval of the position (side to move's view), `EVAL_NONE` if unknown. It sits in
     /// what was padding, so the entry stays 24 bytes and the table keeps its entry count.
     eval: i16,
@@ -124,6 +127,7 @@ impl TranspositionEntry {
             entry_type,
             best_move,
             age,
+            is_pv: false,
             eval: EVAL_NONE,
         }
     }
@@ -169,6 +173,7 @@ impl Default for TranspositionEntry {
             entry_type: EntryType::Exact,
             best_move: None,
             age: 0,
+            is_pv: false,
             eval: EVAL_NONE,
         }
     }
@@ -267,13 +272,7 @@ impl TranspositionTable {
         prefetch_ptr(&self.entries[self.index(hash)]);
     }
 
-    /// Store a new entry in the table.
-    ///
-    /// Uses depth-preferred replacement with age consideration:
-    /// - Always replace if entry is empty
-    /// - Always replace if entry is from a previous search (different age)
-    /// - Replace if new depth >= existing depth
-    /// - Replace if same position (hash matches)
+    /// Store a new entry in the table, not marked as a PV position (see [`Self::store_pv`]).
     pub fn store(
         &mut self,
         hash: u64,
@@ -282,6 +281,28 @@ impl TranspositionTable {
         entry_type: EntryType,
         best_move: Option<Move>,
         eval: Option<i32>,
+    ) {
+        self.store_pv(hash, score, depth, entry_type, best_move, eval, false);
+    }
+
+    /// Store a new entry in the table, with its PV flag (`TranspositionEntry::is_pv`).
+    ///
+    /// Uses depth-preferred replacement with age consideration:
+    /// - Always replace if entry is empty
+    /// - Always replace if entry is from a previous search (different age)
+    /// - Replace if new depth >= existing depth
+    /// - Replace if same position (hash matches)
+    // The entry's fields; a struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_pv(
+        &mut self,
+        hash: u64,
+        score: i32,
+        depth: u8,
+        entry_type: EntryType,
+        best_move: Option<Move>,
+        eval: Option<i32>,
+        pv: bool,
     ) {
         let index = self.index(hash);
         let slot = &mut self.entries[index];
@@ -310,7 +331,7 @@ impl TranspositionTable {
             let eval = existing.keep_eval(hash, eval);
             slot.save(
                 hash,
-                pack_data(score, depth, entry_type, packed_move, current_age, eval),
+                pack_data(score, depth, entry_type, packed_move, current_age, eval, pv),
             );
         }
     }
@@ -328,15 +349,15 @@ impl TranspositionTable {
         let should_replace =
             existing.is_empty() || existing.age() != current_age || existing.depth() == 0;
         if should_replace {
-            let packed_move = if existing.hash == hash {
-                existing.move_bits()
-            } else {
-                0
-            };
+            let same = existing.hash == hash;
+            let packed_move = if same { existing.move_bits() } else { 0 };
             let eval = existing.keep_eval(hash, eval);
+            // Quiescence never decides the PV flag; it keeps the position's own (Stockfish's
+            // `pvHit`).
+            let pv = same && existing.is_pv();
             slot.save(
                 hash,
-                pack_data(score, 0, entry_type, packed_move, current_age, eval),
+                pack_data(score, 0, entry_type, packed_move, current_age, eval, pv),
             );
         }
     }
@@ -459,7 +480,8 @@ impl Default for TranspositionTable {
 // | 0-13  | best move  | from (6) | to (6) | promotion piece (2); 0 = none             |
 // | 14-15 | bound      | `EntryType`                                                   |
 // | 16-23 | depth      | `u8`                                                          |
-// | 24-29 | age        | the table's age counts modulo 64                              |
+// | 24-28 | age        | the table's age counts modulo 32                              |
+// | 29    | PV         | `TranspositionEntry::is_pv` (Stockfish's `ttPv`)              |
 // | 30-47 | score      | 18-bit two's complement: holds +-131071, scores stay < 102000 |
 // | 48-63 | static eval| `i16`, `EVAL_NONE` when unknown                               |
 //
@@ -470,14 +492,16 @@ impl Default for TranspositionTable {
 // ---------------------------------------------------------------------------------------------
 
 /// Bits of the shared table's age; the age counter wraps at `1 << AGE_BITS`.
-const AGE_BITS: u32 = 6;
+const AGE_BITS: u32 = 5;
 const AGE_MASK: u8 = (1 << AGE_BITS) - 1;
 
 const MOVE_SHIFT: u32 = 0;
 const BOUND_SHIFT: u32 = 14;
 const DEPTH_SHIFT: u32 = 16;
 const AGE_SHIFT: u32 = 24;
+const PV_SHIFT: u32 = 29;
 const SCORE_SHIFT: u32 = 30;
+const _: () = assert!(AGE_SHIFT + AGE_BITS <= PV_SHIFT && PV_SHIFT < SCORE_SHIFT);
 const SCORE_BITS: u32 = 18;
 const EVAL_SHIFT: u32 = 48;
 
@@ -567,6 +591,7 @@ fn pack_data(
     best_move: u64,
     age: u8,
     eval: i16,
+    pv: bool,
 ) -> u64 {
     debug_assert!(
         score.abs() <= PACKED_SCORE_MAX,
@@ -578,6 +603,7 @@ fn pack_data(
         | pack_bound(entry_type) << BOUND_SHIFT
         | (depth as u64) << DEPTH_SHIFT
         | ((age & AGE_MASK) as u64) << AGE_SHIFT
+        | (pv as u64) << PV_SHIFT
         | score << SCORE_SHIFT
         | (eval as u16 as u64) << EVAL_SHIFT
 }
@@ -608,6 +634,10 @@ impl Packed {
         ((self.data >> SCORE_SHIFT << (64 - SCORE_BITS)) as i64 >> (64 - SCORE_BITS)) as i32
     }
     #[inline]
+    fn is_pv(self) -> bool {
+        self.data >> PV_SHIFT & 1 != 0
+    }
+    #[inline]
     fn eval(self) -> i16 {
         (self.data >> EVAL_SHIFT) as u16 as i16
     }
@@ -633,6 +663,7 @@ impl Packed {
             entry_type: unpack_bound(self.data >> BOUND_SHIFT),
             best_move: unpack_move(self.move_bits(), board),
             age: self.age(),
+            is_pv: self.is_pv(),
             eval: self.eval(),
         }
     }
@@ -746,9 +777,7 @@ impl SharedTT {
         (slot.hash == hash && !slot.is_empty()).then(|| slot.unpack(board))
     }
 
-    /// Store a new entry, using the same depth-preferred replacement
-    /// with age consideration as [`TranspositionTable::store`].
-    #[inline(never)]
+    /// Store a new entry, not marked as a PV position (see [`Self::store_pv`]).
     pub fn store(
         &self,
         hash: u64,
@@ -757,6 +786,24 @@ impl SharedTT {
         entry_type: EntryType,
         best_move: Option<Move>,
         eval: Option<i32>,
+    ) {
+        self.store_pv(hash, score, depth, entry_type, best_move, eval, false);
+    }
+
+    /// Store a new entry with its PV flag, using the same depth-preferred replacement
+    /// with age consideration as [`TranspositionTable::store_pv`].
+    // The entry's fields; a struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn store_pv(
+        &self,
+        hash: u64,
+        score: i32,
+        depth: u8,
+        entry_type: EntryType,
+        best_move: Option<Move>,
+        eval: Option<i32>,
+        pv: bool,
     ) {
         let slot = &self.entries[self.index(hash)];
         let current_age = self.age.load(Ordering::Relaxed);
@@ -776,7 +823,7 @@ impl SharedTT {
             let eval = existing.keep_eval(hash, eval);
             slot.save(
                 hash,
-                pack_data(score, depth, entry_type, best_move, current_age, eval),
+                pack_data(score, depth, entry_type, best_move, current_age, eval, pv),
             );
         }
     }
@@ -790,15 +837,13 @@ impl SharedTT {
         let should_replace =
             existing.is_empty() || existing.age() != current_age || existing.depth() == 0;
         if should_replace {
-            let best_move = if existing.hash == hash {
-                existing.move_bits()
-            } else {
-                0
-            };
+            let same = existing.hash == hash;
+            let best_move = if same { existing.move_bits() } else { 0 };
             let eval = existing.keep_eval(hash, eval);
+            let pv = same && existing.is_pv();
             slot.save(
                 hash,
-                pack_data(score, 0, entry_type, best_move, current_age, eval),
+                pack_data(score, 0, entry_type, best_move, current_age, eval, pv),
             );
         }
     }
@@ -1384,6 +1429,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The PV flag takes bit 29, freed by the 5-bit age: it round-trips in both tables next to
+    /// every other field at their extremes (the oldest age, the most negative score), a plain
+    /// `store` clears it, and a quiescence store over a depth-0 entry keeps the position's own
+    /// flag.
+    #[test]
+    fn pv_flag_round_trips_without_touching_the_other_fields() {
+        let mv = make_test_move();
+        let mut tt = TranspositionTable::new(1);
+        let shared = SharedTT::new(1);
+        for _ in 0..AGE_MASK {
+            tt.new_search();
+            shared.new_search();
+        }
+        let score = -PACKED_SCORE_MAX;
+        for (i, pv) in [true, false, true].into_iter().enumerate() {
+            let h = 0x1234_5678_9ABC_DEF0u64 ^ i as u64;
+            tt.store_pv(h, score, 255, EntryType::UpperBound, Some(mv), Some(-1), pv);
+            shared.store_pv(h, score, 255, EntryType::UpperBound, Some(mv), Some(-1), pv);
+            for e in [tt.probe(h, &START), shared.probe(h, &START)] {
+                let e = e.expect("stored entry");
+                assert_eq!(
+                    (e.is_pv, e.score, e.depth, e.entry_type, e.age),
+                    (pv, score, 255, EntryType::UpperBound, AGE_MASK)
+                );
+                assert_eq!((e.best_move, e.static_eval()), (Some(mv), Some(-1)));
+            }
+        }
+
+        let h = 0x0BAD_F00D_DEAD_BEEFu64;
+        tt.store_pv(h, 10, 0, EntryType::Exact, None, None, true);
+        tt.store_qs(h, 20, EntryType::LowerBound, None);
+        let e = tt.probe(h, &START).unwrap();
+        assert_eq!((e.is_pv, e.score), (true, 20), "qsearch kept the flag");
+        tt.store(h, 30, 5, EntryType::Exact, None, None);
+        assert!(
+            !tt.probe(h, &START).unwrap().is_pv,
+            "a plain store clears it"
+        );
+
+        shared.store_pv(h, 10, 0, EntryType::Exact, None, None, true);
+        shared.store_qs(h, 20, EntryType::LowerBound, None);
+        let e = shared.probe(h, &START).unwrap();
+        assert_eq!((e.is_pv, e.score), (true, 20), "qsearch kept the flag");
+        // A quiescence store over another position does not inherit its flag.
+        let other = h ^ 0x10_0000;
+        assert_eq!(shared.index(other), shared.index(h));
+        shared.store_qs(other, 5, EntryType::Exact, None);
+        assert!(!shared.probe(other, &START).unwrap().is_pv);
     }
 
     #[test]

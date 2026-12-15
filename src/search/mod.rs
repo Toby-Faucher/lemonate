@@ -320,6 +320,10 @@ pub struct SearchEngine {
     /// the first move tried at their node (see `next_discrepancies`). Slot `p` is the count for
     /// the line through the move being searched at ply `p`; the child at `p + 1` reads it.
     discrepancies: [u8; PV_SIZE + 2],
+    /// Whether the node at each ply is on or was on the principal variation (Stockfish's
+    /// `ttPv`): a PV node, or a position whose TT entry carries the PV flag. Stored with the
+    /// node's entry; late moves of such a node are reduced `TT_PV_LMR` less.
+    tt_pv: [bool; PV_SIZE + 2],
     /// MultiPV lines of the last finished iteration.
     prev_lines: Vec<PvLine>,
 }
@@ -351,6 +355,7 @@ impl SearchEngine {
             multipv: 1,
             double_exts: [0; PV_SIZE + 2],
             discrepancies: [0; PV_SIZE + 2],
+            tt_pv: [false; PV_SIZE + 2],
             prev_lines: Vec::new(),
         }
     }
@@ -410,6 +415,8 @@ impl SearchEngine {
 
     /// Store into the active transposition table (shared when set, else private).
     #[inline]
+    // The entry's fields; a struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
     fn tt_store(
         &mut self,
         hash: u64,
@@ -418,12 +425,13 @@ impl SearchEngine {
         entry_type: EntryType,
         best_move: Option<Move>,
         eval: Option<i32>,
+        pv: bool,
     ) {
         if let Some(shared) = &self.shared {
-            shared.store(hash, score, depth, entry_type, best_move, eval);
+            shared.store_pv(hash, score, depth, entry_type, best_move, eval, pv);
         } else {
             self.tt
-                .store(hash, score, depth, entry_type, best_move, eval);
+                .store_pv(hash, score, depth, entry_type, best_move, eval, pv);
         }
     }
 
@@ -773,7 +781,7 @@ impl SearchEngine {
             } else {
                 EntryType::Exact
             };
-            self.tt_store(hash, best.score, depth, bound, Some(mv), None);
+            self.tt_store(hash, best.score, depth, bound, Some(mv), None, true);
         }
         self.prev_lines = lines.clone();
         lines
@@ -1000,6 +1008,15 @@ impl SearchEngine {
                 return score;
             }
         }
+
+        // On the PV now, or stored as a PV position earlier. A verification search keeps the
+        // node's own flag (it reads no entry).
+        let tt_pv = if excluded.is_some() {
+            self.tt_pv[ply as usize]
+        } else {
+            is_pv || hash_entry.is_some_and(|e| e.is_pv)
+        };
+        self.tt_pv[ply as usize] = tt_pv;
 
         if self.move_buffers.len() <= ply as usize {
             self.move_buffers.resize_with(ply as usize + 1, Vec::new);
@@ -1290,10 +1307,14 @@ impl SearchEngine {
             // A non-PV move on a line that has strayed from the first-choice move often is a
             // worse bet than the table assumes: reduce it a little more.
             let strayed = !is_pv && discrepancies >= tp!(DISC_LMR_THRESHOLD) as u8;
+            // A node on or once on the PV is reduced less (Stockfish's `ttPv`); never below 0,
+            // which would extend the move.
             let lmr_reduction = if lmr_applies {
-                self.late_move_reduction(depth, move_count, &mv, ply)
+                (self.late_move_reduction(depth, move_count, &mv, ply)
                     + i32::from(!improving)
                     + if strayed { tp!(DISC_LMR_EXTRA) } else { 0 }
+                    - if tt_pv { tp!(TT_PV_LMR) } else { 0 })
+                .max(0)
             } else {
                 0
             };
@@ -1459,6 +1480,7 @@ impl SearchEngine {
                                 EntryType::LowerBound,
                                 Some(mv),
                                 tt_eval,
+                                tt_pv,
                             );
                         }
 
@@ -1506,6 +1528,10 @@ impl SearchEngine {
                 self.correction.update(board, depth, stored_bound, raw_eval);
             }
 
+            // A fail-low child of a PV-flagged node is flagged too (Stockfish: the PV may come
+            // back through it when the parent's best move fails).
+            let pv = tt_pv
+                || (entry_type == EntryType::UpperBound && ply > 0 && self.tt_pv[ply as usize - 1]);
             let stored_score = TranspositionTable::adjust_score_for_storage(stored_bound, ply);
             self.tt_store(
                 hash,
@@ -1514,6 +1540,7 @@ impl SearchEngine {
                 entry_type,
                 best_move,
                 tt_eval,
+                pv,
             );
         }
 
@@ -1787,7 +1814,9 @@ impl SearchEngine {
                     EntryType::LowerBound,
                     Some(mv),
                     Some(raw_eval),
+                    self.tt_pv[ply as usize],
                 );
+
                 return Some(score);
             }
         }
@@ -2095,6 +2124,32 @@ pub fn search(board: &Board, depth: u8) -> Option<Move> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a search, the root and every position along the reported PV carry the TT's PV
+    /// flag, so a later visit to them as non-PV nodes reduces their late moves less. The
+    /// smaller reductions keep the back-rank mate in 2.
+    #[test]
+    fn positions_on_the_pv_are_stored_with_the_pv_flag() {
+        let board =
+            Board::from_fen("r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP2BPPP/R2QKB1R w KQ - 0 8")
+                .unwrap();
+        let mut engine = SearchEngine::new();
+        let result = engine.search(&board, SearchLimits::depth(6));
+        assert!(result.pv.len() >= 3, "pv {:?}", result.pv);
+        let mut b = board.clone();
+        for (i, mv) in result.pv.iter().take(3).enumerate() {
+            let entry = engine
+                .tt
+                .probe(b.position_hash(), &b)
+                .expect("PV position stored");
+            assert!(entry.is_pv, "PV position {i} not flagged");
+            assert!(b.make_move(*mv), "PV move {i} illegal");
+        }
+
+        let board = Board::from_fen("r5k1/5ppp/8/8/8/8/1R3PPP/1R4K1 w - - 0 1").unwrap();
+        let result = SearchEngine::new().search(&board, SearchLimits::depth(6));
+        assert_eq!(mate_in(result.score), Some(2), "score {}", result.score);
+    }
 
     #[test]
     fn test_mate_in_one() {
@@ -2410,6 +2465,7 @@ mod tests {
             EntryType::LowerBound,
             None,
             None,
+            false,
         );
 
         let mut b = board.clone();
