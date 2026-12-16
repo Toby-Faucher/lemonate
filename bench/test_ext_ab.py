@@ -45,5 +45,64 @@ class Maths(unittest.TestCase):
         self.assertIsNone(ext_ab.strength(0, 0, 0))
 
 
+def pgn(*games):
+    out = []
+    for i, (fen, white, black, res) in enumerate(games):
+        out.append(f'[Event "Fastchess Tournament"]\n[Round "{i + 1}"]\n[White "{white}"]\n[Black "{black}"]\n'
+                   f'[Result "{res}"]\n[SetUp "1"]\n[FEN "{fen}"]\n\n1. e4 e5 {res}\n')
+    return "\n".join(out)
+
+
+class Blocks(unittest.TestCase):
+    def games(self, results):
+        """Two games per opening (v white, v black) from {opening: (result as v white, result as v black)}."""
+        g = []
+        for fen, (rw, rb) in results.items():
+            g.append((fen, "v", "sf", rw))
+            g.append((fen, "sf", "v", rb))
+        return g
+
+    def test_read_games_and_scores(self):
+        text = pgn(("f1", "v", "sf", "1-0"), ("f1", "sf", "v", "1/2-1/2"), ("f2", "sf", "v", "1-0"))
+        games = ext_ab.read_games(text)
+        self.assertEqual(games[0], ("f1", "v", "sf", "1-0"))
+        self.assertEqual(ext_ab.opening_scores(games), {"f1": [1.0, 0.5], "f2": [0.0]})
+
+    def test_unusable_games_are_refused(self):
+        with self.assertRaises(ValueError):
+            ext_ab.opening_scores([("f", "a", "b", "1-0")])          # another pairing
+        with self.assertRaises(ValueError):
+            ext_ab.opening_scores([("f", "v", "sf", "*")])           # unfinished
+
+    def test_identical_arms_have_zero_difference(self):
+        res = {f"f{i}": (r, r2) for i, (r, r2) in enumerate([("1-0", "0-1"), ("1/2-1/2", "1/2-1/2"), ("0-1", "1-0")] * 4)}
+        s = ext_ab.opening_scores(self.games(res))
+        d, err, n = ext_ab.block_difference(s, s)
+        self.assertAlmostEqual(d, 0.0)
+        self.assertAlmostEqual(err, 0.0)
+        self.assertEqual(n, 12)
+
+    def test_better_candidate_is_positive(self):
+        base = {f"f{i}": ("1/2-1/2", "0-1") for i in range(10)}
+        cand = {f"f{i}": ("1-0", "0-1") if i % 2 else ("1/2-1/2", "0-1") for i in range(10)}
+        d, err, n = ext_ab.block_difference(ext_ab.opening_scores(self.games(base)), ext_ab.opening_scores(self.games(cand)))
+        self.assertGreater(d, 0)
+        self.assertGreater(err, 0)
+        self.assertEqual(n, 10)
+
+    def test_only_shared_openings_count(self):
+        a = ext_ab.opening_scores(self.games({"f1": ("1-0", "0-1"), "f2": ("1/2-1/2", "1/2-1/2"), "f3": ("0-1", "1-0")}))
+        b = ext_ab.opening_scores(self.games({"f2": ("1-0", "0-1"), "f3": ("0-1", "1-0"), "f9": ("1-0", "1-0")}))
+        self.assertEqual(ext_ab.block_difference(a, b)[2], 2)
+
+    def test_degenerate_inputs(self):
+        s = ext_ab.opening_scores(self.games({"f1": ("1-0", "0-1")}))
+        with self.assertRaises(ValueError):
+            ext_ab.block_difference(s, s)        # one opening
+        win = ext_ab.opening_scores(self.games({"f1": ("1-0", "0-1"), "f2": ("1-0", "0-1")}))
+        with self.assertRaises(ValueError):
+            ext_ab.block_difference(win, win)    # a score of 1: no Elo
+
+
 if __name__ == "__main__":
     unittest.main()
