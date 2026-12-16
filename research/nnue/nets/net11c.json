@@ -1,0 +1,252 @@
+{
+  "schema": 1,
+  "net": "net11c",
+  "architecture": "v3 inputs (i-p16), HIDDEN = 512, as net 10e: 768 -> 512 x2 SCReLU -> 1 with 8 output buckets by piece count; each perspective mirrored to put its king on files a-d; 1 king bucket. v3 header, hidden 512, 803,888 bytes. Only the training data differs from net 11a2.",
+  "note": "Net 11b's data and recipe (older 120,944,067 positions + 177,574,552 v2 positions) PLUS eight shards of the Lichess evaluation database (CC0): 32,077,107 positions with Stockfish scores (cp x 0.94, clamped +-4000), no game result (result byte 3: the trainer fits them on sigmoid(score / 400) alone), 330,595,726 in all, 12 epochs (the same recipe as net 11b). The Lichess positions were converted by import-lichess-evals (#272, commit 15deb0e): mates, in-check positions and positions whose best move is tactical dropped, boards deduped; 8 of its 64 uniform random shards (0-7) are used, 10.7% of the mix.",
+  "sprt": {
+    "id": "0141-net11c-lichess-bawn",
+    "result": "+29.0 +- 12.9 Elo vs main e511b62 (net 11b), H1 in 1068 games, [0,5] at 10+0.1 on bawn; same engine code, only the shipped net differs. A first run on Proxmox (0140) was stopped by the VM 110 guard at 1060 games, +7.9 +- 10.8, LLR 0.88"
+  },
+  "data": {
+    "total_records": 330595726,
+    "dirs": [
+      {
+        "path": "batch7",
+        "files": 1711,
+        "records": 15957012,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "note": "bin/datagen-net6 on bawn was built 2026-11-29 09:27, after net 6; it is probably this binary, but that was not recorded",
+          "flags": "--nodes 5000 --seed 7 --threads 4 --chunk 100 --games 2000000 (batch7.log header; other flags at the defaults of that build)"
+        }
+      },
+      {
+        "path": "pool7/node1/data",
+        "files": 401,
+        "records": 3735460,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "flags": "batch-pool job nnue7, seeds 7001/7003/7004 across node1, node3 and proxmox (0068 hypothesis); which host used which seed was not recorded"
+        }
+      },
+      {
+        "path": "pool7/node3/data",
+        "files": 574,
+        "records": 5350870,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "flags": "batch-pool job nnue7, seeds 7001/7003/7004 across node1, node3 and proxmox (0068 hypothesis); which host used which seed was not recorded"
+        }
+      },
+      {
+        "path": "pool7/proxmox/data",
+        "files": 3831,
+        "records": 35766099,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "flags": "batch-pool job nnue7, seeds 7001/7003/7004 across node1, node3 and proxmox (0068 hypothesis); which host used which seed was not recorded"
+        }
+      },
+      {
+        "path": "net8-set/e",
+        "files": 1055,
+        "records": 19878216,
+        "datagen": {
+          "commit": "bb2fd09",
+          "binary": "bin/datagen-net8-native (bawn) and bin/datagen-net8-musl (Proxmox), both from main bb2fd09 incl. #179; native and musl bytes verified equal on 251 positions",
+          "scored_by": "net 7",
+          "note": "The 0099 text says main at 5800e2e; the binaries were built 2026-12-13 11:36 from bb2fd09 (ledger), before 5800e2e existed (16:00), so bb2fd09 is the datagen commit.",
+          "flags": "--out batch8 --games 600000 --chunk 200 --nodes 5000 --threads 4 --seed 8001 (batch8.log header); run as taskset -c 16-19 nice -n 19 ionice -c3",
+          "chunks_note": "Still growing after the net 8 run started; net 8 read the first 1055 chunks (manifest)."
+        }
+      },
+      {
+        "path": "net8-set/p",
+        "files": 1736,
+        "records": 32701892,
+        "datagen": {
+          "commit": "bb2fd09",
+          "binary": "bin/datagen-net8-native (bawn) and bin/datagen-net8-musl (Proxmox), both from main bb2fd09 incl. #179; native and musl bytes verified equal on 251 positions",
+          "scored_by": "net 7",
+          "note": "The 0099 text says main at 5800e2e; the binaries were built 2026-12-13 11:36 from bb2fd09 (ledger), before 5800e2e existed (16:00), so bb2fd09 is the datagen commit.",
+          "flags": "--out batch8p --games 600000 --chunk 200 --nodes 5000 --threads 16 --seed 8201 (batch8p.log header); run as taskset -c 0-15 nice -n 19",
+          "chunks_note": "Stopped at 20:00 on 2026-12-13 with 1736 chunks; all of them went into net 8."
+        }
+      },
+      {
+        "path": "net8-set/x",
+        "files": 400,
+        "records": 7554518,
+        "datagen": {
+          "commit": "bb2fd09",
+          "binary": "bin/datagen-net8-native (bawn) and bin/datagen-net8-musl (Proxmox), both from main bb2fd09 incl. #179; native and musl bytes verified equal on 251 positions",
+          "scored_by": "net 7",
+          "note": "The 0099 text says main at 5800e2e; the binaries were built 2026-12-13 11:36 from bb2fd09 (ledger), before 5800e2e existed (16:00), so bb2fd09 is the datagen commit.",
+          "flags": "job nnue8 on the Proxmox batch slot: --games 600000 --nodes 5000 --threads 8 --seed 8101; chunk size not recorded; chunks pulled to bawn with sha256 checks by bin/pool8-sync.sh"
+        }
+      },
+      {
+        "path": "mixb-v2e",
+        "files": 2838,
+        "records": 49879985,
+        "datagen": {
+          "commit": "fb60ab4",
+          "scored_by": "net 9",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9201, the E-core run v2-e (final 2838 chunks); a directory of symlinks to the chunks of that run"
+        }
+      },
+      {
+        "path": "mixb-v2e2",
+        "files": 1512,
+        "records": 26387941,
+        "datagen": {
+          "commit": "0ae0124",
+          "scored_by": "net 10e",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9501, the E-core run v2-e2 up to 15:34; a directory of symlinks to the chunks of that run"
+        }
+      },
+      {
+        "path": "mixb-v2p",
+        "files": 4041,
+        "records": 70602553,
+        "datagen": {
+          "commit": "0ae0124",
+          "scored_by": "net 10e",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9401, the P-core run v2-p up to 15:34; a directory of symlinks to the chunks of that run"
+        }
+      },
+      {
+        "path": "mixb-n1",
+        "files": 236,
+        "records": 4137671,
+        "datagen": {
+          "commit": "fb60ab4",
+          "scored_by": "net 9",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9301, node1 job dg-v2b (generic x86-64-v2 static build); a directory of symlinks to the chunks of that run"
+        }
+      },
+      {
+        "path": "mixb-n3",
+        "files": 671,
+        "records": 11786354,
+        "datagen": {
+          "commit": "fb60ab4",
+          "scored_by": "net 9",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9302, node3 job dg-v2; a directory of symlinks to the chunks of that run"
+        }
+      },
+      {
+        "path": "mixb-n1b",
+        "files": 302,
+        "records": 5263081,
+        "datagen": {
+          "commit": "0ae0124",
+          "scored_by": "net 10e",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9601, node1 job dg-n10e (generic build); a directory of symlinks to the chunks of that run"
+        }
+      },
+      {
+        "path": "mixb-n3b",
+        "files": 544,
+        "records": 9516967,
+        "datagen": {
+          "commit": "0ae0124",
+          "scored_by": "net 10e",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9602, node3 job dg-n10e; a directory of symlinks to the chunks of that run"
+        }
+      },
+      {
+        "path": "mixc-lichess",
+        "files": 8,
+        "records": 32077107,
+        "datagen": {
+          "commit": "15deb0e",
+          "scored_by": "Stockfish (Lichess evaluation database, CC0, https://database.lichess.org/lichess_db_eval.jsonl.zst, downloaded 2026-12-15, sha256 55d6c50ce86a6a45bb65e1938763fbb0270bd9b099c46872f6522a521078233a)",
+          "flags": "import-lichess-evals --shards 64 (cp_scale 0.94, max_score 4000, mate positions skipped)",
+          "note": "symlinks to lichess-evals/data/shard-0000.bin .. shard-0007.bin; every record has result 3 (no game result)"
+        }
+      }
+    ],
+    "manifests": [
+      {
+        "file": "net7-data.sha256",
+        "sha256": "9190c783bb918fe1d907613f39b3a079e10b15f35ef8fcd6d764d2c7882ce566",
+        "lines": 10380,
+        "kind": "sha256 per chunk",
+        "covers": "batch6, batch7, pool6/*, pool7/* (net 7's 97.6M); net 8 reuses the batch7 and pool7 part"
+      },
+      {
+        "file": "net8-new-data.manifest",
+        "sha256": "c209839e975246b84a1c9057ef9e561fea39816bcda9f5ea68adf9aa75c07e11",
+        "lines": 3191,
+        "kind": "path and size in bytes per chunk (no hashes)",
+        "covers": "the 3191 chunks of batch8 (first 1055), batch8p (1736) and pool8/proxmox/data (400) that net 8 trained on"
+      },
+      {
+        "file": "net11b-data.manifest",
+        "sha256": "51577be465ad75e37aadea22deac42f62952ba92dadb5e854b7fffb2f9982b00",
+        "lines": 10144,
+        "kind": "directory/chunk and size in bytes per v2 chunk (no hashes)",
+        "covers": "the 10,144 v2 chunks of the seven mixb-* directories of net 11b"
+      },
+      {
+        "file": "net11c-lichess.manifest",
+        "sha256": "15c14a1e3bcfc8d47f609c20bb8208ec08762bb4ecefc8cf0bb1cb331fa28c90",
+        "lines": 8,
+        "kind": "shard name and size in bytes (the shards' own sha256 are in lichess-evals/data/SHA256SUMS, all 64 verified)",
+        "covers": "the eight Lichess shards of net 11c"
+      }
+    ]
+  },
+  "trainer": {
+    "commit": "c86a1e3 (main after #272, HIDDEN = 512; needed for result 3)",
+    "binary": "bin/nnue-trainer-h512-c86a1e3 on bawn, built from that commit",
+    "args": [
+      "--epochs",
+      "12",
+      "--arch",
+      "v3"
+    ],
+    "defaults": "same as net 9: lr 0.001 (x0.3 at 50%, 75%, 90%), wdl 0.25, batch 16384, random init (no --init: net 9's .f32 has the same size as K = 1 but its features on the e-h king side mean other squares)",
+    "script": "bin/net11c.sh (reuses net 11b's seven v2 snapshot directories and adds the Lichess shards)"
+  },
+  "run": {
+    "threads": 16,
+    "cpus": "0-15",
+    "nice": 5,
+    "comment": "taskset -c 0-15 nice -n 5 TRAINER ARGS as the user unit lemonate-net11c on bawn, 2026-12-15 17:18-18:44 MST (the P-core datagen was paused by a gate while it ran)."
+  },
+  "result": {
+    "wall_s": 5176,
+    "epochs": 12,
+    "final": {
+      "train": 0.008319,
+      "val": 0.00834,
+      "note": "the trainer's own held-out split (1284 whole games) of that run; not comparable between nets"
+    },
+    "fixed_val": {
+      "file": "val/val-seed9999-1M.bin",
+      "sha256": "be6131a7397997d548bb9e130368625e9c8e680b57d0b4961afb8a67ab95f67e",
+      "positions": 1018621,
+      "val": 0.007587,
+      "val_result": 0.073247,
+      "method": "nnue-trainer --val as for net 9, with --arch v3, from the net's .f32 at lr 1e-12 (the #272 trainer); net 11b scored 0.007557 | 0.072800 (the val file has self-play results; the Lichess positions carry none)"
+    },
+    "output_row_bound": "worst half-row dot product 464,668,650 (limit 2,147,483,647)"
+  }
+}
