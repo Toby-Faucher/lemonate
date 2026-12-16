@@ -133,6 +133,20 @@ class Recipes(unittest.TestCase):
         self.assertEqual(lines.count("--data"), len(b["data"]["dirs"]))
         self.assertEqual(lines[-8:], ["--out", "/o/n.nnue", "--epochs", "12", "--arch", "v3", "--threads", "16"][-8:])
 
+    def test_net11c_is_net11b_plus_lichess_shards(self):
+        c = load("net11c")
+        b = load("net11b")
+        self.assertEqual(c["data"]["dirs"][:len(b["data"]["dirs"])], b["data"]["dirs"])
+        self.assertEqual(c["data"]["dirs"][-1]["path"], "mixc-lichess")
+        self.assertEqual(c["data"]["total_records"], b["data"]["total_records"] + 32077107)
+        self.assertEqual(sum(d["records"] for d in c["data"]["dirs"]), c["data"]["total_records"])
+        self.assertEqual(c["trainer"]["args"], ["--epochs", "12", "--arch", "v3"])
+        self.assertEqual(c["sprt"]["id"], "0141-net11c-lichess-bawn")
+        p = run(os.path.join(HERE, "nets", "net11c.json"), "--args", "--out", "/o/n.nnue")
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        lines = p.stdout.splitlines()
+        self.assertEqual(lines.count("--data"), len(c["data"]["dirs"]))
+
     def test_fixed_val_scores(self):
         want = {"net8": (0.008493, 0.074509), "net9": (0.008220, 0.074301)}
         for name, (val, val_result) in want.items():

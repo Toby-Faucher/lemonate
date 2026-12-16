@@ -532,6 +532,13 @@ SPRT 0139 [0, 10] against main with net 11a2: **+30.1 ± 17.8 Elo, H1 in 590 gam
 (v3 header, hidden 512, 803,888 bytes); no code changes. The Lichess evaluation database is not in this net; net 11c
 adds a 10% share of it as the next A/B.
 
+**net11c (2026-12-15).** `nets/net11c.json`: net 11b's data plus eight shards of the Lichess evaluation database
+(`import-lichess-evals`, #272: 32.08M positions, Stockfish scores only, result byte 3), 330.6M positions, 12 epochs.
+Fixed val: 0.007587 | 0.073247 (net 11b 0.007557 | 0.072800; the self-play labelled val file cannot reward score-only
+data). SPRT 0141 [0, 5] against main with net 11b: **+29.0 ± 12.9 Elo, H1 in 1068 games**. It ships as
+`nets/lemonate-1.nnue` (v3 header, hidden 512, 803,888 bytes); no code changes. The external A/B of 0143 is its
+second acceptance criterion.
+
 ## Lichess evaluation data (2026-12-15)
 
 Toby approved (2026-12-15) training partly on Stockfish-scored positions from the Lichess evaluation database
