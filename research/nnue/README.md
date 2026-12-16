@@ -525,6 +525,13 @@ Fixed val: **0.007696 | 0.073000** (net 10e 0.008111 | 0.073555). SPRT 0137 [0, 
 same net: +54.4) and 0136 (49.7M v2 alone against the 121M older: -65.5). It ships as `nets/lemonate-1.nnue`
 (v3 header, hidden 512, 803,888 bytes); no code changes.
 
+**net11b (2026-12-15).** `nets/net11b.json`: the same architecture and recipe on all the data banked that day: net 9's
+120.94M older positions plus 177.57M v2 positions (the E-core, P-core and node1/node3 runs, labelled by net 9 or net
+10e), 298.52M in all, 12 epochs (3.58B samples). Fixed val: **0.007557 | 0.072800** (net 11a2 0.007696 | 0.073000).
+SPRT 0139 [0, 10] against main with net 11a2: **+30.1 ± 17.8 Elo, H1 in 590 games**. It ships as `nets/lemonate-1.nnue`
+(v3 header, hidden 512, 803,888 bytes); no code changes. The Lichess evaluation database is not in this net; net 11c
+adds a 10% share of it as the next A/B.
+
 ## Lichess evaluation data (2026-12-15)
 
 Toby approved (2026-12-15) training partly on Stockfish-scored positions from the Lichess evaluation database
@@ -563,3 +570,12 @@ zstdcat lichess_db_eval.jsonl.zst | nice -n 19 target/release/import-lichess-eva
   shards); `tests/import_lichess_evals.rs` converts lines end to end and trains on them mixed with
   `tests/data/trainer-tiny`, in memory and with `--stream`; the trainer's
   `records_without_a_result_use_the_score_alone` checks the target and the validation losses.
+
+**The full database (2026-12-15).** `lichess_db_eval.jsonl.zst` as downloaded on 2026-12-15 (22,553,228,074 bytes,
+sha256 `55d6c50ce86a6a45bb65e1938763fbb0270bd9b099c46872f6522a521078233a`): 418,731,891 positions in, **256,612,072
+written** (61.3%), 64 shards of 4.01M each (8.2 GB). Dropped: 91.66M best move a capture or promotion, 35.64M in
+check, 32.78M mate scores, 1.98M boards already written, 64,480 with more than 32 pieces, 941 FENs the engine refuses.
+Buckets 0-7 (2-5 ... 30+ pieces): 2.1, 6.9, 9.6, 11.9, 14.6, 18.9, 21.2, 14.8%. On bawn in
+`~/data/lemonate-nnue/lichess-evals/` (`data/` with `manifest.txt` and `SHA256SUMS`, `SOURCE.txt`, the raw file in
+`raw/`). The conversion took about 55 minutes on one core; most of the wall time went to sharing the CPUs with datagen.
+A 10% share of a 200M-position mix is about 5 shards.
