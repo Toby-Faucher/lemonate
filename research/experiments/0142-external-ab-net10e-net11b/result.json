@@ -1,0 +1,36 @@
+{
+  "status": "accepted",
+  "baseline_commit": "a5489018cf02ad9b0a8369e60a14f6849cf78d23",
+  "candidate_commit": "e511b62cd217e0e73aa17645352dae2e9bba7df8",
+  "reason": "external A/B: net 11b is +43.2 +/- 26.0 Elo above net 10e against Stockfish 15.1 at UCI_Elo 2700 (1000 games each); the self-play SPRTs said about +88",
+  "sprt": {
+    "games": 2000,
+    "elo": 43.2,
+    "elo_err": 26.0,
+    "verdict": "not an SPRT: 1000 games each against one anchor"
+  },
+  "external_ab": {
+    "anchor": 2700,
+    "games_each": 1000,
+    "tc": "10+0.1",
+    "book": "UHO_Lichess_4852_v1",
+    "srand": 20261215,
+    "concurrency_each": 8,
+    "net10e": {
+      "commit": "a548901",
+      "wins": 223,
+      "losses": 489,
+      "draws": 288,
+      "elo": -94.7,
+      "error95": 18.6
+    },
+    "net11b": {
+      "commit": "e511b62",
+      "wins": 280,
+      "losses": 427,
+      "draws": 293,
+      "elo": -51.4,
+      "error95": 18.2
+    }
+  }
+}
