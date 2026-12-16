@@ -1,0 +1,47 @@
+{
+  "status": "accepted",
+  "baseline_commit": "43a04b7",
+  "candidate_commit": "733966a",
+  "reason": "external A/B (two runs of 1000 games each): net 11d is +12.1 +/- 17.9 Elo above net 11c against Stockfish 15.1 at UCI_Elo 2700 (+/- 15.4 by opening blocks): positive, interval includes zero; the self-play SPRT said +13.9",
+  "sprt": {
+    "games": 4000,
+    "elo": 12.1,
+    "elo_err": 17.9,
+    "verdict": "not an SPRT: 2000 games each against one anchor"
+  },
+  "external_ab": {
+    "anchor": 2700,
+    "games_each": 2000,
+    "runs": [
+      {
+        "seed": 20261216,
+        "difference": 8.7,
+        "error95": 25.4
+      },
+      {
+        "seed": 20261217,
+        "difference": 15.4,
+        "error95": 25.3
+      }
+    ],
+    "net11c": {
+      "wins": 606,
+      "losses": 791,
+      "draws": 603,
+      "elo": -32.2,
+      "error95": 12.8
+    },
+    "net11d": {
+      "wins": 626,
+      "losses": 742,
+      "draws": 632,
+      "elo": -20.2,
+      "error95": 12.6
+    },
+    "difference_by_opening_blocks": {
+      "elo": 12.1,
+      "error95": 15.4,
+      "openings": 1000
+    }
+  }
+}

@@ -147,6 +147,20 @@ class Recipes(unittest.TestCase):
         lines = p.stdout.splitlines()
         self.assertEqual(lines.count("--data"), len(c["data"]["dirs"]))
 
+    def test_net11d_adds_newer_v2_and_a_bigger_lichess_share(self):
+        d = load("net11d")
+        c = load("net11c")
+        keep = [x for x in c["data"]["dirs"] if x["path"] != "mixc-lichess"]
+        self.assertEqual(d["data"]["dirs"][:len(keep)], keep)
+        self.assertEqual(d["data"]["dirs"][-1]["path"], "mixd-lichess")
+        self.assertEqual(d["data"]["total_records"], 413129857)
+        self.assertEqual(sum(x["records"] for x in d["data"]["dirs"]), d["data"]["total_records"])
+        self.assertEqual(d["trainer"]["args"], ["--epochs", "10", "--arch", "v3"])
+        self.assertEqual(d["sprt"]["id"], "0144-net11d-all-data-lichess17")
+        p = run(os.path.join(HERE, "nets", "net11d.json"), "--args", "--out", "/o/n.nnue")
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        self.assertEqual(p.stdout.splitlines().count("--data"), len(d["data"]["dirs"]))
+
     def test_fixed_val_scores(self):
         want = {"net8": (0.008493, 0.074509), "net9": (0.008220, 0.074301)}
         for name, (val, val_result) in want.items():
