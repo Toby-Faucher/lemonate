@@ -536,8 +536,8 @@ adds a 10% share of it as the next A/B.
 (`import-lichess-evals`, #272: 32.08M positions, Stockfish scores only, result byte 3), 330.6M positions, 12 epochs.
 Fixed val: 0.007587 | 0.073247 (net 11b 0.007557 | 0.072800; the self-play labelled val file cannot reward score-only
 data). SPRT 0141 [0, 5] against main with net 11b: **+29.0 ± 12.9 Elo, H1 in 1068 games**. It ships as
-`nets/lemonate-1.nnue` (v3 header, hidden 512, 803,888 bytes); no code changes. The external A/B of 0143 is its
-second acceptance criterion.
+`nets/lemonate-1.nnue` (v3 header, hidden 512, 803,888 bytes); no code changes. The external A/B of 0143 (second acceptance criterion):
+net 11c is **+13.7 ± 25.5 Elo** above net 11b against Stockfish 2700, 1000 games each: positive, interval including zero.
 
 ## Lichess evaluation data (2026-12-15)
 
