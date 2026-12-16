@@ -525,6 +525,13 @@ Fixed val: **0.007696 | 0.073000** (net 10e 0.008111 | 0.073555). SPRT 0137 [0, 
 same net: +54.4) and 0136 (49.7M v2 alone against the 121M older: -65.5). It ships as `nets/lemonate-1.nnue`
 (v3 header, hidden 512, 803,888 bytes); no code changes.
 
+**net11b (2026-12-15).** `nets/net11b.json`: the same architecture and recipe on all the data banked that day: net 9's
+120.94M older positions plus 177.57M v2 positions (the E-core, P-core and node1/node3 runs, labelled by net 9 or net
+10e), 298.52M in all, 12 epochs (3.58B samples). Fixed val: **0.007557 | 0.072800** (net 11a2 0.007696 | 0.073000).
+SPRT 0139 [0, 10] against main with net 11a2: **+30.1 ± 17.8 Elo, H1 in 590 games**. It ships as `nets/lemonate-1.nnue`
+(v3 header, hidden 512, 803,888 bytes); no code changes. The Lichess evaluation database is not in this net; net 11c
+adds a 10% share of it as the next A/B.
+
 ## Lichess evaluation data (2026-12-15)
 
 Toby approved (2026-12-15) training partly on Stockfish-scored positions from the Lichess evaluation database

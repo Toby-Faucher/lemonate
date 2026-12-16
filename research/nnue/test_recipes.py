@@ -119,6 +119,20 @@ class Recipes(unittest.TestCase):
         self.assertEqual(lines.count("--data"), len(a["data"]["dirs"]))
         self.assertEqual(lines[-8:], ["--out", "/o/n.nnue", "--epochs", "16", "--arch", "v3", "--threads", "16"][-8:])
 
+    def test_net11b_is_net11a2_with_all_v2_data(self):
+        b = load("net11b")
+        old = load("net9")["data"]
+        self.assertEqual(b["data"]["dirs"][:len(old["dirs"])], old["dirs"])
+        self.assertEqual(b["data"]["total_records"], 120944067 + 177574552)
+        self.assertEqual(sum(d["records"] for d in b["data"]["dirs"]), b["data"]["total_records"])
+        self.assertEqual(b["trainer"]["args"], ["--epochs", "12", "--arch", "v3"])
+        self.assertEqual(b["sprt"]["id"], "0139-net11b-all-v2")
+        p = run(os.path.join(HERE, "nets", "net11b.json"), "--args", "--out", "/o/n.nnue")
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        lines = p.stdout.splitlines()
+        self.assertEqual(lines.count("--data"), len(b["data"]["dirs"]))
+        self.assertEqual(lines[-8:], ["--out", "/o/n.nnue", "--epochs", "12", "--arch", "v3", "--threads", "16"][-8:])
+
     def test_fixed_val_scores(self):
         want = {"net8": (0.008493, 0.074509), "net9": (0.008220, 0.074301)}
         for name, (val, val_result) in want.items():
