@@ -86,7 +86,8 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
                 .ok_or_else(|| format!("{name} needs a value\n{USAGE}"))
         };
         let num = |name: &str, s: String| -> Result<f64, String> {
-            s.parse::<f64>().map_err(|_| format!("{name}: '{s}' is not a number"))
+            s.parse::<f64>()
+                .map_err(|_| format!("{name}: '{s}' is not a number"))
         };
         match a {
             "--stockfish" => cfg.stockfish = val(a)?.into(),
@@ -106,11 +107,16 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
         }
         i += 1;
     }
-    if cfg.stockfish.as_os_str().is_empty() || cfg.out.as_os_str().is_empty() || cfg.inputs.is_empty() {
+    if cfg.stockfish.as_os_str().is_empty()
+        || cfg.out.as_os_str().is_empty()
+        || cfg.inputs.is_empty()
+    {
         return Err(USAGE.into());
     }
     if cfg.nodes == 0 || cfg.threads == 0 || !(cfg.rate > 0.0 && cfg.rate <= 1.0) {
-        return Err(format!("--nodes and --threads must be positive and --rate in (0, 1]\n{USAGE}"));
+        return Err(format!(
+            "--nodes and --threads must be positive and --rate in (0, 1]\n{USAGE}"
+        ));
     }
     Ok(cfg)
 }
@@ -133,7 +139,11 @@ fn fen_of(cb: &ChessBoard) -> String {
                         empty = 0;
                     }
                     let c = b"pnbrqk"[usize::from(pc & 7)] as char;
-                    out.push(if pc >> 3 == 0 { c.to_ascii_uppercase() } else { c });
+                    out.push(if pc >> 3 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    });
                 }
             }
         }
@@ -208,20 +218,30 @@ impl Sf {
         let stdin = child.stdin.take().unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
         let mut sf = Sf { child, stdin, out };
-        sf.send(&format!("uci\nsetoption name Threads value 1\nsetoption name Hash value {}\nisready", cfg.hash))?;
+        sf.send(&format!(
+            "uci\nsetoption name Threads value 1\nsetoption name Hash value {}\nisready",
+            cfg.hash
+        ))?;
         sf.wait_for("readyok")?;
         Ok(sf)
     }
 
     fn send(&mut self, s: &str) -> Result<(), String> {
-        writeln!(self.stdin, "{s}").and_then(|_| self.stdin.flush()).map_err(|e| format!("stockfish write: {e}"))
+        writeln!(self.stdin, "{s}")
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("stockfish write: {e}"))
     }
 
     fn wait_for(&mut self, prefix: &str) -> Result<(), String> {
         let mut line = String::new();
         loop {
             line.clear();
-            if self.out.read_line(&mut line).map_err(|e| format!("stockfish read: {e}"))? == 0 {
+            if self
+                .out
+                .read_line(&mut line)
+                .map_err(|e| format!("stockfish read: {e}"))?
+                == 0
+            {
                 return Err("stockfish exited".into());
             }
             if line.starts_with(prefix) {
@@ -237,7 +257,12 @@ impl Sf {
         let mut score = None;
         loop {
             line.clear();
-            if self.out.read_line(&mut line).map_err(|e| format!("stockfish read: {e}"))? == 0 {
+            if self
+                .out
+                .read_line(&mut line)
+                .map_err(|e| format!("stockfish read: {e}"))?
+                == 0
+            {
                 return Err("stockfish exited".into());
             }
             if let Some(rest) = line.strip_prefix("bestmove ") {
@@ -266,7 +291,9 @@ fn mix(mut z: u64) -> u64 {
 }
 
 fn name_hash(name: &str) -> u64 {
-    name.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3))
+    name.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3)
+    })
 }
 
 /// Whether position `idx` of file `name` is sampled at `rate`.
@@ -327,7 +354,11 @@ fn label(cfg: &Config, sf: &mut Sf, cb: &ChessBoard) -> Result<Result<ChessBoard
     }
     let max = f64::from(cfg.max_score);
     let s = (f64::from(cp) * cfg.cp_scale).round().clamp(-max, max) as i16;
-    Ok(Ok(ChessBoard { score: s, result: RESULT_NONE, ..*cb }))
+    Ok(Ok(ChessBoard {
+        score: s,
+        result: RESULT_NONE,
+        ..*cb
+    }))
 }
 
 fn input_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
@@ -375,7 +406,11 @@ fn process_file(cfg: &Config, sf: &mut Sf, path: &Path, counts: &Counts) -> Resu
         .and_then(|mut f| f.read_to_end(&mut data))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     if data.len() % RECORD_SIZE != 0 {
-        return Err(format!("{}: size {} is not a multiple of {RECORD_SIZE}", path.display(), data.len()));
+        return Err(format!(
+            "{}: size {} is not a multiple of {RECORD_SIZE}",
+            path.display(),
+            data.len()
+        ));
     }
     let mut w = BufWriter::new(File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?);
     for (idx, rec) in data.chunks_exact(RECORD_SIZE).enumerate() {
@@ -386,7 +421,8 @@ fn process_file(cfg: &Config, sf: &mut Sf, path: &Path, counts: &Counts) -> Resu
         let cb = ChessBoard::from_bytes(rec.try_into().unwrap());
         match label(cfg, sf, &cb)? {
             Ok(out) => {
-                w.write_all(&out.to_bytes()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                w.write_all(&out.to_bytes())
+                    .map_err(|e| format!("{}: {e}", tmp.display()))?;
                 counts.labelled.fetch_add(1, Ordering::Relaxed);
             }
             Err(skip) => {
@@ -432,8 +468,17 @@ fn run(cfg: &Config) -> Result<Counts, String> {
     if cfg.shuffle {
         files.sort_by_key(|p| mix(cfg.seed ^ name_hash(&p.to_string_lossy())));
     }
-    let todo: Vec<&PathBuf> = files.iter().filter(|p| !cfg.out.join(out_name(p)).exists()).collect();
-    eprintln!("{} input files, {} still to do, {} threads, {} nodes", files.len(), todo.len(), cfg.threads, cfg.nodes);
+    let todo: Vec<&PathBuf> = files
+        .iter()
+        .filter(|p| !cfg.out.join(out_name(p)).exists())
+        .collect();
+    eprintln!(
+        "{} input files, {} still to do, {} threads, {} nodes",
+        files.len(),
+        todo.len(),
+        cfg.threads,
+        cfg.nodes
+    );
     let counts = Counts::default();
     let next = AtomicUsize::new(0);
     let start = Instant::now();
@@ -466,10 +511,16 @@ fn run(cfg: &Config) -> Result<Counts, String> {
         }
         s.spawn(|| {
             let mut last = Instant::now();
-            while next.load(Ordering::Relaxed) < todo.len() + cfg.threads && failed.lock().unwrap().is_none() {
+            while next.load(Ordering::Relaxed) < todo.len() + cfg.threads
+                && failed.lock().unwrap().is_none()
+            {
                 std::thread::sleep(Duration::from_secs(1));
                 if last.elapsed() >= Duration::from_secs(30) {
-                    eprintln!("{} {}", fmt_elapsed(start.elapsed()), summary(&counts, start.elapsed().as_secs_f64()));
+                    eprintln!(
+                        "{} {}",
+                        fmt_elapsed(start.elapsed()),
+                        summary(&counts, start.elapsed().as_secs_f64())
+                    );
                     last = Instant::now();
                 }
                 if counts.files_done.load(Ordering::Relaxed) as usize >= todo.len() {
@@ -478,7 +529,11 @@ fn run(cfg: &Config) -> Result<Counts, String> {
             }
         });
     });
-    eprintln!("{} {}", fmt_elapsed(start.elapsed()), summary(&counts, start.elapsed().as_secs_f64()));
+    eprintln!(
+        "{} {}",
+        fmt_elapsed(start.elapsed()),
+        summary(&counts, start.elapsed().as_secs_f64())
+    );
     match failed.into_inner().unwrap() {
         Some(e) => Err(e),
         None => Ok(counts),
@@ -533,20 +588,36 @@ mod tests {
 
     #[test]
     fn info_scores_skip_bounds_and_read_mates() {
-        assert_eq!(parse_info_score("info depth 9 seldepth 12 score cp 34 nodes 5000 pv e2e4"), Some(Score::Cp(34)));
-        assert_eq!(parse_info_score("info depth 9 score cp -34 lowerbound nodes 1"), None);
-        assert_eq!(parse_info_score("info depth 9 score mate -3 nodes 1"), Some(Score::Mate(-3)));
-        assert_eq!(parse_info_score("info string NNUE evaluation using nn.nnue"), None);
+        assert_eq!(
+            parse_info_score("info depth 9 seldepth 12 score cp 34 nodes 5000 pv e2e4"),
+            Some(Score::Cp(34))
+        );
+        assert_eq!(
+            parse_info_score("info depth 9 score cp -34 lowerbound nodes 1"),
+            None
+        );
+        assert_eq!(
+            parse_info_score("info depth 9 score mate -3 nodes 1"),
+            Some(Score::Mate(-3))
+        );
+        assert_eq!(
+            parse_info_score("info string NNUE evaluation using nn.nnue"),
+            None
+        );
         assert_eq!(parse_info_score("bestmove e2e4"), None);
     }
 
     #[test]
     fn sampling_is_repeatable_and_near_the_rate() {
-        let n = (0..100_000).filter(|&i| sampled(7, "a.bin", i, 0.25)).count();
+        let n = (0..100_000)
+            .filter(|&i| sampled(7, "a.bin", i, 0.25))
+            .count();
         assert!((24_000..26_000).contains(&n), "{n}");
         assert_eq!(sampled(7, "a.bin", 5, 0.25), sampled(7, "a.bin", 5, 0.25));
         assert!(sampled(7, "a.bin", 5, 1.0));
-        let m = (0..100_000).filter(|&i| sampled(7, "b.bin", i, 0.25) == sampled(7, "a.bin", i, 0.25)).count();
+        let m = (0..100_000)
+            .filter(|&i| sampled(7, "b.bin", i, 0.25) == sampled(7, "a.bin", i, 0.25))
+            .count();
         assert!(m < 70_000, "files are not independent: {m}");
     }
 
@@ -563,7 +634,10 @@ mod tests {
     #[test]
     fn options_are_parsed_and_checked() {
         let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
-        let c = parse_from(&a("--stockfish sf --out o --nodes 2000 --threads 3 --rate 0.5 x y")).unwrap();
+        let c = parse_from(&a(
+            "--stockfish sf --out o --nodes 2000 --threads 3 --rate 0.5 x y",
+        ))
+        .unwrap();
         assert_eq!((c.nodes, c.threads, c.inputs.len()), (2000, 3, 2));
         assert!(parse_from(&a("--stockfish sf --out o")).is_err());
         assert!(parse_from(&a("--stockfish sf --out o --rate 0 x")).is_err());
@@ -574,7 +648,9 @@ mod tests {
     #[test]
     #[ignore]
     fn labels_a_file_with_stockfish() {
-        let Ok(sf) = std::env::var("STOCKFISH") else { return };
+        let Ok(sf) = std::env::var("STOCKFISH") else {
+            return;
+        };
         let dir = std::env::temp_dir().join(format!("relabel-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("in")).unwrap();
@@ -590,15 +666,24 @@ mod tests {
         }
         std::fs::write(dir.join("in/chunk-0.bin"), &bytes).unwrap();
         let cfg = parse_from(&[
-            "--stockfish".into(), sf, "--out".into(), dir.join("out").display().to_string(),
-            "--nodes".into(), "2000".into(), "--threads".into(), "1".into(),
+            "--stockfish".into(),
+            sf,
+            "--out".into(),
+            dir.join("out").display().to_string(),
+            "--nodes".into(),
+            "2000".into(),
+            "--threads".into(),
+            "1".into(),
             dir.join("in").display().to_string(),
         ])
         .unwrap();
         let counts = run(&cfg).unwrap();
         let out = std::fs::read(dir.join("out/in__chunk-0.bin")).unwrap();
         assert_eq!(out.len() % RECORD_SIZE, 0);
-        assert_eq!(out.len() / RECORD_SIZE as usize, counts.labelled.load(Ordering::Relaxed) as usize);
+        assert_eq!(
+            out.len() / RECORD_SIZE as usize,
+            counts.labelled.load(Ordering::Relaxed) as usize
+        );
         assert!(out.len() >= RECORD_SIZE, "nothing labelled");
         for rec in out.chunks_exact(RECORD_SIZE) {
             let cb = ChessBoard::from_bytes(rec.try_into().unwrap());
