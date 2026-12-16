@@ -543,6 +543,8 @@ net 11c is **+13.7 ± 25.5 Elo** above net 11b against Stockfish 2700, 1000 game
 net 11b's sets, 46.5M newer v2 positions labelled by net 11b, and 17 Lichess shards (68.2M, 16.5%), 10 epochs. Fixed val:
 0.007652 | 0.073524 (net 11c 0.007587 | 0.073247). SPRT 0144 [0, 5] against main with net 11c: **+13.9 ± 8.6 Elo, H1 in 2180
 games**. It ships as `nets/lemonate-1.nnue` (v3 header, hidden 512, 803,888 bytes); no code changes.
+The external A/B of 0145 (2000 games each against Stockfish 2700, two runs): net 11d is **+12.1 ± 17.9 Elo** above net 11c, positive,
+interval including zero.
 
 ## Lichess evaluation data (2026-12-15)
 
