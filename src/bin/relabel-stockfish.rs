@@ -413,12 +413,12 @@ fn process_file(cfg: &Config, sf: &mut Sf, path: &Path, counts: &Counts) -> Resu
         ));
     }
     let mut w = BufWriter::new(File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?);
-    for (idx, rec) in data.chunks_exact(RECORD_SIZE).enumerate() {
+    for (idx, rec) in data.as_chunks::<RECORD_SIZE>().0.iter().enumerate() {
         if !sampled(cfg.seed, &name, idx as u64, cfg.rate) {
             continue;
         }
         counts.read.fetch_add(1, Ordering::Relaxed);
-        let cb = ChessBoard::from_bytes(rec.try_into().unwrap());
+        let cb = ChessBoard::from_bytes(rec);
         match label(cfg, sf, &cb)? {
             Ok(out) => {
                 w.write_all(&out.to_bytes())
@@ -639,21 +639,46 @@ mod tests {
         ))
         .unwrap();
         assert_eq!((c.nodes, c.threads, c.inputs.len()), (2000, 3, 2));
-        assert!(parse_from(&a("--stockfish sf --out o")).is_err());
-        assert!(parse_from(&a("--stockfish sf --out o --rate 0 x")).is_err());
-        assert!(parse_from(&a("--stockfish sf --out o --bogus x")).is_err());
+        let e = parse_from(&a("--stockfish sf --out o")).unwrap_err();
+        assert!(e.starts_with("usage:"), "{e}");
+        let e = parse_from(&a("--stockfish sf --out o --rate 0 x")).unwrap_err();
+        assert!(e.contains("--rate in (0, 1]"), "{e}");
+        let e = parse_from(&a("--stockfish sf --out o --bogus x")).unwrap_err();
+        assert!(e.contains("unknown option --bogus"), "{e}");
     }
 
-    /// Needs a Stockfish: `STOCKFISH=/path cargo test --release --bin relabel-stockfish -- --ignored`
+    /// A shell script that speaks just enough UCI: a mate score for a position whose FEN starts with
+    /// `4k3`, otherwise `cp 17` (after a `cp 23 lowerbound` line that must be ignored) and the quiet
+    /// best move e1d1. It stands in for Stockfish, so the test runs everywhere; the real Stockfish was
+    /// checked by hand (PR text).
+    const FAKE_UCI: &str = r#"#!/bin/sh
+fen=
+while read -r line; do
+  case "$line" in
+    uci) echo "id name fake"; echo uciok;;
+    isready) echo readyok;;
+    "position fen "*) fen=${line#position fen };;
+    "go "*)
+      case "$fen" in
+        4k3*) echo "info depth 3 score mate 3 nodes 10"; echo "bestmove e1d1";;
+        *) echo "info depth 3 score cp 17 nodes 10 pv e1d1"
+           echo "info depth 4 score cp 23 lowerbound nodes 12"
+           echo "bestmove e1d1";;
+      esac;;
+    quit) exit 0;;
+  esac
+done
+"#;
+
     #[test]
-    #[ignore]
-    fn labels_a_file_with_stockfish() {
-        let Ok(sf) = std::env::var("STOCKFISH") else {
-            return;
-        };
+    fn labels_a_file_through_a_uci_engine() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("relabel-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("in")).unwrap();
+        let sf = dir.join("fake-uci.sh");
+        std::fs::write(&sf, FAKE_UCI).unwrap();
+        std::fs::set_permissions(&sf, std::fs::Permissions::from_mode(0o755)).unwrap();
         let fens = [
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
             "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 2 3",
@@ -667,33 +692,31 @@ mod tests {
         std::fs::write(dir.join("in/chunk-0.bin"), &bytes).unwrap();
         let cfg = parse_from(&[
             "--stockfish".into(),
-            sf,
+            sf.display().to_string(),
             "--out".into(),
             dir.join("out").display().to_string(),
-            "--nodes".into(),
-            "2000".into(),
             "--threads".into(),
             "1".into(),
             dir.join("in").display().to_string(),
         ])
         .unwrap();
         let counts = run(&cfg).unwrap();
+        assert_eq!(counts.read.load(Ordering::Relaxed), 3);
+        assert_eq!(counts.labelled.load(Ordering::Relaxed), 2);
+        assert_eq!(counts.mate.load(Ordering::Relaxed), 1);
         let out = std::fs::read(dir.join("out/in__chunk-0.bin")).unwrap();
-        assert_eq!(out.len() % RECORD_SIZE, 0);
-        assert_eq!(
-            out.len() / RECORD_SIZE as usize,
-            counts.labelled.load(Ordering::Relaxed) as usize
-        );
-        assert!(out.len() >= RECORD_SIZE, "nothing labelled");
-        for rec in out.chunks_exact(RECORD_SIZE) {
-            let cb = ChessBoard::from_bytes(rec.try_into().unwrap());
-            assert_eq!(cb.result, RESULT_NONE);
-            assert_ne!(cb.score, 12345);
+        let (recs, rest) = out.as_chunks::<RECORD_SIZE>();
+        assert!(rest.is_empty());
+        assert_eq!(recs.len(), 2);
+        for rec in recs {
+            let cb = ChessBoard::from_bytes(rec);
+            // round(17 * 0.94); the `lowerbound` line is not the score
+            assert_eq!((cb.score, cb.result), (16, RESULT_NONE));
             assert_eq!(cb.validate(), Ok(()));
         }
-        // the start position is about level; the K+P endgame is clearly better for the side to move
-        let first = ChessBoard::from_bytes(out[..RECORD_SIZE].try_into().unwrap());
-        assert!(first.score.abs() < 100, "{}", first.score);
+        // a second run finds the output and does nothing
+        let again = run(&cfg).unwrap();
+        assert_eq!(again.read.load(Ordering::Relaxed), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
