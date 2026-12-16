@@ -1,0 +1,47 @@
+{
+ "status": "inconclusive",
+ "baseline_commit": "43a04b7778539e1a7faa9e7ccd11cc84f50a206c",
+ "candidate_commit": "2bc09f29692744dfa24e064b18dc31ae25e80b73",
+ "reason": "external A/B (two runs of 1000 games each): the m19 net (19.4% Lichess) is -0.9 +/- 17.9 Elo against net 11c (9.7%) against Stockfish 15.1 at UCI_Elo 2700 (+/- 16.0 by opening blocks): no external gain; the self-play SPRT said +12.6",
+ "sprt": {
+  "games": 4000,
+  "elo": -0.9,
+  "elo_err": 17.9,
+  "verdict": "not an SPRT: 2000 games each against one anchor"
+ },
+ "external_ab": {
+  "anchor": 2700,
+  "games_each": 2000,
+  "runs": [
+   {
+    "seed": 20261216,
+    "difference": -1.4,
+    "error95": 25.5
+   },
+   {
+    "seed": 20261217,
+    "difference": -0.4,
+    "error95": 25.0
+   }
+  ],
+  "net11c": {
+   "wins": 609,
+   "losses": 776,
+   "draws": 615,
+   "elo": -29.1,
+   "error95": 12.7
+  },
+  "m19": {
+   "wins": 592,
+   "losses": 764,
+   "draws": 644,
+   "elo": -30.0,
+   "error95": 12.6
+  },
+  "difference_by_opening_blocks": {
+   "elo": -0.9,
+   "error95": 16.0,
+   "openings": 1000
+  }
+ }
+}

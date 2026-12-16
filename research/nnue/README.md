@@ -612,3 +612,14 @@ source, whole files so no game is split) for the rest. `net11c.json` with 16 sha
 the net 11c mix is the 9.70% one. Manifests with the sha256 of the kept file list are written next to the symlink
 directories (`mixm-m19`, `mixm-m29` on bawn).
 
+
+**Lichess share study (2026-12-16).** Three arms at a fixed total of about 330.6M training positions, the same recipe
+(v3, `HIDDEN` = 512, 12 epochs): net 11c 9.7% Lichess, m19 19.4%, m29 29.1% (older rows are what makes room). Self-play
+SPRTs [0, 5] on bawn against net 11c (experiments 0141, 0146, 0147): net 11c was +29.0 ± 12.9 over the no-Lichess net 11b;
+m19 +12.6 ± 8.1 and m29 +11.3 ± 7.5 over net 11c. The head-to-head m29 against m19 was cancelled at 42 games (no
+result); the two arms differ by about 1 Elo. Fixed 1M val file (self-play labelled): 0.007587, 0.007713, 0.007944 for
+9.7, 19.4, 29.1% (val_result 0.073247, 0.073696, 0.074344): it rises with the share, because that file cannot reward
+score-only data. External A/B of m19 against net 11c against Stockfish 2700, 2000 games each (experiment 0149): -0.9 ±
+17.9 Elo, so the doubling gave nothing measurable externally. Reading: more Lichess helps in self-play up to about 19%
+and is flat to 29%; the external check shows no gain from going from 9.7% to 19.4%. Net 11d's 16.5% sits inside the flat
+region.
