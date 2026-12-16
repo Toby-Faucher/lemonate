@@ -64,7 +64,10 @@ python3 bench/ext_ab.py MAIN_REV CANDIDATE_REV --anchor 2700 --games 1000 --conc
 
 It builds both (cached), plays both matches at once on `--cpus` (default 0-15, nothing else may run there; stop
 datagen first), prints each side's score and Elo against the anchor and the difference, and writes `ab.json`. The
-Stockfish clock overruns are forgiven by the gauntlet's time margin for both sides. Experiment 0142 is the first one:
+Stockfish clock overruns are forgiven by the gauntlet's time margin for both sides. The four games of an opening (two versions, two colours) are not independent, so the tool also prints the difference
+estimated by complete opening blocks (`block_difference`, from the PGNs; the per-game numbers stay the headline), and it
+refuses to score a failed or partial run. Use a fresh `--srand` for each new comparison and the same one for both arms.
+Experiment 0142 is the first one:
 net 10e against net 11b, +43.2 +/- 26.0 externally where the self-play SPRTs said about +88 together.
 
 ## Container prerequisites

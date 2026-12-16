@@ -586,3 +586,22 @@ Buckets 0-7 (2-5 ... 30+ pieces): 2.1, 6.9, 9.6, 11.9, 14.6, 18.9, 21.2, 14.8%. 
 `~/data/lemonate-nnue/lichess-evals/` (`data/` with `manifest.txt` and `SHA256SUMS`, `SOURCE.txt`, the raw file in
 `raw/`). The conversion took about 55 minutes on one core; most of the wall time went to sharing the CPUs with datagen.
 A 10% share of a 200M-position mix is about 5 shards.
+
+## Lichess multi-PV audit and matched mixes (2026-12-15)
+
+**Alternative-move labels.** `audit_lichess_multipv.py` reads the first N JSON lines of the Lichess evaluation database
+(`zstdcat raw/lichess_db_eval.jsonl.zst | head -n 100000 | python3 research/nnue/audit_lichess_multipv.py 100000`) and
+counts, before any legality, quietness or leakage filter: positions whose deepest evaluation has two or more lines
+(43,536 of 100,000), positions with an evaluation holding two distinct first moves with centipawn lines of at least two
+plies (64,296), of these with a gap of 20-150 cp between the first two (19,731), at depth 18 or more (18,190) and at
+depth 30 or more (5,575). The first 100,000 lines are not a random sample (the file's order is not shuffled), so the
+fractions are a feasibility check, not an estimate for the 418.7M positions. The full result is in
+`lichess-evals/audit-multipv-100k.json` on bawn.
+
+**Matched mixes.** `mix_manifest.py` builds a training mix with a chosen Lichess share at a fixed total number of rows:
+all the v2 rows of the recipe, the first N Lichess shards, and older chunk files (a seeded shuffle within each older
+source, whole files so no game is split) for the rest. `net11c.json` with 16 shards gives 330,644,393 rows with a
+19.40% Lichess share (88.9M older rows kept), with 24 shards 330,632,837 rows and 29.11% (56.8M older rows kept);
+the net 11c mix is the 9.70% one. Manifests with the sha256 of the kept file list are written next to the symlink
+directories (`mixm-m19`, `mixm-m29` on bawn).
+

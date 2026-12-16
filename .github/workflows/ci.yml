@@ -92,6 +92,7 @@ jobs:
           python3 bench/test_candidate.py
           python3 bench/test_ext_ab.py
           python3 research/nnue/test_recipes.py
+          python3 research/nnue/test_mix_manifest.py
       - name: Research scripts
         run: |
           cd research/scripts/tests
