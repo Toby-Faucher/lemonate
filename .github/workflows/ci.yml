@@ -90,6 +90,7 @@ jobs:
           python3 bench/test_spsa.py
           python3 bench/test_batch.py
           python3 bench/test_candidate.py
+          python3 bench/test_ext_ab.py
           python3 research/nnue/test_recipes.py
       - name: Research scripts
         run: |

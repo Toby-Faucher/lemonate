@@ -1,0 +1,75 @@
+diff --git a/src/search/params.rs b/src/search/params.rs
+index 218b00f..5591586 100644
+--- a/src/search/params.rs
++++ b/src/search/params.rs
+@@ -58,9 +58,9 @@ macro_rules! tunables {
+ 
+ tunables! {
+     /// LMR: constant term of the reduction, in hundredths of a ply.
+-    LMR_BASE = 11, -100, 150, 10.0;
++    LMR_BASE = 14, -100, 150, 10.0;
+     /// LMR: the reduction is `ln(depth) * ln(moves) / (LMR_DIVISOR / 100)`.
+-    LMR_DIVISOR = 163, 120, 400, 15.0;
++    LMR_DIVISOR = 160, 120, 400, 15.0;
+     /// LMR: shallowest depth at which late moves are reduced.
+     LMR_MIN_DEPTH = 2, 1, 6, 0.5;
+     /// LMR: a non-PV late move whose line has already left the first-choice move this many
+@@ -69,19 +69,19 @@ tunables! {
+     /// LMR: extra plies of reduction on a line at or past `DISC_LMR_THRESHOLD` discrepancies.
+     DISC_LMR_EXTRA = 1, 0, 3, 0.5;
+     /// LMR: a quiet move's combined history score worth one ply less reduction.
+-    HIST_LMR_DIV = 16384, 4096, 49152, 2000.0;
++    HIST_LMR_DIV = 16937, 4096, 49152, 2000.0;
+     /// Null move: base reduction (plus `depth / NULL_MOVE_DEPTH_DIV`).
+     NULL_MOVE_REDUCTION = 3, 1, 5, 0.5;
+     /// Null move: the reduction grows by one ply every this many plies of depth.
+     NULL_MOVE_DEPTH_DIV = 5, 3, 12, 0.6;
+     /// Reverse futility: margin per ply of depth.
+-    REVERSE_FUTILITY_MARGIN = 87, 40, 200, 8.0;
++    REVERSE_FUTILITY_MARGIN = 79, 40, 200, 8.0;
+     /// Reverse futility: margin removed when the static eval is improving.
+-    RFP_IMPROVING_MARGIN = 52, 0, 120, 6.0;
++    RFP_IMPROVING_MARGIN = 53, 0, 120, 6.0;
+     /// Reverse futility: deepest node where it applies.
+     REVERSE_FUTILITY_MAX_DEPTH = 6, 3, 10, 0.5;
+     /// Futility: margin per ply of depth.
+-    FUTILITY_MARGIN_BASE = 149, 50, 300, 10.0;
++    FUTILITY_MARGIN_BASE = 151, 50, 300, 10.0;
+     /// Futility: deepest node where quiet moves are pruned.
+     FUTILITY_MAX_DEPTH = 3, 1, 6, 0.5;
+     /// Late move pruning: quiet moves tried before the rest are skipped is `LMP_BASE + depth^2`.
+@@ -89,26 +89,26 @@ tunables! {
+     /// Late move pruning: deepest node where it applies.
+     LMP_MAX_DEPTH = 4, 2, 8, 0.5;
+     /// SEE pruning: a capture is skipped when its exchange value is below `-margin * depth`.
+-    SEE_PRUNE_MARGIN = 71, 30, 150, 6.0;
++    SEE_PRUNE_MARGIN = 70, 30, 150, 6.0;
+     /// Aspiration window: initial half-width in centipawns.
+-    ASPIRATION_WINDOW = 46, 10, 120, 4.0;
++    ASPIRATION_WINDOW = 45, 10, 120, 4.0;
+     /// ProbCut: how far above beta the reduced capture search must score to cut.
+-    PROBCUT_MARGIN = 211, 100, 350, 12.0;
++    PROBCUT_MARGIN = 217, 100, 350, 12.0;
+     /// Singular extensions: verification beta is `hash score - margin * depth / 16`.
+-    SINGULAR_BETA_MARGIN = 32, 8, 80, 3.0;
++    SINGULAR_BETA_MARGIN = 33, 8, 80, 3.0;
+     /// Singular extensions: extend twice when the alternatives fail this far below that beta.
+     DOUBLE_EXT_MARGIN = 20, 0, 60, 3.0;
+     /// History: bonus for the cutoff move is `mul * depth^2 / 32`.
+     HISTORY_BONUS_MUL = 29, 8, 96, 3.0;
+     /// History: penalty for quiets tried before the cutoff is `mul * depth^2 / 32`.
+-    HISTORY_MALUS_MUL = 31, 8, 96, 3.0;
++    HISTORY_MALUS_MUL = 33, 8, 96, 3.0;
+     /// Quiescence delta pruning: slack added to the captured piece's value.
+-    QS_DELTA_MARGIN = 230, 50, 400, 12.0;
++    QS_DELTA_MARGIN = 236, 50, 400, 12.0;
+     /// Material scaling of the static eval: constant term of the scale, out of 1024.
+-    MAT_SCALE_BASE = 700, 300, 1000, 40.0;
++    MAT_SCALE_BASE = 630, 300, 1000, 40.0;
+     /// Material scaling: the non-pawn material (both sides, N=B=300, R=500, Q=900) is divided
+     /// by this and added to the scale.
+-    MAT_SCALE_NPM_DIV = 32, 8, 128, 3.0;
++    MAT_SCALE_NPM_DIV = 33, 8, 128, 3.0;
+     /// Material scaling: added to the scale for every pawn on the board.
+     MAT_SCALE_PAWN = 8, 0, 32, 1.0;
+ }

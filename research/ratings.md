@@ -14,6 +14,7 @@ CCRL or FIDE; one 400-game gauntlet is good to about ±45, so only differences a
 | 2026-12-15 | 1ed0a6e (net 10d) | **2634 ± 45** | 2700 26-56-18, 2850 11-55-34 (200 games, not 400) | net 10d: 384-wide first layer (+36.1 in self-play), SIMD NNUE kernels (nps-neutral on native), PEXT slider lookups and i16 continuation history (-0.9% CPU per node) |
 | 2026-12-15 | 0ae0124 (net 10e) | **2593 ± 42** | 2100 87-6-7, 2400 47-30-23, 2700 24-42-34, 2850 24-57-19 | net 10e: 512-wide first layer (+10.4 in self-play) |
 | 2026-12-15 | 589763a (net 11a2) | **2606 ± 41** | 2100 91-4-5, 2400 44-29-27, 2700 20-49-31, 2850 28-45-27 | net 11a2: net 10e's architecture trained on 191M positions, 70M of them from the v2 datagen (+57.7 in self-play) |
+| 2026-12-15 | e511b62 (net 11b) | **2610 ± 41** | 2100 87-6-7, 2400 49-24-27, 2700 29-46-25, 2850 20-50-30 | net 11b: all banked data, older 121M + v2 178M positions (+30.1 in self-play) |
 
 2026-12-10: no game lost on time (360 adjudicated, 40 played out). +45 over the net 7 row and +54
 over the net 5 row, inside one error bar of each; the 2400 anchor moved most (24 to 34 wins). As
@@ -44,3 +45,9 @@ on bawn): net 10e (0ae0124) **2593 ± 42**, +78 over the net 10a row; net 11a2 (
 10e); against Stockfish the steps are smaller and, at this size, not resolvable, as for earlier rows. The net 10d row
 above has 200 games and two anchors, so it is not directly comparable. Against the 2850 anchor net 11a2 scores 28 wins,
 27 draws and 45 losses (41.5 of 100 points); the fit puts it about 244 points below that anchor.
+
+2026-12-15 (evening): net 11b (e511b62) **2610 ± 41**, +4 over net 11a2 and +17 over net 10e (error of those differences
+about ±59), on the same four anchors and 400 games. The self-play SPRTs of the three nets sum to about +88 over net 10e;
+the gauntlet cannot resolve steps of this size, so a dedicated external A/B was run (experiment 0142, 1000 games each
+against the 2700 anchor): net 11b is +43.2 ± 26.0 over net 10e against Stockfish. The same differences measured with
+STS (full suite, 100,000 nodes): 74.3%, 74.8%, 75.7%.

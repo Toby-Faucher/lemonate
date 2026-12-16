@@ -48,6 +48,25 @@ Python >= 3.11 (`tomllib`), `jq`, `git`, `bash` and `ssh`.
 After merging an accepted change the baseline moves with `main`. Each result keeps
 the commit it was measured against.
 
+## External A/B (acceptance of a net)
+
+A self-play SPRT answers "is the candidate stronger than main", and for a net trained on data the engine produced
+itself it can reward what helps only against that kind of play. So a net is accepted when **both** hold:
+
+1. its self-play SPRT [0, 10] (or the bounds of its experiment) ends in H1, and
+2. the external A/B is positive: main and the candidate each play 1000 games against ONE Stockfish 15.1 at
+   `UCI_Elo` 2700, the same book and opening seed, 10+0.1, concurrently on the same machine (equal load), and the
+   candidate's score is above main's (the difference is about +/-26 Elo, 95%).
+
+```bash
+python3 bench/ext_ab.py MAIN_REV CANDIDATE_REV --anchor 2700 --games 1000 --concurrency 8 --out ext-ab
+```
+
+It builds both (cached), plays both matches at once on `--cpus` (default 0-15, nothing else may run there; stop
+datagen first), prints each side's score and Elo against the anchor and the difference, and writes `ab.json`. The
+Stockfish clock overruns are forgiven by the gauntlet's time margin for both sides. Experiment 0142 is the first one:
+net 10e against net 11b, +43.2 +/- 26.0 externally where the self-play SPRTs said about +88 together.
+
 ## Container prerequisites
 
 `config.toml` `[remote]` points at an SSH alias (default `chess-test`) for the
