@@ -623,3 +623,19 @@ score-only data. External A/B of m19 against net 11c against Stockfish 2700, 200
 17.9 Elo, so the doubling gave nothing measurable externally. Reading: more Lichess helps in self-play up to about 19%
 and is flat to 29%; the external check shows no gain from going from 9.7% to 19.4%. Net 11d's 16.5% sits inside the flat
 region.
+
+## Stockfish relabelling of our own positions (2026-12-16)
+
+`relabel-stockfish` (src/bin/relabel-stockfish.rs) rescores positions lemonate searched with Stockfish 15.1 at a fixed node
+count and writes them as score-only records (result byte 3, like the Lichess import): the labels come from an engine that
+is not lemonate, on exactly the positions lemonate plays. The 32-byte record is side-to-move relative and carries no
+castling rights, en passant square or move counters, so Stockfish gets the board as White to move with none of them.
+Dropped, as in the Lichess import: side to move in check, dead drawn material, Stockfish's best move a capture or
+promotion, mate scores. Score = round(cp x 0.94), clamped to +-4000. Input chunk files are sampled at `--rate` with a
+seeded hash and visited in a seeded random order (`--shuffle`), so a run that is stopped early is a uniform sample; each
+input file becomes `PARENT__NAME.bin` in the output directory (written as `.tmp`, renamed), so a run resumes.
+
+Measured 2026-12-16 at 5000 nodes, four E-core threads at nice 19 with the P-cores training: 404 labelled positions/s
+(about 100 per thread); 96% of the sampled positions survive (tactical 4.3%, mate 0.1%, none in check). On 10,163 sampled
+positions Stockfish's score correlates 0.95 with the score lemonate's own net-11b-labelled data holds (standard
+deviation 239 against 416 after the 0.94 factor).
