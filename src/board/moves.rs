@@ -24,8 +24,12 @@ pub enum MoveType {
 struct LegalityContext {
     /// Every move must be tested by making it: the side to move is in check or has no king.
     test_all: bool,
-    /// Own pieces pinned to the king (empty when `test_all`).
+    /// Own pieces pinned to the king (empty without a king).
     pinned: Bitboard,
+    /// The king's square (meaningless without a king, where `test_all` is set).
+    king_sq: Square,
+    /// The enemy pieces giving check, found once here and reused by the evasion generator.
+    checkers: Bitboard,
 }
 
 impl Move {
@@ -63,6 +67,15 @@ fn capture_square_of(mv: &Move) -> Option<Square> {
     } else {
         mv.to
     })
+}
+
+/// True if `to` lies on the line (rank, file or diagonal) through `a` and `b`.
+#[inline]
+fn on_line_through(a: Square, b: Square, to: Square) -> bool {
+    let (ax, ay) = (i32::from(a.file()), i32::from(a.rank()));
+    let (bx, by) = (i32::from(b.file()), i32::from(b.rank()));
+    let (tx, ty) = (i32::from(to.file()), i32::from(to.rank()));
+    (bx - ax) * (ty - ay) == (by - ay) * (tx - ax)
 }
 
 impl Board {
@@ -105,7 +118,7 @@ impl Board {
     /// are generated, see [`Board::generate_evasions_into`].
     pub fn generate_legal_moves_into(&mut self, buf: &mut Vec<Move>) {
         let ctx = self.legality_context();
-        if ctx.test_all && self.generate_evasions_into(buf) {
+        if ctx.test_all && self.generate_evasions_into(buf, ctx) {
             return;
         }
         self.generate_pseudo_legal_moves_into(buf);
@@ -201,16 +214,10 @@ impl Board {
     /// two checkers only the king can move. With one, any other piece must capture the checker
     /// or block its ray (the `targets`), and a pinned piece never can; the king moves to
     /// squares the enemy does not attack once it has left its own.
-    fn generate_evasions_into(&mut self, buf: &mut Vec<Move>) -> bool {
+    fn generate_evasions_into(&mut self, buf: &mut Vec<Move>, ctx: LegalityContext) -> bool {
         let color = self.side_to_move;
         let enemy_color = color.opposite();
-        let Some(king_sq) = self.piece_bitboards[color as usize][PieceType::King as usize]
-            .into_iter()
-            .next()
-        else {
-            return false;
-        };
-        let checkers = self.checkers_of(king_sq, enemy_color);
+        let (king_sq, checkers) = (ctx.king_sq, ctx.checkers);
         if checkers.is_empty() {
             return false;
         }
@@ -259,7 +266,7 @@ impl Board {
                         && checkers.is_set(Square::from_coords(ep.file(), captured_rank))
             });
 
-            let movable = !self.pinned_pieces(king_sq);
+            let movable = !ctx.pinned;
             let by_type = self.piece_bitboards[color as usize];
             for square in by_type[PieceType::Pawn as usize] & movable {
                 self.generate_pawn_moves_in::<true>(
@@ -335,7 +342,8 @@ impl Board {
             | (ATTACK_TABLE.rook_attacks(square, self.all_pieces) & straight)
     }
 
-    /// What the legality filter needs to know about the position, computed once per node.
+    /// What the legality filter needs to know about the position, computed once per node: the
+    /// checkers and the pinned pieces, which the evasion generator and every move test share.
     fn legality_context(&self) -> LegalityContext {
         let color = self.side_to_move;
         let enemy = color.opposite();
@@ -344,56 +352,53 @@ impl Board {
             return LegalityContext {
                 test_all: true,
                 pinned: Bitboard::EMPTY,
+                king_sq: Square::from_index(0),
+                checkers: Bitboard::EMPTY,
             };
         };
-        if self.is_square_attacked(king_sq, enemy) {
-            return LegalityContext {
-                test_all: true,
-                pinned: Bitboard::EMPTY,
-            };
-        }
-
-        let pinned = self.pinned_pieces(king_sq);
+        let checkers = self.checkers_of(king_sq, enemy);
+        // An enemy king next to ours (an impossible position, but a FEN can say it) also
+        // attacks the square, though it is not a checker the evasion generator can name.
+        let king_touches = !(ATTACK_TABLE.king_attacks(king_sq)
+            & self.piece_bitboards[enemy as usize][PieceType::King as usize])
+            .is_empty();
 
         LegalityContext {
-            test_all: false,
-            pinned,
+            test_all: !checkers.is_empty() || king_touches,
+            pinned: self.pinned_pieces(king_sq),
+            king_sq,
+            checkers,
         }
     }
 
     /// The side to move's pieces that are pinned to its king on `king_sq`.
+    ///
+    /// By ray: the own pieces first on a ray from the king are the candidates; with them taken
+    /// off the board, an enemy slider of that kind on the ray pins the candidate it sees from
+    /// the other side (nothing else lies between), so one more lookup per slider finds it.
     fn pinned_pieces(&self, king_sq: Square) -> Bitboard {
         let color = self.side_to_move;
-        let enemy = color.opposite();
-        // A piece is pinned when it is the only piece between the king and an enemy slider
-        // that attacks along that line.
-        let e = enemy as usize;
-        let rooks_queens = self.piece_bitboards[e][PieceType::Rook as usize]
-            | self.piece_bitboards[e][PieceType::Queen as usize];
-        let bishops_queens = self.piece_bitboards[e][PieceType::Bishop as usize]
-            | self.piece_bitboards[e][PieceType::Queen as usize];
+        let e = color.opposite() as usize;
         let own = self.color_bitboard[color as usize];
-        let king_bit = Bitboard(1u64 << king_sq.index());
+        let queens = self.piece_bitboards[e][PieceType::Queen as usize];
+        let occupancy = self.all_pieces;
 
         let mut pinned = Bitboard::EMPTY;
-        let straight = ATTACK_TABLE.rook_attacks(king_sq, Bitboard::EMPTY) & rooks_queens;
-        for sniper in straight {
-            let sniper_bit = Bitboard(1u64 << sniper.index());
-            let between = ATTACK_TABLE.rook_attacks(king_sq, sniper_bit)
-                & ATTACK_TABLE.rook_attacks(sniper, king_bit);
-            let blockers = between & self.all_pieces;
-            if blockers.count_pieces() == 1 {
-                pinned |= blockers & own;
+        let rooks_queens = self.piece_bitboards[e][PieceType::Rook as usize] | queens;
+        if !(ATTACK_TABLE.rook_attacks(king_sq, Bitboard::EMPTY) & rooks_queens).is_empty() {
+            let blockers = ATTACK_TABLE.rook_attacks(king_sq, occupancy) & own;
+            let snipers = ATTACK_TABLE.rook_attacks(king_sq, occupancy ^ blockers) & rooks_queens;
+            for sniper in snipers {
+                pinned |= ATTACK_TABLE.rook_attacks(sniper, occupancy) & blockers;
             }
         }
-        let diagonal = ATTACK_TABLE.bishop_attacks(king_sq, Bitboard::EMPTY) & bishops_queens;
-        for sniper in diagonal {
-            let sniper_bit = Bitboard(1u64 << sniper.index());
-            let between = ATTACK_TABLE.bishop_attacks(king_sq, sniper_bit)
-                & ATTACK_TABLE.bishop_attacks(sniper, king_bit);
-            let blockers = between & self.all_pieces;
-            if blockers.count_pieces() == 1 {
-                pinned |= blockers & own;
+        let bishops_queens = self.piece_bitboards[e][PieceType::Bishop as usize] | queens;
+        if !(ATTACK_TABLE.bishop_attacks(king_sq, Bitboard::EMPTY) & bishops_queens).is_empty() {
+            let blockers = ATTACK_TABLE.bishop_attacks(king_sq, occupancy) & own;
+            let snipers =
+                ATTACK_TABLE.bishop_attacks(king_sq, occupancy ^ blockers) & bishops_queens;
+            for sniper in snipers {
+                pinned |= ATTACK_TABLE.bishop_attacks(sniper, occupancy) & blockers;
             }
         }
 
@@ -403,18 +408,19 @@ impl Board {
     /// Legality of a pseudo-legal move given the per-position `ctx`.
     ///
     /// With the king not in check, a move by a piece that is neither the king nor pinned cannot
-    /// expose it, so it needs no test. King moves, en passant (which removes two pawns from a
-    /// rank at once) and pinned pieces are made and checked; so is every move when in check.
+    /// expose it, so it needs no test. A pinned piece (one slider's ray lies between it and the
+    /// king) is legal exactly when it stays on the line through the king and itself, which also
+    /// covers capturing the pinner: no make needed. King moves and en passant (which removes
+    /// two pawns from a rank at once) are made and checked; so is every move when in check.
     #[inline]
     fn is_legal_with(&mut self, mv: Move, ctx: LegalityContext) -> bool {
         if ctx.test_all
             || mv.piece.piece_type == PieceType::King
             || mv.move_type == MoveType::EnPassant
-            || ctx.pinned.is_set(mv.from)
         {
             return self.is_legal_move_fast(mv);
         }
-        true
+        !ctx.pinned.is_set(mv.from) || on_line_through(ctx.king_sq, mv.from, mv.to)
     }
 
     /// True if `mv` is exactly one of the moves [`Board::generate_legal_moves_into`] would
