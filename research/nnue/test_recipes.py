@@ -178,6 +178,23 @@ class Recipes(unittest.TestCase):
         self.assertEqual((p.returncode, p.stderr), (0, ""))
         self.assertEqual(p.stdout.splitlines().count("--data"), len(n["data"]["dirs"]))
 
+    def test_net13_is_net12_with_more_relabelled_positions(self):
+        n = load("net13")
+        m = load("net12")
+        dirs = {d["path"]: d for d in n["data"]["dirs"]}
+        self.assertEqual(n["data"]["dirs"][-1]["path"], "mixr13-relabel")
+        self.assertEqual(dirs["mixr13-relabel"]["records"], 79917509)
+        self.assertGreater(dirs["mixr13-relabel"]["records"], m["data"]["dirs"][-1]["records"])
+        self.assertEqual(dirs["mixe-lichess"]["records"], 72167778)
+        self.assertEqual(n["data"]["total_records"], 468630325)
+        self.assertEqual(sum(x["records"] for x in n["data"]["dirs"]), n["data"]["total_records"])
+        self.assertEqual(sum(1 for p in dirs if p.startswith("mixr13-v2/")), 14)
+        self.assertEqual(n["trainer"]["args"], ["--epochs", "10", "--arch", "v3"])
+        self.assertEqual(n["sprt"]["id"], "0153-net13-more-relabelled")
+        p = run(os.path.join(HERE, "nets", "net13.json"), "--args", "--out", "/o/n.nnue")
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        self.assertEqual(p.stdout.splitlines().count("--data"), len(n["data"]["dirs"]))
+
     def test_fixed_val_scores(self):
         want = {"net8": (0.008493, 0.074509), "net9": (0.008220, 0.074301)}
         for name, (val, val_result) in want.items():
