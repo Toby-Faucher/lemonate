@@ -687,3 +687,30 @@ against Stockfish 2700 (experiment 0154): +15.1 ± 17.9 (2000 games each, two se
 labels) it scores 0.008005 | 0.075177 (net 12 0.007786 | 0.074425). The relabelled share went from 10.8% to 17.1%; the
 gain per 10M positions fell from about +5 (net 12: +25.0 for 50.7M) to about +5.6 (net 13: +16.3 for 29.2M more), so the pool
 is not saturated; `relabel-stockfish --rate-from` (#303) extends it by a disjoint band.
+
+**Growing net 13 from 512 to 640 hidden neurons (2026-12-17, the trainer's `--grow`).** A wider net that starts as an
+exact copy of net 13's function (Net2Net, Chen, Goodfellow and Shlens 2015, arXiv:1511.05641), so a short continuation
+measures what 128 more neurons learn apart from the speed they cost. The width is still one constant per build:
+`--features hidden-640` makes `HIDDEN` 640 for engine and trainer alike (640 = 5 x 128 passes the kernels' 16-lane x
+8-register tile; the shipped 512 net loads zero-padded). `nnue-trainer --init net13.f32 --grow` reads the file's width,
+copies its 512 neurons and adds 128 clones of every fourth column: the same quantised input weights and bias (the
+floats jittered inside the quantisation cell), and each of the column's 16 output weights split between column and
+clone in whole steps of 1/64 that sum to the old integer (shares drawn from [1/4, 3/4], so Adam does not train the pair
+in lockstep; a plain halving does, `grown_clones_train_apart`). The loader's guards are unchanged by construction: the
+accumulator range is the column's, and a half-row's sum of |w| (the i32 bound of the fused output) stays the same because
+the two parts share the whole's sign. `--init FILE --epochs 0` writes the starting net without training.
+
+Checked on net 13 (bawn room, 2026-12-17): `--init net13.f32 --epochs 0` at 512 writes back the shipped net byte for byte;
+the grown net (1,004,848 bytes) evaluates 10,578 positions (`bench/sts/sts.epd` and `bench/suite.epd` plus 6-ply random
+walks, `examples/nnue_compare.rs`) **bit-identically** to net 13 (eval hash `2499fc575303c059` in the 512 and the 640
+build), and `bench 12` gives **990,366 nodes** for net 13 at 512, net 13 padded at 640 and the grown net at 640. A 2-epoch
+smoke run on `tests/data/trainer-tiny` trains, loads and searches (836,865 nodes). Not yet trained for real or played.
+
+Night run (one width per binary; the H512 control arm is the same command with the 512 trainer and no `--grow`):
+
+```text
+cargo build --release --features hidden-640 --bin nnue-trainer   # on trainer/grow-width, then copy to
+                                                                 # $D/bin/nnue-trainer-h640-<sha>
+taskset -c 0-15 nice -n 5 $D/bin/nnue-trainer-h640-<sha> <net13's 23 --data dirs, bin/net13.sh> \
+    --init $D/nets/net13.f32 --grow --arch v3 --epochs 4 --lr 0.0003 --threads 16 --out $D/nets/net14w.nnue
+```

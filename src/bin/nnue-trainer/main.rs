@@ -31,6 +31,11 @@
 //!   each perspective's board mirrored so its king is on files a-d, and N king buckets (1, 2 or
 //!   4, by that king's rank; default 1) of 768 inputs each. The net is written as a v3 file.
 //!   `--arch v2` (the default) is the plain 768 inputs.
+//! - `--init FILE.f32 --grow`: start from a narrower net (any hidden width below this build's
+//!   `H`, read from the file's size) widened so the quantised net computes exactly the same
+//!   function, see [`grow`]. Build with `--features hidden-640` for `H` = 640.
+//! - `--init FILE.f32 --epochs 0`: write the starting net (`--out` and its `.f32`) without
+//!   training; `--data` is then not needed. With `--grow` this is the grown, untrained net.
 //! - `--lr-schedule cosine|linear`: decay the learning rate smoothly, every batch, from `--lr` to
 //!   0 over the whole run (by the share of the training samples seen), instead of the default
 //!   `step` schedule (x0.3 at 50%, 75% and 90% of the epochs).
@@ -76,6 +81,8 @@ struct Config {
     init: Option<PathBuf>,
     /// `init` is a one-bucket net: copy its output layer into every bucket.
     replicate_output: bool,
+    /// `init` is a narrower net: widen it to `H` keeping its function, see [`grow`].
+    grow: bool,
     /// Export the mean of the weights after each of the last `avg_last` epochs (0: off, export
     /// the final weights).
     avg_last: usize,
@@ -137,6 +144,7 @@ impl Default for Config {
             stats: false,
             init: None,
             replicate_output: false,
+            grow: false,
             avg_last: 0,
             init_sparse: false,
             loss_power: 2.0,
@@ -154,7 +162,7 @@ impl Default for Config {
 
 const USAGE: &str = "usage: nnue-trainer --data DIR [--data DIR ...] --out FILE [--epochs 40] \
 [--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N] \
-[--init FILE.f32 [--replicate-output]] [--avg-last N] [--init-sparse] [--loss-power 2.0] \
+[--init FILE.f32 [--replicate-output | --grow]] [--avg-last N] [--init-sparse] [--loss-power 2.0] \
 [--val FILE.bin] [--dedupe] [--sam-rho 0] [--arch v2|v3] [--king-buckets 1|2|4] \
 [--lr-schedule step|cosine|linear] \
 [--stream [--shuffle-buffer 50000000] [--stream-chunk 65536]]
@@ -180,6 +188,10 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             }
             "--replicate-output" => {
                 cfg.replicate_output = true;
+                continue;
+            }
+            "--grow" => {
+                cfg.grow = true;
                 continue;
             }
             "--init-sparse" => {
@@ -237,7 +249,9 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
-    if cfg.data.is_empty() {
+    // `--epochs 0 --init FILE` only writes the starting net: it reads no data.
+    let export_only = !cfg.stats && cfg.epochs == 0 && cfg.init.is_some();
+    if cfg.data.is_empty() && !export_only {
         return Err("--data is required".into());
     }
     cfg.arch = match (arch_name.as_str(), king_buckets) {
@@ -261,8 +275,8 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
         return Err("--limit must be at least 1".into());
     }
     if !cfg.stats {
-        if cfg.epochs == 0 {
-            return Err("--epochs must be at least 1".into());
+        if cfg.epochs == 0 && cfg.init.is_none() {
+            return Err("--epochs must be at least 1 (0 only with --init)".into());
         }
         if !(cfg.lr.is_finite() && cfg.lr > 0.0) {
             return Err(format!("--lr {} must be a finite number above 0", cfg.lr));
@@ -288,6 +302,15 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
     }
     if cfg.replicate_output && cfg.init.is_none() {
         return Err("--replicate-output needs --init".into());
+    }
+    if cfg.grow && cfg.init.is_none() {
+        return Err("--grow needs --init (the narrower net's .f32)".into());
+    }
+    if cfg.grow && cfg.replicate_output {
+        return Err("--grow and --replicate-output cannot be combined".into());
+    }
+    if export_only && cfg.stream {
+        return Err("--epochs 0 writes the starting net and reads no data; drop --stream".into());
     }
     if cfg.avg_last > cfg.epochs {
         return Err(format!(
@@ -850,13 +873,7 @@ fn load_init_for(
     replicate: bool,
 ) -> Result<Vec<f32>, String> {
     let params = Layout::new(arch).params;
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (words, rest) = bytes.as_chunks::<4>();
-    if !rest.is_empty() {
-        return Err(format!("{}: not a whole number of f32", path.display()));
-    }
-    let mut w: Vec<f32> = words.iter().map(|b| f32::from_le_bytes(*b)).collect();
-    check_finite(&w).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut w = read_f32(path)?;
     match (w.len(), replicate) {
         (n, false) if n == params => Ok(w),
         (V1_PARAMS, true) if arch == InputArch::Plain => {
@@ -881,6 +898,111 @@ fn load_init_for(
             path.display()
         )),
     }
+}
+
+/// The floats of a `.f32` file (all finite).
+fn read_f32(path: &std::path::Path) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (words, rest) = bytes.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err(format!("{}: not a whole number of f32", path.display()));
+    }
+    let w: Vec<f32> = words.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    check_finite(&w).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(w)
+}
+
+/// `--init FILE --grow`: the `.f32` of a net with inputs `arch` and fewer hidden neurons than
+/// `H` (its width follows from its size), widened by [`grow`]. Returns the weights and the
+/// file's width.
+fn load_grow_for(
+    arch: InputArch,
+    path: &std::path::Path,
+    rng: &mut Rng,
+) -> Result<(Vec<f32>, usize), String> {
+    let w = read_f32(path)?;
+    // inputs * h + h + BUCKETS * 2h + BUCKETS weights.
+    let per_neuron = arch.inputs() + 1 + 2 * BUCKETS;
+    let n = w.len();
+    if n <= BUCKETS || !(n - BUCKETS).is_multiple_of(per_neuron) {
+        return Err(format!(
+            "{}: {n} weights is no {BUCKETS}-bucket net with {} inputs at any hidden width",
+            path.display(),
+            arch.inputs()
+        ));
+    }
+    let h = (n - BUCKETS) / per_neuron;
+    if h >= H {
+        return Err(format!(
+            "{}: hidden {h}; --grow needs a net narrower than this build's {H} \
+             (build with --features hidden-640 for 640)",
+            path.display()
+        ));
+    }
+    Ok((grow(arch, &w, h, rng), h))
+}
+
+/// The weights of a net of hidden width `h < H` (inputs `arch`, the `.f32` order) at width `H`,
+/// with neurons `h..H` zero: the same function exactly, in floats and quantised.
+fn pad(arch: InputArch, src: &[f32], h: usize) -> Vec<f32> {
+    let l = Layout::new(arch);
+    let inputs = arch.inputs();
+    let (src_ow, src_ob) = (inputs * h + h, inputs * h + h + BUCKETS * 2 * h);
+    assert!(h <= H && src.len() == src_ob + BUCKETS);
+    let mut p = vec![0f32; l.params];
+    for f in 0..=inputs {
+        // Row `inputs` is the feature bias.
+        p[f * H..][..h].copy_from_slice(&src[f * h..][..h]);
+    }
+    for half in 0..2 * BUCKETS {
+        p[l.ow + half * H..][..h].copy_from_slice(&src[src_ow + half * h..][..h]);
+    }
+    p[l.ob..].copy_from_slice(&src[src_ob..]);
+    p
+}
+
+/// `--grow`: net `src` of hidden width `h < H` widened to `H` so that the quantised net
+/// computes exactly the same integer function (Net2Net, Chen, Goodfellow and Shlens 2015,
+/// arXiv:1511.05641). Each new neuron `k` in `h..H` clones column `j`, spread evenly over
+/// `0..h`: the same input weights and bias, so the same accumulator in the engine; each of
+/// `j`'s 16 output weights (8 buckets x 2 halves) is split between `j` and `k` in whole
+/// quantisation steps that sum to `j`'s old quantised weight, so `j` and `k` together add what
+/// `j` did alone. Their halves and the loader's row bound are unchanged too (the parts share
+/// the sign of the whole).
+///
+/// Two clones of one column would otherwise train as one: Adam's step is the same for
+/// gradients that differ by a constant factor. So the shares are drawn per weight from
+/// [1/4, 3/4] (no fixed ratio between the two columns' gradients), and the clone's input
+/// weights and bias are moved by a random amount inside their quantisation cell (the same
+/// integer, a different float).
+fn grow(arch: InputArch, src: &[f32], h: usize, rng: &mut Rng) -> Vec<f32> {
+    assert!(0 < h && h < H, "grow from {h} to {H}");
+    let l = Layout::new(arch);
+    let mut p = pad(arch, src, h);
+    let qb = QB as f32;
+    for k in h..H {
+        let j = (k - h) * h / (H - h);
+        for f in 0..=arch.inputs() {
+            p[f * H + k] = jitter(p[f * H + j], QA as f32, rng);
+        }
+        for half in 0..2 * BUCKETS {
+            let o = l.ow + half * H;
+            let q = (p[o + j] * qb).round();
+            let moved = (q * (0.25 + 0.5 * rng.uniform())).round();
+            // Whole multiples of 1/64: exact in f32, so they quantise back to these integers.
+            p[o + j] = (q - moved) / qb;
+            p[o + k] = moved / qb;
+        }
+    }
+    p
+}
+
+/// `x` moved by up to 0.4 of a quantisation step `1/scale` without changing its quantised
+/// value `round(x * scale)` (nor leaving the weight clip).
+fn jitter(x: f32, scale: f32, rng: &mut Rng) -> f32 {
+    let q = (x * scale).round();
+    let y = ((q + 0.8 * (rng.uniform() - 0.5)) / scale).clamp(-CLIP, CLIP);
+    if (y * scale).round() == q { y } else { x }
 }
 
 fn screlu(x: f32) -> f32 {
@@ -1564,6 +1686,22 @@ fn print_bucket_stats(counts: &[u64; BUCKETS]) {
 /// The weights a run starts from: the `--init` file or a random net (exits on a bad file).
 fn starting_weights(cfg: &Config, rng: &mut Rng) -> Vec<f32> {
     match &cfg.init {
+        Some(path) if cfg.grow => {
+            // Its own generator: the data order stays that of a plain `--init` run.
+            let mut grow_rng =
+                Rng((cfg.seed ^ 0x6772_6f77).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let (p, h) = load_grow_for(cfg.arch, path, &mut grow_rng).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2);
+            });
+            eprintln!(
+                "grew {} from hidden {h} to {H}: {} neurons cloned from evenly spaced columns, \
+                 output weights split (same quantised function)",
+                path.display(),
+                H - h
+            );
+            p
+        }
         Some(path) => load_init_for(cfg.arch, path, cfg.replicate_output).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(2);
@@ -1608,6 +1746,17 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if cfg.epochs == 0 {
+        // `--init FILE --epochs 0`: write the starting net (grown with `--grow`) and stop.
+        let mut rng = Rng(cfg.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let p = starting_weights(&cfg, &mut rng);
+        save(&cfg, &p, "");
+        eprintln!(
+            "wrote the starting net to {} (and its .f32), hidden {H}, no training",
+            cfg.out.display()
+        );
+        return;
+    }
     if cfg.stream {
         return stream_main(&cfg);
     }
@@ -2617,6 +2766,218 @@ mod tests {
         }
     }
 
+    /// A random net of hidden width `h` with inputs `arch`, sized like a trained one: output
+    /// weights up to about 80 quantisation steps, feature biases and output biases not zero.
+    fn random_narrow(arch: InputArch, h: usize, seed: u64) -> Vec<f32> {
+        let mut rng = Rng(seed);
+        let full = init_for(arch, &mut rng, true);
+        let l = Layout::new(arch);
+        let inputs = arch.inputs();
+        let mut w = Vec::new();
+        for f in 0..inputs {
+            w.extend_from_slice(&full[f * H..][..h]);
+        }
+        w.extend((0..h).map(|_| (rng.uniform() - 0.3) * 0.3));
+        for _ in 0..2 * BUCKETS {
+            w.extend((0..h).map(|_| (rng.uniform() * 2.0 - 1.0) * 1.25));
+        }
+        w.extend((0..BUCKETS).map(|b| 0.05 * b as f32 - 0.2));
+        assert_eq!(w.len(), inputs * h + h + BUCKETS * 2 * h + BUCKETS);
+        assert_eq!(full.len(), l.params);
+        w
+    }
+
+    /// Boards for comparing nets: a few FENs and the positions along random legal walks from them.
+    fn walk_boards() -> Vec<Board> {
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R b KQkq - 0 1",
+            "r3k2r/pp2p1pp/8/8/8/8/PPP2PP1/RN1QK1NR b - - 0 1",
+            "4k3/8/8/8/8/8/PP6/3RK1NR w - - 0 1",
+            "8/2k5/8/3P4/8/8/5K2/8 w - - 0 1",
+        ];
+        let mut rng = Rng(99);
+        let mut out = Vec::new();
+        for fen in fens {
+            for _ in 0..8 {
+                let mut board = Board::from_fen(fen).unwrap();
+                for _ in 0..24 {
+                    out.push(board.clone());
+                    let mut moves = Vec::new();
+                    board.generate_legal_moves_into(&mut moves);
+                    if moves.is_empty() {
+                        break;
+                    }
+                    let mv = moves[(rng.next() % moves.len() as u64) as usize];
+                    board.do_move(mv);
+                }
+            }
+        }
+        out
+    }
+
+    /// `--grow`: the quantised grown net evaluates every board exactly as the narrow one (read
+    /// by the engine zero-padded), for both input sets, while its floats differ (the clones can
+    /// learn apart). This build grows from `H - 128` (384 to 512, or 512 to 640 with
+    /// `hidden-640`).
+    #[test]
+    fn grow_keeps_the_quantised_function() {
+        let h = H - 128;
+        let boards = walk_boards();
+        assert!(boards.len() > 500, "{}", boards.len());
+        for arch in [InputArch::Plain, InputArch::Mirrored { king_buckets: 1 }] {
+            let src = random_narrow(arch, h, 5);
+            let padded = pad(arch, &src, h);
+            let grown = grow(arch, &src, h, &mut Rng(11));
+            let (a, b) = (
+                quantise_for(arch, &padded).unwrap(),
+                quantise_for(arch, &grown).unwrap(),
+            );
+            assert_ne!(a, b, "the clones should hold weights");
+            let (na, nb) = (
+                lemonate::nnue::Network::from_bytes(&a).unwrap(),
+                lemonate::nnue::Network::from_bytes(&b).unwrap(),
+            );
+            let evals: Vec<i32> = boards.iter().map(|x| na.evaluate(x)).collect();
+            assert!(evals.iter().filter(|&&e| e != 0).count() > boards.len() / 2);
+            for (board, &e) in boards.iter().zip(&evals) {
+                assert_eq!(nb.evaluate(board), e, "{arch:?}");
+            }
+            // Each new neuron holds a share of its column's output weights, the two shares
+            // sum to the column's old quantised weight, and its input weights differ from the
+            // column's in float but not quantised.
+            let l = Layout::new(arch);
+            let q = |x: f32| (x * QB as f32).round();
+            let src_ow = arch.inputs() * h + h;
+            let g = &grown;
+            for k in h..H {
+                let j = (k - h) * h / (H - h);
+                let ws = |n: usize| (0..2 * BUCKETS).map(move |r| g[l.ow + r * H + n]);
+                assert!(ws(k).any(|w| w != 0.0), "neuron {k}");
+                for (r, (wj, wk)) in ws(j).zip(ws(k)).enumerate() {
+                    assert_eq!(
+                        q(wj) + q(wk),
+                        q(src[src_ow + r * h + j]),
+                        "neuron {k} row {r}"
+                    );
+                }
+                let col = |n: usize| (0..=arch.inputs()).map(move |f| g[f * H + n]);
+                assert!(col(j).zip(col(k)).any(|(x, y)| x != y), "neuron {k}");
+                assert!(
+                    col(j)
+                        .zip(col(k))
+                        .all(|(x, y)| (x * QA as f32).round() == (y * QA as f32).round())
+                );
+            }
+        }
+    }
+
+    /// `--grow` reads the width from the file and refuses a net that is not narrower.
+    #[test]
+    fn grow_reads_the_width_from_the_file() {
+        let arch = InputArch::Mirrored { king_buckets: 1 };
+        let src = random_narrow(arch, 256, 3);
+        let path = write_f32("grow-256.f32", &src);
+        let (p, h) = load_grow_for(arch, &path, &mut Rng(1)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((h, p.len()), (256, Layout::new(arch).params));
+        let same = write_f32("grow-same.f32", &pad(arch, &src, 256));
+        let e = load_grow_for(arch, &same, &mut Rng(1)).unwrap_err();
+        std::fs::remove_file(&same).unwrap();
+        assert!(
+            e.contains(&format!("hidden {H}; --grow needs a net narrower")),
+            "{e}"
+        );
+        let odd = write_f32("grow-odd.f32", &src[1..]);
+        let e = load_grow_for(arch, &odd, &mut Rng(1)).unwrap_err();
+        std::fs::remove_file(&odd).unwrap();
+        assert!(e.contains("is no 8-bucket net"), "{e}");
+    }
+
+    /// Training from a grown net moves a clone and its column apart: they are two neurons, not
+    /// one split in two. The control, a plain copy with the output weights halved, trains in
+    /// lockstep (Adam gives both the same steps), which is what the random shares and the jitter
+    /// in [`grow`] prevent.
+    #[test]
+    fn grown_clones_train_apart() {
+        let h = H - 128;
+        let src = random_narrow(InputArch::Plain, h, 8);
+        let grown = grow(InputArch::Plain, &src, h, &mut Rng(4));
+        let mut halved = pad(InputArch::Plain, &src, h);
+        for k in h..H {
+            let j = (k - h) * h / (H - h);
+            for f in 0..=INPUTS {
+                halved[f * H + k] = halved[f * H + j];
+            }
+            for r in 0..2 * BUCKETS {
+                halved[OW + r * H + j] *= 0.5;
+                halved[OW + r * H + k] = halved[OW + r * H + j];
+            }
+        }
+        let data = tiny_data();
+        let (val, train) = data.split_at(8);
+        // How far apart the input weights of each clone `k` and its column `j` moved, against
+        // how far any input weight of the old neurons moved, after training from `start`.
+        let apart = |start: &[f32]| {
+            let last = run_training(
+                &tiny_config(3, 0),
+                train,
+                val,
+                start.to_vec(),
+                &mut Rng(77),
+                |_| {},
+            );
+            let moved = |f: usize, n: usize| last[f * H + n] - start[f * H + n];
+            let mut diff = 0f32;
+            for k in h..H {
+                let j = (k - h) * h / (H - h);
+                for f in 0..INPUTS {
+                    diff = diff.max((moved(f, j) - moved(f, k)).abs());
+                }
+            }
+            let size = (0..INPUTS)
+                .flat_map(|f| (0..h).map(move |j| (f, j)))
+                .map(|(f, j)| moved(f, j).abs())
+                .fold(0f32, f32::max);
+            (diff, size)
+        };
+        let (diff, size) = apart(&halved);
+        assert!(
+            size > 0.0 && diff == 0.0,
+            "control: diff {diff}, size {size}"
+        );
+        let (diff, size) = apart(&grown);
+        assert!(
+            size > 0.0 && diff > 0.01 * size,
+            "grown: diff {diff}, size {size}"
+        );
+    }
+
+    #[test]
+    fn grow_and_export_flags() {
+        let cfg = parse(&["--init", "a.f32", "--grow"]).unwrap();
+        assert!(cfg.grow);
+        let mut args = vec!["--out", "o", "--init", "a.f32", "--epochs", "0"];
+        let cfg = parse_from(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        assert_eq!((cfg.epochs, cfg.data.len()), (0, 0));
+        args.push("--stream");
+        assert!(
+            parse_from(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .unwrap_err()
+                .contains("drop --stream")
+        );
+        assert!(
+            parse(&["--grow"])
+                .unwrap_err()
+                .contains("--grow needs --init")
+        );
+        assert!(
+            parse(&["--init", "a.f32", "--grow", "--replicate-output"])
+                .unwrap_err()
+                .contains("cannot be combined")
+        );
+    }
+
     #[test]
     fn init_loads_bucketed_weights_as_they_are() {
         let w: Vec<f32> = (0..PARAMS).map(|i| (i % 89) as f32 * 0.01).collect();
@@ -3071,7 +3432,10 @@ mod tests {
     #[test]
     fn numeric_flags_are_range_checked() {
         for (flags, want) in [
-            (&["--epochs", "0"][..], "--epochs must be at least 1"),
+            (
+                &["--epochs", "0"][..],
+                "--epochs must be at least 1 (0 only with --init)",
+            ),
             (&["--threads", "0"], "--threads must be 1 to"),
             (&["--threads", "100000"], "--threads must be 1 to"),
             (&["--batch", "0"], "--batch must be at least 1"),

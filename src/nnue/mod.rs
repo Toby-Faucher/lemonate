@@ -26,8 +26,14 @@ use std::sync::LazyLock;
 pub const INPUTS: usize = 768;
 /// Most king buckets a v3 net may have; the king bucket counts a v3 net may have are 1, 2 and 4.
 pub const MAX_KING_BUCKETS: usize = 4;
-/// Hidden neurons per side.
+/// Hidden neurons per side: 512, or 640 with the `hidden-640` feature. The SIMD kernels need a
+/// multiple of 128 (16 AVX2 lanes x 8-register tiles), the trainer's of 64.
+#[cfg(not(feature = "hidden-640"))]
 pub const HIDDEN: usize = 512;
+/// Hidden neurons per side: 512, or 640 with the `hidden-640` feature. The SIMD kernels need a
+/// multiple of 128 (16 AVX2 lanes x 8-register tiles), the trainer's of 64.
+#[cfg(feature = "hidden-640")]
+pub const HIDDEN: usize = 640;
 /// Output layers; the one used for a position depends on its piece count, see [`bucket`].
 pub const BUCKETS: usize = 8;
 /// Quantisation of the feature weights and accumulators: 1.0 is stored as QA.
@@ -1804,7 +1810,12 @@ mod tests {
     #[test]
     fn shipped_net_loads_and_every_row_is_valid() {
         let (header, payload) = NetHeader::parse(NET_BYTES).unwrap();
-        assert_eq!(usize::from(header.hidden), HIDDEN);
+        if cfg!(feature = "hidden-640") {
+            // The wide build for growing nets reads the shipped 512 net zero-padded.
+            assert!(usize::from(header.hidden) <= HIDDEN);
+        } else {
+            assert_eq!(usize::from(header.hidden), HIDDEN);
+        }
         if header.version == VERSION {
             assert_eq!(header, NetHeader::current());
             assert_eq!(NET_BYTES.len(), HEADER_SIZE + payload.len());
