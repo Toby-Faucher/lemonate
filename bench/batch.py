@@ -166,8 +166,9 @@ def job_name(name, work=""):
 
 
 def remote_cmd(cand, base, book, rounds, elo0, elo1, alpha, beta, model, tc):
-    """fastchess arguments for the batch host (no PGN: the host's disk is shared; `{threads}` is filled in by
-    batch-pool). Same openings handling, adjudication and bounds as sprt.fastchess_cmd."""
+    """fastchess arguments for the batch host (`{threads}` is filled in by batch-pool). Same openings handling,
+    adjudication and bounds as sprt.fastchess_cmd. The games go to games.pgn in the job directory (a few MB per
+    match); `sync` copies it back when the job ends, so `record` can write pairs.txt."""
     return [
         "fastchess-static",
         "-engine", "name=new", f"cmd={REMOTE_HOME}/bin/{cand}", "-engine", "name=old", f"cmd={REMOTE_HOME}/bin/{base}",
@@ -176,7 +177,7 @@ def remote_cmd(cand, base, book, rounds, elo0, elo1, alpha, beta, model, tc):
         "-openings", f"file={book}", "format=epd", "order=random",
         "-resign", "movecount=3", "score=400", "-draw", "movenumber=40", "movecount=8", "score=10",
         "-sprt", f"elo0={elo0}", f"elo1={elo1}", f"alpha={alpha}", f"beta={beta}", f"model={model}",
-        "-report", "penta=true", "-ratinginterval", "10",
+        "-report", "penta=true", "-ratinginterval", "10", "-pgnout", "file=games.pgn",
     ]
 
 
@@ -224,6 +225,21 @@ def parse_state(text):
     return "gone", None, None, log
 
 
+def fetch_pgn(meta):
+    """Copy the finished job's games.pgn to the match directory (once). A match started before the games were
+    written to the job directory has none: nothing to copy, and `record` writes no pairs.txt. Best effort."""
+    d = Path(meta["dir"])
+    if (d / "games.pgn").exists():
+        return
+    tmp = d / "games.pgn.tmp"
+    r = run("scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"batch@{ADDR}:jobs/{meta['job']}/games.pgn", str(tmp),
+            timeout=TIMEOUT * 4)
+    if r.returncode == 0 and tmp.exists():
+        tmp.replace(d / "games.pgn")
+    else:
+        tmp.unlink(missing_ok=True)
+
+
 def sync(meta):
     """Mirror the remote job into the match's local directory so sprt.py's status/record read it like a
     local match: `started` (written at start), `log`, and `finished` (rc=...) once the job has ended.
@@ -242,4 +258,6 @@ def sync(meta):
         return "gone"
     if state == "done" and not (d / "finished").exists():
         (d / "finished").write_text(f"finished={ts or int(time.time())} rc={rc}\n")
+    if state == "done":
+        fetch_pgn(meta)
     return state
