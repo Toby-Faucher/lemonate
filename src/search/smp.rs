@@ -369,52 +369,93 @@ mod tests {
 
     #[test]
     fn test_four_threads_returns_promptly_after_worker_zero() {
-        // Early stop: with a fixed depth cap, worker 0 finishing must wake
-        // the helpers instead of letting each run the cap to completion
-        // under contention. Timing here is only a gross-regression guard
-        // (generous multiples of the same-run single-threaded baseline);
-        // the deterministic mechanism itself is pinned by the
-        // time_manager smp-stop test.
-        let (single_nodes, single_ms, parallel_nodes, parallel_ms, par_depth, legal) =
-            on_search_stack(move || {
-                let board = Board::starting_position();
-                let started = std::time::Instant::now();
-                let mut direct = SearchEngine::new();
-                let single = direct.search(&board, SearchLimits::depth(14));
-                let single_ms = started.elapsed().as_millis();
+        // End to end with a fixed depth cap: four workers finish, the answer is a legal move at
+        // the cap, and no worker runs away. Nothing here reads a clock: how many nodes the
+        // helpers search depends on how the machine schedules the four threads (on a busy one
+        // worker 0 can wait for a core while the helpers run), so a tight bound on the node
+        // total, or on the wall time, only measures the load. Each worker is capped at the same
+        // depth, so the bound is a multiple of the thread count: it fails for a helper that
+        // ignores the cap, not for a late worker 0. That helpers actually stop when worker 0
+        // finishes is pinned deterministically by the two `helper_*` tests below.
+        let (single_nodes, parallel_nodes, par_depth, legal) = on_search_stack(move || {
+            let board = Board::starting_position();
+            let mut direct = SearchEngine::new();
+            let single = direct.search(&board, SearchLimits::depth(14));
 
-                let started = std::time::Instant::now();
-                let shared = Arc::new(SharedTT::new(1));
-                let (_, par) = parallel_search(
-                    &board,
-                    SearchLimits::depth(14),
-                    4,
-                    &shared,
-                    SearchEngine::new(),
-                );
-                let parallel_ms = started.elapsed().as_millis();
-                let legal = par
-                    .best_move
-                    .is_some_and(|mv| board.generate_legal_moves().contains(&mv));
-                (
-                    single.stats.total_nodes(),
-                    single_ms,
-                    par.stats.total_nodes(),
-                    parallel_ms,
-                    par.depth,
-                    legal,
-                )
-            });
+            let shared = Arc::new(SharedTT::new(1));
+            let (_, par) = parallel_search(
+                &board,
+                SearchLimits::depth(14),
+                4,
+                &shared,
+                SearchEngine::new(),
+            );
+            let legal = par
+                .best_move
+                .is_some_and(|mv| board.generate_legal_moves().contains(&mv));
+            (
+                single.stats.total_nodes(),
+                par.stats.total_nodes(),
+                par.depth,
+                legal,
+            )
+        });
 
         assert_eq!(par_depth, 14);
         assert!(legal, "best move must be legal");
+        // The shared table makes a helper cheaper or dearer than a lone search by a small factor
+        // (0.95x to 2.8x the single-threaded nodes were measured for all four workers together);
+        // three times the per-worker cost for each of the four is far outside that.
+        let workers = 4;
         assert!(
-            parallel_nodes <= 5 * single_nodes,
+            parallel_nodes <= workers * 3 * single_nodes,
             "parallel total {parallel_nodes} wildly above single-threaded {single_nodes}"
         );
+    }
+
+    #[test]
+    fn helper_started_after_the_early_stop_flag_searches_no_node() {
+        // Worker 0 raises the flag when it returns; a helper that only now starts an iteration
+        // must see it at once and answer with a legal move without searching.
+        let (nodes, legal) = on_search_stack(move || {
+            let board = Board::starting_position();
+            let flag = Arc::new(AtomicBool::new(true));
+            let limits = SearchLimits::depth(14).with_smp_stop_signal(flag);
+            let mut helper = SearchEngine::with_hash_size(1);
+            let result = helper.search_worker(&board, limits, 2);
+            let legal = result
+                .best_move
+                .is_some_and(|mv| board.generate_legal_moves().contains(&mv));
+            (result.stats.total_nodes(), legal)
+        });
+
+        assert_eq!(nodes, 0, "a stopped helper searched {nodes} nodes");
+        assert!(legal, "a stopped helper still answers with a legal move");
+    }
+
+    #[test]
+    fn helper_cuts_its_first_iteration_short_when_the_early_stop_flag_is_up() {
+        // Depth 1 is the one iteration that always starts. With the flag up it must end after
+        // the first root move instead of going through all twenty, and nothing deeper starts.
+        let (stopped, full) = on_search_stack(move || {
+            let board = Board::starting_position();
+            let flag = Arc::new(AtomicBool::new(true));
+            let limits = SearchLimits::depth(14).with_smp_stop_signal(flag);
+            let mut helper = SearchEngine::with_hash_size(1);
+            let stopped = helper.search_worker(&board, limits, 1);
+
+            let mut lone = SearchEngine::with_hash_size(1);
+            let full = lone.search_worker(&board, SearchLimits::depth(1), 1);
+            (stopped, full)
+        });
+
+        assert_eq!(stopped.depth, 1, "no iteration after the first may start");
+        assert!(stopped.best_move.is_some());
         assert!(
-            parallel_ms <= 4 * single_ms + 2_000,
-            "parallel search took {parallel_ms} ms vs single-threaded {single_ms} ms"
+            stopped.stats.total_nodes() * 5 < full.stats.total_nodes(),
+            "stopped after {} nodes, a whole depth-1 search takes {}",
+            stopped.stats.total_nodes(),
+            full.stats.total_nodes()
         );
     }
 

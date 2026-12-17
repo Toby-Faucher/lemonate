@@ -2167,10 +2167,46 @@ mod tests {
         assert!(result.stats.nodes > 0);
     }
 
+    /// CPU time the calling thread has used so far. Unlike the wall clock it does not run while
+    /// the thread is waiting for a core, so on a busy machine it still measures only what the
+    /// search itself did.
+    #[cfg(target_os = "linux")]
+    fn thread_cpu_time() -> std::time::Duration {
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+        #[repr(C)]
+        struct Timespec {
+            secs: std::ffi::c_long,
+            nanos: std::ffi::c_long,
+        }
+        unsafe extern "C" {
+            fn clock_gettime(clock: i32, out: *mut Timespec) -> i32;
+        }
+        let mut now = Timespec { secs: 0, nanos: 0 };
+        // SAFETY: `now` is a live, writable `struct timespec` of the C layout.
+        let status = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        assert_eq!(status, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+        std::time::Duration::new(now.secs as u64, now.nanos as u32)
+    }
+
+    /// No per-thread CPU clock in std: elsewhere this is the wall clock, which is exact on an
+    /// idle machine and can only over-report on a busy one.
+    #[cfg(not(target_os = "linux"))]
+    fn thread_cpu_time() -> std::time::Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+
     #[test]
     fn a_five_millisecond_movetime_search_stops_within_a_small_overrun() {
         // The clock is read every so many nodes, not on every node: a tiny budget must still
         // end the search on time (the clock is read on every check once it is nearly spent).
+        //
+        // That is a statement about the work the search does, so it is measured as the CPU time
+        // the searching thread used. On a loaded machine the thread can wait for a core for
+        // longer than the whole budget; the wall time then says nothing about the engine (a 5 ms
+        // search was measured at 115 ms), while the CPU time still shows whether the search kept
+        // going after its deadline. A search that did not watch the clock would use the CPU for
+        // its whole depth, many times this bound.
         let fens = [
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
@@ -2180,17 +2216,17 @@ mod tests {
         // Warm up lazily built tables, so their one-time cost is not counted.
         engine.search(&Board::starting_position(), SearchLimits::depth(1));
         let budget = std::time::Duration::from_millis(5);
-        let overrun = std::time::Duration::from_millis(50);
+        let overrun = std::time::Duration::from_millis(25);
         for fen in fens {
             let board = Board::from_fen(fen).unwrap();
             engine.new_game();
-            let started = std::time::Instant::now();
+            let before = thread_cpu_time();
             let result = engine.search(&board, SearchLimits::movetime(5));
-            let took = started.elapsed();
+            let used = thread_cpu_time() - before;
             assert!(result.best_move.is_some(), "{fen}");
             assert!(
-                took < budget + overrun,
-                "{fen}: a 5 ms search took {took:?}"
+                used < budget + overrun,
+                "{fen}: a 5 ms search used {used:?} of CPU"
             );
         }
     }
