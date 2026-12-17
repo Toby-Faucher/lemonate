@@ -1,7 +1,7 @@
 //! Rescores lemonate's own training positions with Stockfish, as score-only records.
 //!
 //! ```text
-//! relabel-stockfish --stockfish PATH --out DIR [--nodes 5000 | --depth N] [--threads 4] [--rate 1.0] [--seed 1]
+//! relabel-stockfish --stockfish PATH --out DIR [--nodes 5000 | --depth N] [--threads 4] [--rate 1.0] [--rate-from 0] [--seed 1]
 //!     [--cp-scale 0.94] [--max-score 4000] [--hash 16] [--keep-tactical] [--shuffle] [--limit N]
 //!     [--keep-result] [--orig-out DIR] INPUT...
 //! ```
@@ -25,7 +25,9 @@
 //! score; the remaining scores are `round(cp * cp_scale)` clamped to +-`max_score`.
 //!
 //! `--rate` keeps a position with that probability, decided by a hash of (`--seed`, file name,
-//! position index), so a run is repeatable and files are independent. An input file is skipped
+//! position index), so a run is repeatable and files are independent; `--rate-from F` keeps only the positions whose hash
+//! is also above F, so a run at `--rate 0.7 --rate-from 0.35` adds exactly the positions an earlier `--rate 0.35` run
+//! lacks (the samples nest). An input file is skipped
 //! when its output already exists, and outputs are written as `.tmp` and renamed, so an
 //! interrupted run resumes. `--threads` Stockfish processes run side by side (one search thread
 //! each); a progress line every 30 s gives positions per second.
@@ -44,7 +46,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: relabel-stockfish --stockfish PATH --out DIR [--nodes 5000] [--threads 4] \
-[--rate 1.0] [--seed 1] [--cp-scale 0.94] [--max-score 4000] [--hash 16] [--keep-tactical] [--shuffle] [--limit N] \
+[--rate 1.0] [--rate-from 0] [--seed 1] [--cp-scale 0.94] [--max-score 4000] [--hash 16] [--keep-tactical] [--shuffle] [--limit N] \
 [--depth N] [--keep-result] [--orig-out DIR] INPUT...";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +56,8 @@ struct Config {
     nodes: u64,
     threads: usize,
     rate: f64,
+    /// Positions below this fraction of the hash were labelled by an earlier run at `--rate` equal to it: skip them.
+    rate_from: f64,
     seed: u64,
     cp_scale: f64,
     max_score: i16,
@@ -79,6 +83,7 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
         nodes: 5000,
         threads: 4,
         rate: 1.0,
+        rate_from: 0.0,
         seed: 1,
         cp_scale: 0.94,
         max_score: 4000,
@@ -114,6 +119,7 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             }
             "--threads" => cfg.threads = num(a, val(a)?)? as usize,
             "--rate" => cfg.rate = num(a, val(a)?)?,
+            "--rate-from" => cfg.rate_from = num(a, val(a)?)?,
             "--seed" => cfg.seed = num(a, val(a)?)? as u64,
             "--cp-scale" => cfg.cp_scale = num(a, val(a)?)?,
             "--max-score" => cfg.max_score = num(a, val(a)?)? as i16,
@@ -138,9 +144,10 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
     if (cfg.nodes == 0 && cfg.depth == 0)
         || cfg.threads == 0
         || !(cfg.rate > 0.0 && cfg.rate <= 1.0)
+        || !(cfg.rate_from >= 0.0 && cfg.rate_from < cfg.rate)
     {
         return Err(format!(
-            "--nodes and --threads must be positive and --rate in (0, 1]\n{USAGE}"
+            "--nodes and --threads must be positive, --rate in (0, 1] and --rate-from in [0, --rate)\n{USAGE}"
         ));
     }
     if nodes_given && cfg.depth > 0 {
@@ -337,13 +344,14 @@ fn name_hash(name: &str) -> u64 {
     })
 }
 
-/// Whether position `idx` of file `name` is sampled at `rate`.
-fn sampled(seed: u64, name: &str, idx: u64, rate: f64) -> bool {
-    if rate >= 1.0 {
-        return true;
-    }
+/// Whether position `idx` of file `name` is in the band `[from, rate)` of the seeded hash: a run at `--rate 0.7 --rate-from
+/// 0.35` labels exactly the positions a run at `--rate 0.7` would add to one at `--rate 0.35`, so samples nest and
+/// extending one never labels a position twice.
+fn sampled_between(seed: u64, name: &str, idx: u64, from: f64, rate: f64) -> bool {
     let h = mix(seed ^ mix(name_hash(name)) ^ idx.wrapping_mul(0xD6E8_FEB8_6659_FD93));
-    ((h >> 11) as f64) < rate * (1u64 << 53) as f64
+    let u = (h >> 11) as f64;
+    let full = (1u64 << 53) as f64;
+    u >= from * full && (rate >= 1.0 || u < rate * full)
 }
 
 #[derive(Default)]
@@ -470,7 +478,7 @@ fn process_file(cfg: &Config, sf: &mut Sf, path: &Path, counts: &Counts) -> Resu
     };
     let mut orig = orig;
     for (idx, rec) in data.as_chunks::<RECORD_SIZE>().0.iter().enumerate() {
-        if !sampled(cfg.seed, &name, idx as u64, cfg.rate) {
+        if !sampled_between(cfg.seed, &name, idx as u64, cfg.rate_from, cfg.rate) {
             continue;
         }
         counts.read.fetch_add(1, Ordering::Relaxed);
@@ -680,15 +688,42 @@ mod tests {
     #[test]
     fn sampling_is_repeatable_and_near_the_rate() {
         let n = (0..100_000)
-            .filter(|&i| sampled(7, "a.bin", i, 0.25))
+            .filter(|&i| sampled_between(7, "a.bin", i, 0.0, 0.25))
             .count();
         assert!((24_000..26_000).contains(&n), "{n}");
-        assert_eq!(sampled(7, "a.bin", 5, 0.25), sampled(7, "a.bin", 5, 0.25));
-        assert!(sampled(7, "a.bin", 5, 1.0));
+        assert_eq!(
+            sampled_between(7, "a.bin", 5, 0.0, 0.25),
+            sampled_between(7, "a.bin", 5, 0.0, 0.25)
+        );
+        assert!(sampled_between(7, "a.bin", 5, 0.0, 1.0));
         let m = (0..100_000)
-            .filter(|&i| sampled(7, "b.bin", i, 0.25) == sampled(7, "a.bin", i, 0.25))
+            .filter(|&i| {
+                sampled_between(7, "b.bin", i, 0.0, 0.25)
+                    == sampled_between(7, "a.bin", i, 0.0, 0.25)
+            })
             .count();
         assert!(m < 70_000, "files are not independent: {m}");
+    }
+
+    #[test]
+    fn a_rate_band_adds_exactly_the_positions_a_lower_rate_lacks() {
+        let n = 200_000;
+        let low = |i: u64| sampled_between(9, "c.bin", i, 0.0, 0.35);
+        let band = |i: u64| sampled_between(9, "c.bin", i, 0.35, 0.7);
+        let high = |i: u64| sampled_between(9, "c.bin", i, 0.0, 0.7);
+        let (mut both, mut union_ne_high) = (0, 0);
+        for i in 0..n {
+            both += u64::from(low(i) && band(i));
+            union_ne_high += u64::from((low(i) || band(i)) != high(i));
+        }
+        assert_eq!(
+            (both, union_ne_high),
+            (0, 0),
+            "the two samples overlap or do not add up to the larger one"
+        );
+        let nb = (0..n).filter(|&i| band(i)).count();
+        assert!((68_000..72_000).contains(&nb), "{nb}");
+        assert!((0..n).all(|i| sampled_between(9, "c.bin", i, 0.0, 0.35) == low(i)));
     }
 
     #[test]
@@ -725,6 +760,11 @@ mod tests {
         assert!(e.starts_with("usage:"), "{e}");
         let e = parse_from(&a("--stockfish sf --out o --rate 0 x")).unwrap_err();
         assert!(e.contains("--rate in (0, 1]"), "{e}");
+        let c = parse_from(&a("--stockfish sf --out o --rate 0.7 --rate-from 0.35 x")).unwrap();
+        assert_eq!((c.rate, c.rate_from), (0.7, 0.35));
+        let e =
+            parse_from(&a("--stockfish sf --out o --rate 0.35 --rate-from 0.35 x")).unwrap_err();
+        assert!(e.contains("--rate-from in [0, --rate)"), "{e}");
         let e = parse_from(&a("--stockfish sf --out o --bogus x")).unwrap_err();
         assert!(e.contains("unknown option --bogus"), "{e}");
     }
