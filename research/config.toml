@@ -7,10 +7,18 @@ book = "/root/UHO_Lichess_4852_v1.epd"
 concurrency = 10
 game_cap = 4000
 
+# Gain SPRTs (elo0 >= 0) default to [0, 10] with beta 0.2: a backtest on 28 finished [0, 5] tests said about
+# 65% fewer games for the same alpha. Non-regression guards (elo0 < 0, e.g. -3 and 1) keep beta 0.05, in
+# [sprt.guard]. --alpha and --beta on `sprt.py start` override either.
 [sprt]
 elo0 = 0
-elo1 = 5
+elo1 = 10
 alpha = 0.05
+beta = 0.2
+
+[sprt.guard]
+elo0 = -3
+elo1 = 1
 beta = 0.05
 
 [remote]
@@ -25,11 +33,14 @@ test_cmd = "cargo test --release --lib --bins"
 perft_cmd = "cargo test --release --test perft"
 
 # bench/sprt.py on bawn: fastchess (pinned in bench/fastchess.nix), pentanomial SPRT.
-# Same tc, book and bounds as [match]/[sprt], so Elo stays comparable with the catalog; the cap is
+# Same tc and book as [match], so Elo stays comparable with the catalog; the cap is
 # higher because pentanomial pairs are cheaper per unit of information and +9..+14 Elo changes
 # needed ~4-6k games to decide (four of them stopped at the old 4000 cap with LLR 2.2-2.6).
 [fastchess]
 model = "logistic"
+# Variance of one pair's score (0, .25, .5, .75, 1) used by the power card: the median of 73 recorded
+# SPRTs with 500+ pairs (range 0.036-0.094).
+pair_var = 0.05
 game_cap = 16000
 concurrency = 16
 cpus = "0-15"

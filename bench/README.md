@@ -148,8 +148,9 @@ without the hook, `git push origin refs/notes/sts`.
 from `research/config.toml`), lets several wait their turn, and lets them be watched:
 
 ```bash
-bench/sprt.py start 0015-pvs origin/main exp/0015-pvs   # build both, queue on bawn (bounds from the config)
-bench/sprt.py start 0019-x origin/main feat/x --elo0 -4 --elo1 1   # non-regression bounds
+bench/sprt.py start 0015-pvs origin/main exp/0015-pvs   # build both, queue on bawn (gain bounds [0, 10], beta 0.2, from the config)
+bench/sprt.py start 0019-x origin/main feat/x --guard   # non-regression guard [-3, 1], beta 0.05 (or --elo0 -4 --elo1 1)
+bench/sprt.py power --elo1 5 --games 8000       # the power card of a test, nothing queued
 bench/sprt.py start aa origin/main origin/main --tc 4+0.04         # quick check at a short time control
 bench/sprt.py start 0081-smp origin/main feat/smp --threads 4   # both engines at Threads=4, 4 games at once
 bench/sprt.py status                             # games, W-L-D, Elo, LLR/bound, pentanomial, wall time, verdict
@@ -178,6 +179,17 @@ Every match waits on `~/.cache/lemonate-sprt.lock` (`flock`), shared by all work
 the machine: one SPRT plays at a time, 16 games at once on the 16 performance-core threads, at
 `nice 10`. `bench.py check` still runs during a match; it measures a ratio of CPU times and was built
 for a loaded machine. Do not run `bench.py history` or `run` while a match plays: they time on cpu 14.
+
+**Bounds, beta and the power card.** A gain test (elo0 >= 0) defaults to `[sprt]` in `research/config.toml`: bounds
+[0, 10], alpha 0.05, beta 0.2. A backtest on 28 finished [0, 5] tests said the looser beta and wider bounds need about
+65% fewer games, at the price of missing a true +10 Elo gain one time in five. A test with elo0 < 0 is a non-regression
+guard and takes `[sprt.guard]`: [-3, 1], beta 0.05 (`--guard` is that pair). `--alpha` and `--beta` override either. The
+match keeps its own alpha and beta in its meta and in `sprt.json`, so a later edit of the config changes nothing for it.
+`start` (and `power`, which queues nothing) prints a power card: the LLR bounds and, at the true Elos elo0, the middle,
+elo1 and elo1 + (elo1 - elo0), the chance of H1 and the expected games, from a model of the pair scores (variance
+`[fastchess] pair_var`, the median of 73 recorded tests). It warns when the expected games at elo1 exceed the game cap, a
+test that will often end at the cap with no verdict. The card is a Brownian-motion approximation: read it to size a test,
+not as an exact figure. It is printed for the bawn and batch runners (the chess-test one scores single games).
 
 The cap is `[fastchess] game_cap` (16000 games). The old 4000-game cap left changes worth +9 to +14 Elo
 undecided (0001, 0012, 0023, 0025, 0040 stopped at LLR 2.2-2.6): with bounds [0, 5] such a change
@@ -225,7 +237,12 @@ gate's lock. `--runner auto` picks the machine with fewer matches waiting.
 
 `record` leaves `hypothesis.md` and `trace.md` to be written by hand; then
 `research/scripts/catalog.sh` regenerates `CATALOG.md`. A fastchess result also records the
-pentanomial counts, tool, model, time control, bounds, cap and wall time in `sprt.json`. Unlike
+pentanomial counts, tool, model, time control, bounds, alpha, beta, cap and wall time in `sprt.json`, and the match's pair
+sequence in `pairs.txt`: one digit per pair in the order the pairs finished (0 = both games lost, 1 = loss and draw, 2 = win
+and loss or two draws, 3 = win and draw, 4 = two wins), read from the match's `games.pgn` (the Round tag pairs the games).
+It is written only when its digit counts equal the match's pentanomial counts (a resumed match whose `games.pgn` holds
+replayed games, or a batch match, which keeps no PGN, gets none and a message). With it a test can be replayed under other
+bounds or alpha and beta. Unlike
 `gate.sh`, `sprt.py` does not check the diff against the protected paths or run the local test
 stages, so run the tests yourself.
 

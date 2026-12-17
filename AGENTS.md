@@ -17,7 +17,7 @@ Details: [`bench/README.md`](bench/README.md), [`research/README.md`](research/R
 4. `bench/sprt.py status|queue|wait|pause|resume|cancel`; when done `bench/sprt.py record NAME ID` writes `research/experiments/ID/`.
 
 ## SPRT conventions
-- Defaults are `[0, 5]` at 10+0.1 (`research/config.toml`). Gain experiments in the catalog use `--elo0 0 --elo1 10`; fixes and node-identical changes use a non-regression guard `--elo0 -3 --elo1 1`.
+- Defaults (`research/config.toml`, 10+0.1): a gain SPRT is `[0, 10]` with alpha 0.05 and beta 0.2 (a backtest on 28 finished `[0, 5]` tests: about 65% fewer games); fixes and node-identical changes use the non-regression guard `--guard` (`--elo0 -3 --elo1 1`), which keeps beta 0.05. `--alpha`/`--beta` override. `sprt.py start` prints the power card and warns when the cap cannot reach elo1; `sprt.py power` prints it without queueing. `record` saves each match's pair sequence in `research/experiments/ID/pairs.txt`.
 - One SPRT plays at a time: every match waits on `~/.cache/lemonate-sprt.lock` (`flock`), shared by all worktrees. It uses CPUs 0-15 at `nice 10`. Do not run `bench.py history` or `run` while a match plays.
 
 ## Pushing
