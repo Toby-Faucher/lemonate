@@ -1027,7 +1027,11 @@ mod tests {
         );
         assert_eq!(skip(&entry(KIWI, SQ_E2, SQ_E4, 0, 31_000, 0)), Skip::Mate);
         assert_eq!(skip(&entry(KIWI, SQ_E2, SQ_E4, 0, -31_500, 0)), Skip::Mate);
-        assert!(convert(&c, 1.0, &entry(KIWI, SQ_E2, SQ_E4, 0, 30_999, 0)).is_ok());
+        let kept = |e: &Entry| convert(&c, 1.0, e).map(|(cb, clamped)| (cb.score, clamped));
+        assert_eq!(
+            kept(&entry(KIWI, SQ_E2, SQ_E4, 0, 30_999, 0)),
+            Ok((4000, true))
+        );
         // In check (White's king on e1 against a rook on e8), dead material (K+B v K), a
         // capture and a promotion as the best move.
         let in_check = "4r2k/8/8/8/8/8/8/4K3 w - - 0 1";
@@ -1036,14 +1040,16 @@ mod tests {
         assert_eq!(skip(&entry(dead, 4, 3, 0, 0, 0)), Skip::DeadDraw);
         let capture = "7k/8/3p4/8/4N3/8/8/4K3 w - - 0 1";
         assert_eq!(skip(&entry(capture, 28, 43, 0, 0, 0)), Skip::Tactical);
-        assert!(
-            convert(&c, 1.0, &entry(capture, 28, 38, 0, 0, 0)).is_ok(),
+        assert_eq!(
+            kept(&entry(capture, 28, 38, 0, 0, 0)),
+            Ok((0, false)),
             "a quiet knight move"
         );
         let promotion = "7k/4P3/8/8/8/8/8/4K3 w - - 0 1";
         assert_eq!(skip(&entry(promotion, 52, 60, 1, 0, 0)), Skip::Tactical);
-        assert!(
-            convert(&c, 1.0, &entry(promotion, 4, 3, 0, 0, 0)).is_ok(),
+        assert_eq!(
+            kept(&entry(promotion, 4, 3, 0, 0, 0)),
+            Ok((0, false)),
             "a king move"
         );
     }
