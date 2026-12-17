@@ -92,6 +92,35 @@ fn apply_scalar<const P: usize, const A: usize, const S: usize>(
     }
 }
 
+/// [`apply`] on both perspectives, then [`screlu_pair`] on the result: the side to move `stm`
+/// (0 White, 1 Black) is `us`. The explicit kernels run the output layer on each register as it
+/// is updated, so the new accumulator is not read back for the dot product.
+#[inline(always)]
+pub fn apply_screlu<const A: usize, const S: usize>(
+    simd: Simd,
+    dst: [&mut Row; 2],
+    src: [&Row; 2],
+    adds: [[&Row; A]; 2],
+    subs: [[&Row; S]; 2],
+    stm: usize,
+    w: &[i16; 2 * HIDDEN],
+) -> (i32, i32) {
+    match simd {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the CPU has AVX2 and AVX-VNNI (`Simd::detect`).
+        Simd::AvxVnni => unsafe { x86::apply_screlu_vnni(dst, src, adds, subs, stm, w) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the CPU has AVX2 (`Simd::detect`).
+        Simd::Avx2 => unsafe { x86::apply_screlu_avx2(dst, src, adds, subs, stm, w) },
+        _ => {
+            let [d0, d1] = dst;
+            apply_scalar([&mut *d0, &mut *d1], src, adds, subs);
+            let (us, them) = if stm == 0 { (&*d0, &*d1) } else { (&*d1, &*d0) };
+            screlu_pair(simd, us, them, w)
+        }
+    }
+}
+
 /// `acc += sum(adds) - sum(subs)` (wrapping i16), any number of rows: refreshes and rebuilds.
 #[inline]
 pub fn accumulate(simd: Simd, acc: &mut Row, adds: &[&Row], subs: &[&Row]) {
@@ -188,6 +217,12 @@ mod x86 {
         apply<P, A, S>(dst: [&mut Row; P], src: [&Row; P], adds: [[&Row; A]; P], subs: [[&Row; S]; P]),
         apply_body);
     entry!("avx2", target_feature = "avx2",
+        apply_screlu_avx2<A, S>(dst: [&mut Row; 2], src: [&Row; 2], adds: [[&Row; A]; 2], subs: [[&Row; S]; 2], stm: usize, w: &[i16; 2 * HIDDEN]) -> (i32, i32),
+        apply_screlu_avx2_body);
+    entry!("avx2,avxvnni", all(target_feature = "avx2", target_feature = "avxvnni"),
+        apply_screlu_vnni<A, S>(dst: [&mut Row; 2], src: [&Row; 2], adds: [[&Row; A]; 2], subs: [[&Row; S]; 2], stm: usize, w: &[i16; 2 * HIDDEN]) -> (i32, i32),
+        apply_screlu_vnni_body);
+    entry!("avx2", target_feature = "avx2",
         accumulate<>(acc: &mut Row, adds: &[&Row], subs: &[&Row]),
         accumulate_body);
     entry!("avx2", target_feature = "avx2",
@@ -274,10 +309,22 @@ mod x86 {
         half: usize,
         reg: usize,
     ) -> (__m256i, __m256i) {
-        // SAFETY: `reg < REGS` and `half` is 0 or 1, so both loads are in bounds; the caller
-        // has AVX2.
+        // SAFETY: `reg < REGS`, so the load is in bounds; the caller has AVX2.
+        unsafe { screlu_terms(load(x, reg), w, half, reg) }
+    }
+
+    /// [`screlu_factors`] of the accumulator register `v` (register `reg` of its row).
+    #[inline(always)]
+    unsafe fn screlu_terms(
+        v: __m256i,
+        w: &[i16; 2 * HIDDEN],
+        half: usize,
+        reg: usize,
+    ) -> (__m256i, __m256i) {
+        debug_assert!(reg < REGS && half < 2);
+        // SAFETY: `reg < REGS` and `half` is 0 or 1, so the load is in bounds; the caller has
+        // AVX2.
         unsafe {
-            let v = load(x, reg);
             let ww = _mm256_loadu_si256(w.as_ptr().add(half * HIDDEN + reg * LANES).cast());
             let c = _mm256_min_epi16(
                 _mm256_max_epi16(v, _mm256_setzero_si256()),
@@ -285,6 +332,71 @@ mod x86 {
             );
             (_mm256_mullo_epi16(c, ww), c)
         }
+    }
+
+    /// [`apply_body`] on both perspectives with the output layer fused in: each updated
+    /// register is stored for the descendants and, still in its register, fed into the
+    /// SCReLU dot product of its half (`stm`'s is `us`). `VNNI` picks `vpdpwssd` or
+    /// `vpmaddwd` + `vpaddd`, as in [`screlu_pair_avx2_body`] and [`screlu_pair_vnni_body`].
+    #[inline(always)]
+    unsafe fn apply_screlu_body<const A: usize, const S: usize, const VNNI: bool>(
+        dst: [&mut Row; 2],
+        src: [&Row; 2],
+        adds: [[&Row; A]; 2],
+        subs: [[&Row; S]; 2],
+        stm: usize,
+        w: &[i16; 2 * HIDDEN],
+    ) -> (i32, i32) {
+        debug_assert!(stm < 2);
+        // SAFETY: `reg < REGS`; the caller has AVX2 (and AVX-VNNI when `VNNI`).
+        unsafe {
+            let mut sum = [_mm256_setzero_si256(); 2];
+            for reg in 0..REGS {
+                for p in 0..2 {
+                    let mut v = load(src[p], reg);
+                    for a in adds[p] {
+                        v = _mm256_add_epi16(v, load(a, reg));
+                    }
+                    for s in subs[p] {
+                        v = _mm256_sub_epi16(v, load(s, reg));
+                    }
+                    store(dst[p], reg, v);
+                    let (cw, c) = screlu_terms(v, w, usize::from(p != stm), reg);
+                    sum[p] = if VNNI {
+                        _mm256_dpwssd_avx_epi32(sum[p], cw, c)
+                    } else {
+                        _mm256_add_epi32(sum[p], _mm256_madd_epi16(cw, c))
+                    };
+                }
+            }
+            (hsum(sum[stm]), hsum(sum[1 - stm]))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn apply_screlu_avx2_body<const A: usize, const S: usize>(
+        dst: [&mut Row; 2],
+        src: [&Row; 2],
+        adds: [[&Row; A]; 2],
+        subs: [[&Row; S]; 2],
+        stm: usize,
+        w: &[i16; 2 * HIDDEN],
+    ) -> (i32, i32) {
+        // SAFETY: the caller has AVX2.
+        unsafe { apply_screlu_body::<A, S, false>(dst, src, adds, subs, stm, w) }
+    }
+
+    #[inline(always)]
+    unsafe fn apply_screlu_vnni_body<const A: usize, const S: usize>(
+        dst: [&mut Row; 2],
+        src: [&Row; 2],
+        adds: [[&Row; A]; 2],
+        subs: [[&Row; S]; 2],
+        stm: usize,
+        w: &[i16; 2 * HIDDEN],
+    ) -> (i32, i32) {
+        // SAFETY: the caller has AVX2 and AVX-VNNI.
+        unsafe { apply_screlu_body::<A, S, true>(dst, src, adds, subs, stm, w) }
     }
 
     #[inline(always)]
