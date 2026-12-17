@@ -1,0 +1,30 @@
+{
+  "games": 1154,
+  "wins": 344,
+  "losses": 261,
+  "draws": 549,
+  "elo": 25.03,
+  "elo_err": 11.82,
+  "llr": 2.9522106607641048,
+  "verdict": "H1",
+  "penta": [
+    15,
+    101,
+    264,
+    180,
+    17
+  ],
+  "nelo": 42.6,
+  "nelo_err": 20.05,
+  "wall_s": 2143,
+  "machine": "bawn",
+  "tool": "fastchess",
+  "model": "logistic",
+  "tc": "10+0.1",
+  "bounds": [
+    0.0,
+    5.0
+  ],
+  "game_cap": 16000,
+  "budget": 3000
+}

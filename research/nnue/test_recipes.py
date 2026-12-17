@@ -161,6 +161,23 @@ class Recipes(unittest.TestCase):
         self.assertEqual((p.returncode, p.stderr), (0, ""))
         self.assertEqual(p.stdout.splitlines().count("--data"), len(d["data"]["dirs"]))
 
+    def test_net12_relabels_stockfish_rows_in_place_of_their_originals(self):
+        n = load("net12")
+        dirs = {d["path"]: d for d in n["data"]["dirs"]}
+        self.assertEqual(n["data"]["dirs"][-1]["path"], "mixr-relabel")
+        self.assertEqual(dirs["mixr-relabel"]["records"], 50715481)
+        self.assertEqual(dirs["mixe-lichess"]["records"], 72167778)
+        self.assertEqual(n["data"]["total_records"], 469752096)
+        self.assertEqual(sum(x["records"] for x in n["data"]["dirs"]), n["data"]["total_records"])
+        # every v2 directory is the thinned copy; none of net 11d's own v2 directories is still listed
+        self.assertFalse([p for p in dirs if p.startswith(("mixb-", "mixd-"))])
+        self.assertEqual(sum(1 for p in dirs if p.startswith("mixr-v2/")), 14)
+        self.assertEqual(n["trainer"]["args"], ["--epochs", "10", "--arch", "v3"])
+        self.assertEqual(n["sprt"]["id"], "0151-net12-stockfish-relabel")
+        p = run(os.path.join(HERE, "nets", "net12.json"), "--args", "--out", "/o/n.nnue")
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        self.assertEqual(p.stdout.splitlines().count("--data"), len(n["data"]["dirs"]))
+
     def test_fixed_val_scores(self):
         want = {"net8": (0.008493, 0.074509), "net9": (0.008220, 0.074301)}
         for name, (val, val_result) in want.items():
