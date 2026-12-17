@@ -163,6 +163,10 @@ pub const SEE_PRUNE_MAX_DEPTH: i32 = 5;
 /// Minimum depth at which aspiration windows are used.
 const ASPIRATION_MIN_DEPTH: u8 = 5;
 
+/// Shallowest iteration whose root move effort steers the time budget (below it the node
+/// shares are noise, and the searches are too short to matter).
+const EFFORT_MIN_DEPTH: u8 = 8;
+
 /// Maximum ply tracked in the principal variation table.
 pub const PV_SIZE: usize = MAX_DEPTH as usize + 1;
 
@@ -294,6 +298,9 @@ pub struct SearchEngine {
     pv_len: [u8; PV_SIZE],
     /// Root move restriction from UCI `searchmoves` (None = all moves).
     root_moves: Option<Vec<Move>>,
+    /// Nodes (main and quiescence) searched under each root move in the current iteration, for
+    /// the time manager's best-move effort. Cleared at the start of every iteration.
+    root_nodes: Vec<(Move, u64)>,
     /// Per-ply reusable move buffers (capacity retained, no per-node alloc).
     move_buffers: Vec<Vec<Move>>,
     /// Hashes of the positions on the line being searched, preceded by the game history
@@ -341,6 +348,7 @@ impl SearchEngine {
             pv: [[Move::NONE; PV_SIZE]; PV_SIZE],
             pv_len: [0; PV_SIZE],
             root_moves: None,
+            root_nodes: Vec::new(),
             move_buffers: Vec::new(),
             path: Vec::new(),
             path_root: 0,
@@ -561,6 +569,9 @@ impl SearchEngine {
         self.nnue.reset(&board);
 
         let max_depth = max_depth.unwrap_or(MAX_DEPTH).max(1);
+        // Only the main worker (Lazy SMP worker 0 starts at depth 1; helpers are staggered
+        // above it) spends time by its root move effort: it alone decides when the search ends.
+        let is_main = start_depth == 1;
         // Helpers with a stagger above the cap still search the cap.
         let start_depth = start_depth.clamp(1, max_depth);
 
@@ -577,6 +588,7 @@ impl SearchEngine {
 
             // Reset PV lengths for this iteration.
             self.pv_len = [0; PV_SIZE];
+            self.root_nodes.clear();
 
             // Search at this depth.
             // Aspiration window from the previous iteration's score once the
@@ -613,8 +625,13 @@ impl SearchEngine {
                 } else {
                     result.score - score
                 };
+                let effort = if is_main && self.multipv == 1 && depth >= EFFORT_MIN_DEPTH {
+                    best_move.and_then(|mv| self.root_effort(&mv))
+                } else {
+                    None
+                };
                 self.time_manager
-                    .adjust_after_iteration(stable_iters, changed, drop);
+                    .adjust_after_iteration(stable_iters, changed, drop, effort);
             } else {
                 stable_iters = 1;
             }
@@ -846,6 +863,35 @@ impl SearchEngine {
                 }
             }
         }
+    }
+
+    /// Add the nodes searched since `mark` (a node count taken before `mv` was made) to the
+    /// root move's total for this iteration. Out of line: it runs once per root move, and
+    /// aspiration re-searches of the same move add up.
+    #[cold]
+    #[inline(never)]
+    fn record_root_nodes(&mut self, mv: Move, mark: u64) {
+        let spent = (self.stats.nodes + self.stats.qnodes).saturating_sub(mark);
+        match self
+            .root_nodes
+            .iter_mut()
+            .find(|(m, _)| is_same_move(m, &mv))
+        {
+            Some((_, nodes)) => *nodes += spent,
+            None => self.root_nodes.push((mv, spent)),
+        }
+    }
+
+    /// The share of this iteration's root nodes that went to `best` (0 to 1), or `None` when
+    /// nothing was recorded for it.
+    fn root_effort(&self, best: &Move) -> Option<f64> {
+        let total: u64 = self.root_nodes.iter().map(|(_, n)| n).sum();
+        let spent = self
+            .root_nodes
+            .iter()
+            .find(|(m, _)| is_same_move(m, best))?
+            .1;
+        (total > 0).then(|| spent as f64 / total as f64)
     }
 
     /// Whether `currmove` and bound lines are due: a sink is listening and the search has run
@@ -1325,6 +1371,11 @@ impl SearchEngine {
 
             // Make the move (unchecked: it comes from this position's
             // legal set, already validated during generation).
+            let root_mark = if ply == 0 {
+                self.stats.nodes + self.stats.qnodes
+            } else {
+                0
+            };
             let undo = self.make(board, mv);
             self.played[ply as usize] = Some(PieceTo::of(&mv));
             // Bring the child's TT line in while pruning/reduction bookkeeping runs.
@@ -1386,6 +1437,9 @@ impl SearchEngine {
             // Unmake the move.
             self.path.pop();
             self.unmake(board, mv, undo);
+            if ply == 0 {
+                self.record_root_nodes(mv, root_mark);
+            }
 
             // Check for time out; a root move is a boundary worth a fresh look at the clock.
             let timed_out = if ply == 0 {
@@ -2563,6 +2617,36 @@ mod tests {
             score < bound,
             "returned {score} was raised to the pruning bound {bound}"
         );
+    }
+
+    #[test]
+    fn root_effort_counts_the_nodes_under_each_root_move() {
+        let board = Board::starting_position();
+        let mut engine = SearchEngine::new();
+        let result = engine.search(&board, SearchLimits::depth(8));
+        let best = result.best_move.expect("a move");
+
+        // The last iteration's table: every root move once, and its nodes are a part of the
+        // search's total (the root node itself and earlier iterations are the rest).
+        let moves: Vec<Move> = engine.root_nodes.iter().map(|(m, _)| *m).collect();
+        assert_eq!(
+            moves.len(),
+            20,
+            "all 20 legal moves are searched at the root"
+        );
+        for (i, a) in moves.iter().enumerate() {
+            assert!(moves[i + 1..].iter().all(|b| !is_same_move(a, b)));
+        }
+        let sum: u64 = engine.root_nodes.iter().map(|(_, n)| n).sum();
+        assert!(sum > 0 && sum < result.stats.total_nodes());
+
+        let share = engine
+            .root_effort(&best)
+            .expect("the best move was searched");
+        assert!(share > 0.0 && share <= 1.0, "share {share}");
+        // The best move is searched first with the full window: it must get a large part.
+        assert!(share > 1.0 / 20.0, "share {share}");
+        assert!(engine.root_effort(&Move::NONE).is_none());
     }
 
     #[test]
