@@ -1,0 +1,10 @@
+{
+ "status": "rejected",
+ "reason": "no gain: E-core speed gate (bench.py check --cores efficiency, base f32314e vs e73703c, twice): nodes identical (949,642), CPU time per node +0.47% (CI -0.04..+0.99 and +0.00..+0.95), tolerance 1.0%",
+ "sprt": {
+  "games": 0,
+  "elo": 0,
+  "elo_err": 0,
+  "verdict": "not tested"
+ }
+}

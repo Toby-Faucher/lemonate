@@ -1,0 +1,113 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index a344d73..4168d65 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -42,7 +42,7 @@ pub use history::{ContinuationHistory, HistoryTable, PieceTo};
+ pub use killer_moves::KillerMoveTable;
+ pub use move_ordering::{
+     MAX_MOVES, MoveOrderer, ScoredMove, ScoredMoves, is_good_capture, order_captures_into, see,
+-    take_best,
++    see_quiet, take_best,
+ };
+ pub use smp::{MAX_THREADS, parallel_search};
+ pub use time_manager::{
+@@ -160,6 +160,10 @@ const NO_EVAL: i32 = i32::MIN;
+ /// SEE pruning: deepest node at which losing captures are skipped.
+ pub const SEE_PRUNE_MAX_DEPTH: i32 = 5;
+ 
++/// Quiet SEE pruning: deepest reduced depth at which it applies, and the margin per depth squared.
++const QUIET_SEE_MAX_DEPTH: i32 = 6;
++const QUIET_SEE_MARGIN: i32 = 25;
++
+ /// Minimum depth at which aspiration windows are used.
+ const ASPIRATION_MIN_DEPTH: u8 = 5;
+ 
+@@ -1323,6 +1327,21 @@ impl SearchEngine {
+                 continue;
+             }
+ 
++            // Quiet SEE pruning: a late quiet move onto a square where it is simply lost is
++            // skipped at shallow reduced depth, with a margin that grows with depth squared.
++            if !is_pv
++                && !in_check
++                && !is_tactical
++                && move_count > 1
++                && lmr_depth <= QUIET_SEE_MAX_DEPTH
++                && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
++                && !matches!(mv.move_type, MoveType::Castle)
++                && see_quiet(board, &mv) < -QUIET_SEE_MARGIN * lmr_depth * lmr_depth
++                && !gives_check.unwrap_or_else(|| board.gives_check(&mv))
++            {
++                continue;
++            }
++
+             // Make the move (unchecked: it comes from this position's
+             // legal set, already validated during generation).
+             let undo = self.make(board, mv);
+diff --git a/src/search/move_ordering.rs b/src/search/move_ordering.rs
+index 637a2e8..cc1e5f9 100644
+--- a/src/search/move_ordering.rs
++++ b/src/search/move_ordering.rs
+@@ -351,11 +351,20 @@ fn get_least_valuable_attacker(
+ /// The material balance after all recaptures (positive = winning).
+ pub fn see(board: &Board, mv: &Move) -> i32 {
+     // Non-captures always have SEE of 0.
+-    let captured = match mv.captured {
+-        Some(c) => c,
+-        None => return 0,
+-    };
++    match mv.captured {
++        Some(c) => see_from(board, mv, SEE_PIECE_VALUES[c.piece_type as usize]),
++        None => 0,
++    }
++}
+ 
++/// SEE of a quiet move: what the mover loses on its destination square if the opponent
++/// can win it by exchanges (0 or negative). Castling and promotions are not meaningful here.
++pub fn see_quiet(board: &Board, mv: &Move) -> i32 {
++    see_from(board, mv, 0)
++}
++
++/// Exchange on `mv.to` after the mover has gained `first_gain` there.
++fn see_from(board: &Board, mv: &Move, first_gain: i32) -> i32 {
+     let target_square = mv.to;
+     let mut occupied = board.all_pieces().0;
+ 
+@@ -373,7 +382,7 @@ pub fn see(board: &Board, mv: &Move) -> i32 {
+     // Get the value of the initial capture.
+     let mut gain = [0i32; 32];
+     let mut depth = 0;
+-    gain[depth] = SEE_PIECE_VALUES[captured.piece_type as usize];
++    gain[depth] = first_gain;
+     // A promotion also turns the pawn into the promoted piece. Count that gain, because the
+     // recapture below takes the promoted piece, not a pawn; leaving it out would charge the
+     // capturing side a queen for a pawn's worth of trade.
+@@ -519,6 +528,28 @@ mod tests {
+         assert_eq!(bit, 1u64 << 43);
+     }
+ 
++    /// A quiet move onto a square the opponent wins for free loses the mover's value; a move
++    /// onto a defended or safe square loses nothing.
++    #[test]
++    fn see_quiet_counts_the_mover_when_it_is_lost_on_arrival() {
++        // The knight steps to e5, where the pawn on d6 takes it; to c3 it is safe.
++        let board = Board::from_fen("4k3/8/3p4/8/8/4N3/8/4K3 w - - 0 1").unwrap();
++        let base = make_move("e3", "d5", PieceType::Knight, Color::White);
++        let hit = Move {
++            to: Square::from_algebraic("e5").unwrap(),
++            ..base
++        };
++        assert_eq!(
++            see_quiet(&board, &hit),
++            -SEE_PIECE_VALUES[PieceType::Knight as usize]
++        );
++        let safe = Move {
++            to: Square::from_algebraic("c4").unwrap(),
++            ..base
++        };
++        assert_eq!(see_quiet(&board, &safe), 0);
++    }
++
+     use super::super::killer_moves::KillerMoveTable;
+     use super::*;
+     use crate::board::MoveType;

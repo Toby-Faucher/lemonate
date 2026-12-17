@@ -1,0 +1,58 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index a344d73..5518b86 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1050,6 +1050,24 @@ impl SearchEngine {
+             && self.eval_stack[ply as usize - 2] != NO_EVAL
+             && static_eval > self.eval_stack[ply as usize - 2];
+ 
++        // A stored score that points the right way is a better estimate than the static eval
++        // for the pruning below (not in a verification search, nor for a mate score).
++        let eval = match hash_entry {
++            Some(e)
++                if !in_check
++                    && excluded.is_none()
++                    && !is_mate_score(e.score)
++                    && match e.entry_type {
++                        EntryType::Exact => true,
++                        EntryType::LowerBound => e.score > static_eval,
++                        EntryType::UpperBound => e.score < static_eval,
++                    } =>
++            {
++                e.score
++            }
++            _ => static_eval,
++        };
++
+         // Reverse futility pruning: static eval far above beta at shallow depth.
+         if !is_pv
+             && !in_check
+@@ -1063,8 +1081,8 @@ impl SearchEngine {
+                 } else {
+                     0
+                 };
+-            if static_eval - margin >= beta {
+-                return static_eval - margin;
++            if eval - margin >= beta {
++                return eval - margin;
+             }
+         }
+ 
+@@ -1088,7 +1106,7 @@ impl SearchEngine {
+             && excluded.is_none()
+             && !in_check
+             && depth >= NULL_MOVE_MIN_DEPTH
+-            && static_eval >= beta
++            && eval >= beta
+             && self.can_null_move(board, ply)
+             && let Some(score) = self.null_move_prune(board, depth, beta, ply)
+         {
+@@ -1303,7 +1321,7 @@ impl SearchEngine {
+                 && move_count > 1
+                 && !is_tactical
+                 && lmr_depth <= tp!(FUTILITY_MAX_DEPTH)
+-                && static_eval + self.futility_margin(lmr_depth) <= alpha;
++                && eval + self.futility_margin(lmr_depth) <= alpha;
+             let lmp_prunable = !is_pv
+                 && !in_check
+                 && depth <= tp!(LMP_MAX_DEPTH)
