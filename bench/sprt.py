@@ -31,6 +31,9 @@ non-regression guard (elo0 < 0, `--guard` = [-3, 1]) keeps beta 0.05. `start` pr
                                                                       a cancelled match always is)
     sprt.py queue [--json]                                            every match on bawn, all worktrees: state, Elo, LLR, pace, ETA
     sprt.py autorecord [--dry-run]                                    record this worktree's finished, unrecorded matches (0085b-x -> 0085-x)
+    sprt.py race start RACE BASE ARM=CAND ARM=CAND [...]              2-6 candidates against one base in one job, one SPRT
+                                                                      per arm, losers dropped at H0 (bench/race.py;
+                                                                      also race status|cancel|resume|power)
 
 BASE and CAND are git revisions (use commits, not the working tree).
 """
@@ -237,24 +240,28 @@ def cutechess_cmd(cand_path, base_path, book, pgn, concurrency, rounds, elo0, el
 
 
 def fastchess_cmd(fastchess, cand_path, base_path, book, pgn, rounds, elo0, elo1, tc=None, threads=1,
-                  alpha=None, beta=None):
+                  alpha=None, beta=None, concurrency=None, sprt_test=True, order="random"):
     """The bawn match: same openings, adjudication and bounds as the cutechess one. Games are played in
     pairs on one opening with colours swapped (-games 2 -repeat), so fastchess scores pairs (pentanomial).
     With threads > 1 both engines get `Threads` and fewer games run at once, so the match still uses
-    the same cores (16 threads: 4 games at Threads=4)."""
+    the same cores (16 threads: 4 games at Threads=4). A race batch (bench/race.py) plays one game at a
+    time (`concurrency=1`), its openings in file order, and no SPRT of its own (`sprt_test=False`): the
+    race decides from all of an arm's batches."""
     m, s = RESEARCH["match"], RESEARCH["sprt"]
     alpha, beta = alpha or s["alpha"], beta or s["beta"]
     each = ["-each", "proto=uci", f"tc={tc or m['tc']}"]
     if threads > 1:
         each.append(f"option.Threads={threads}")
+    sprt_args = ["-sprt", f"elo0={elo0}", f"elo1={elo1}", f"alpha={alpha}", f"beta={beta}", f"model={FC['model']}"]
     return [
         fastchess,
         "-engine", "name=new", f"cmd={cand_path}", "-engine", "name=old", f"cmd={base_path}",
         *each,
-        "-games", "2", "-repeat", "-rounds", str(rounds), "-concurrency", str(max(1, FC["concurrency"] // threads)),
-        "-openings", f"file={book}", "format=epd", "order=random",
+        "-games", "2", "-repeat", "-rounds", str(rounds),
+        "-concurrency", str(concurrency or max(1, FC["concurrency"] // threads)),
+        "-openings", f"file={book}", "format=epd", f"order={order}",
         "-resign", "movecount=3", "score=400", "-draw", "movenumber=40", "movecount=8", "score=10",
-        "-sprt", f"elo0={elo0}", f"elo1={elo1}", f"alpha={alpha}", f"beta={beta}", f"model={FC['model']}",
+        *(sprt_args if sprt_test else []),
         "-report", "penta=true", "-ratinginterval", "10", "-pgnout", f"file={pgn}",
     ]
 
@@ -732,12 +739,15 @@ def status_many(names, cancelled=False, work=None):
     for n, m in local.items():
         d = Path(m["dir"])
         fin = d / "finished"
-        remote = (batch.sync(m) if m.get("runner") == "batch" and not fin.exists() and not m.get("_cancelled")
-                  else None)
+        # A race arm (bench/race.py) has no job or process of its own: its race's controller plays it.
+        remote = (batch.sync(m) if m.get("runner") == "batch" and not m.get("race") and not fin.exists()
+                  and not m.get("_cancelled") else None)
         if m.get("paused"):
             state = "PAUSED"
         elif fin.exists():
             state = "FAILED" if re.search(r"rc=[1-9]", fin.read_text()) else "FINISHED"
+        elif m.get("race"):
+            state = race_arm_state(d, m)
         elif not (d / "started").exists():
             state = "QUEUED"
         elif m.get("runner") == "batch":
@@ -795,6 +805,20 @@ def status_many(names, cancelled=False, work=None):
             res["verdict"] = "match process failed"
         results.append(res)
     return results
+
+
+def race_arm_state(d, meta):
+    """State of a race arm that has not finished: its race's controller (whose command line names the race
+    directory) plays it. QUEUED until the race holds the machine, RUNNING while the controller lives; with the
+    controller gone, FAILED if it exited with an error, else STOPPED (killed or interrupted, rc 130 or 143:
+    `sprt.py race resume` continues it)."""
+    rd = Path(meta["race_dir"])
+    if match_alive(rd, meta["race"]):
+        return "RUNNING" if (d / "started").exists() else "QUEUED"
+    fin = rd / "finished"
+    if fin.exists() and (m := re.search(r"rc=(\d+)", fin.read_text())) and m.group(1) not in ("0", "130", "143"):
+        return "FAILED"
+    return "STOPPED"
 
 
 def wall_seconds(d, stopped=False):
@@ -910,6 +934,11 @@ def record_match(name, exp_id, reason=None, stopped=False, overwrite=True):
                     bounds=[meta["elo0"], meta["elo1"]], alpha=alpha, beta=beta, game_cap=game_cap(meta))
         if meta.get("budget"):
             sprt["budget"] = meta["budget"]
+    race_reason = None
+    if meta.get("race"):
+        import race
+        sprt["race"] = race.record_info(meta)
+        race_reason = race.record_reason(meta, verdict, res)
     out.mkdir(parents=True, exist_ok=True)
     result = {
         "baseline_commit": meta["base"],
@@ -920,7 +949,7 @@ def record_match(name, exp_id, reason=None, stopped=False, overwrite=True):
                  "sprt": "pass" if verdict == "H1" else "fail"},
         "sprt": sprt,
         "status": status,
-        "reason": reason or (
+        "reason": reason or race_reason or (
             f"stopped by hand at {res['games']} games with no verdict" if stopped else
             f"stopped at its budget of {meta['budget']} games with no verdict" if res.get("stopped_at_budget") else
             f"SPRT bounds [{meta['elo0']}, {meta['elo1']}] run with bench/sprt.py, not research/scripts/gate.sh"),
@@ -955,9 +984,14 @@ def pgn_games(text):
 
 def pair_digits(pgn):
     """One digit per game pair of a fastchess games.pgn, in the order the pairs were completed: the candidate's
-    score over the pair as the pentanomial bucket, 0 = LL, 1 = LD, 2 = WL or DD, 3 = WD, 4 = WW. The two games of
-    a pair share a Round tag and swap colours. A game without a result, or one whose partner never came (an
-    interrupted pair that was played again), is no pair."""
+    score over the pair as the pentanomial bucket, 0 = LL, 1 = LD, 2 = WL or DD, 3 = WD, 4 = WW."""
+    return "".join(str(int(2 * (a + b))) for a, b in pair_scores(pgn))
+
+
+def pair_scores(pgn):
+    """The candidate's scores (first game, second game) for each game pair of a fastchess games.pgn, in the
+    order the pairs were completed. The two games of a pair share a Round tag and swap colours. A game
+    without a result, or one whose partner never came (an interrupted pair that was played again), is no pair."""
     out, waiting = [], {}
     for g in pgn_games(pgn):
         if g.get("Result") not in PAIR_SCORE or (g.get("White") == "new") == (g.get("Black") == "new"):
@@ -968,8 +1002,8 @@ def pair_digits(pgn):
         if first is None or first[0] == white:  # a first game, or one that replaces an interrupted pair's
             waiting[g.get("Round")] = (white, score)
         else:
-            out.append(str(int(2 * (first[1] + score))))
-    return "".join(out)
+            out.append((first[1], score))
+    return out
 
 
 def write_pairs(out, meta, res):
@@ -1068,6 +1102,9 @@ def local_meta(name, verb):
     meta = read_meta(name)
     if meta is None:
         sys.exit(f"no such match: {name}" + (" (it was cancelled)" if read_meta(name, True) else ""))
+    if meta.get("race"):
+        sys.exit(f"'{name}' is an arm of race '{meta['race']}' and cannot {verb} alone: `sprt.py race cancel "
+                 f"{meta['race']}` stops the race, `sprt.py race resume {meta['race']}` continues it")
     if meta.get("runner") != "bawn":
         sys.exit(f"only bawn (fastchess) matches can {verb}: cutechess cannot resume a match")
     return meta
@@ -1185,6 +1222,12 @@ def cancel(args):
     meta = json.loads(meta_path.read_text())
     # (this match's own directory, not a name: two worktrees can hold a match of the same name)
     pattern = dir_pattern(meta["dir"])
+    if meta.get("race"):
+        # The race's controller notices the renamed meta at its next batch, stops this arm's batches in play
+        # and gives its share of the machine to the other arms.
+        meta_path.rename(WORK / f"{args.name}.cancelled")
+        print(f"cancelled '{args.name}': dropped from race '{meta['race']}', whose other arms play on")
+        return
     if meta.get("runner") == "batch":
         try:
             batch.stop_job(meta["job"])
@@ -1284,7 +1327,12 @@ def queue_row(res, meta, wt, procs):
     """One line of `queue` from status_many's result: its state, corrected by what is really running."""
     d = Path(meta["dir"])
     state, note = res["state"].lower(), None
-    if res["state"] == "RUNNING" and meta.get("runner") != "batch" and not fastchess_alive(d, procs):
+    if meta.get("race"):  # played by its race's controller, whose command line names the race directory
+        if res["state"] in ("RUNNING", "QUEUED") and not any(names_dir(c, meta["race_dir"]) for c in procs.values()):
+            state, note = "stalled", f"its race's controller is gone; `sprt.py race resume {meta['race']}` continues it"
+        elif res["state"] == "STOPPED":
+            state, note = "stalled", f"its race was stopped; `sprt.py race resume {meta['race']}` continues it"
+    elif res["state"] == "RUNNING" and meta.get("runner") != "batch" and not fastchess_alive(d, procs):
         # status_many also accepts any process that names the match (before the fix: also one of the same name in another worktree).
         state, note = "stalled", "started, but its pid is not a live fastchess for this directory"
     elif res["state"] == "STOPPED" and meta.get("runner") == "batch":
@@ -1313,7 +1361,7 @@ def queue_row(res, meta, wt, procs):
         "elo": res.get("elo"), "elo_err": res.get("err"), "llr": res.get("llr"), "llr_bounds": res.get("llr_bounds"),
         "games_per_min": gpm, "wall_s": res.get("wall_s"), "eta_s": eta,
         "llr_10m_ago": trend[1] if trend else None, "llr_change_10m": trend[0] - trend[1] if trend else None,
-        "queued_at": meta.get("queued"),
+        "queued_at": meta.get("queued"), "race": meta.get("race"),
     }
 
 
@@ -1480,8 +1528,13 @@ def autorecord(args):
 
 
 def main():
+    # bench/race.py does `import sprt`: let it find this module rather than load the script a second time.
+    sys.modules.setdefault("sprt", sys.modules[__name__])
+    import race
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    race.add_parser(sub.add_parser("race", help="race 2-6 candidates against one base, one SPRT per arm (bench/race.py)",
+                                   description=race.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter))
     s = sub.add_parser("start")
     s.add_argument("name"), s.add_argument("base"), s.add_argument("cand")
     s.add_argument("--elo0", type=float), s.add_argument("--elo1", type=float)

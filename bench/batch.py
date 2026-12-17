@@ -165,18 +165,20 @@ def job_name(name, work=""):
     return f"sprt-{ns}-" + re.sub(r"[^A-Za-z0-9._-]", "-", name)
 
 
-def remote_cmd(cand, base, book, rounds, elo0, elo1, alpha, beta, model, tc):
+def remote_cmd(cand, base, book, rounds, elo0, elo1, alpha, beta, model, tc, sprt_test=True, order="random"):
     """fastchess arguments for the batch host (`{threads}` is filled in by batch-pool). Same openings handling,
     adjudication and bounds as sprt.fastchess_cmd. The games go to games.pgn in the job directory (a few MB per
-    match); `sync` copies it back when the job ends, so `record` can write pairs.txt."""
+    match); `sync` copies it back when the job ends, so `record` can write pairs.txt. A race batch
+    (bench/race.py) has no SPRT of its own and plays its openings in file order."""
+    sprt_args = ["-sprt", f"elo0={elo0}", f"elo1={elo1}", f"alpha={alpha}", f"beta={beta}", f"model={model}"]
     return [
         "fastchess-static",
         "-engine", "name=new", f"cmd={REMOTE_HOME}/bin/{cand}", "-engine", "name=old", f"cmd={REMOTE_HOME}/bin/{base}",
         "-each", "proto=uci", f"tc={tc}",
         "-games", "2", "-repeat", "-rounds", str(rounds), "-concurrency", "{threads}",
-        "-openings", f"file={book}", "format=epd", "order=random",
+        "-openings", f"file={book}", "format=epd", f"order={order}",
         "-resign", "movecount=3", "score=400", "-draw", "movenumber=40", "movecount=8", "score=10",
-        "-sprt", f"elo0={elo0}", f"elo1={elo1}", f"alpha={alpha}", f"beta={beta}", f"model={model}",
+        *(sprt_args if sprt_test else []),
         "-report", "penta=true", "-ratinginterval", "10", "-pgnout", "file=games.pgn",
     ]
 

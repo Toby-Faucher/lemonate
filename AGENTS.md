@@ -15,6 +15,7 @@ Details: [`bench/README.md`](bench/README.md), [`research/README.md`](research/R
 2. `bench/candidate.py NAME BRANCH --max-games N [--dry-run]` builds, tests, and prints `bench 12` nodes for base and branch. Equal nodes: speed-only, use `bench/bench.py check`. Different nodes: a tree change, needs an SPRT.
 3. It prints the `bench/sprt.py start NAME BASE CAND ...` command and runs it only with `--queue` (and not above load 20 without `--force`).
 4. `bench/sprt.py status|queue|wait|pause|resume|cancel`; when done `bench/sprt.py record NAME ID` writes `research/experiments/ID/`.
+5. Several candidates on one base: `bench/sprt.py race start RACE BASE ARM=CAND ...` (2-6 arms, one SPRT each, losers dropped at H0; `bench/README.md`). A race H1 is a screen: confirm it with a normal SPRT before merging.
 
 ## SPRT conventions
 - Defaults (`research/config.toml`, 10+0.1): a gain SPRT is `[0, 10]` with alpha 0.05 and beta 0.2 (a backtest on 28 finished `[0, 5]` tests: about 65% fewer games); fixes and node-identical changes use the non-regression guard `--guard` (`--elo0 -3 --elo1 1`), which keeps beta 0.05. `--alpha`/`--beta` override. `sprt.py start` prints the power card and warns when the cap cannot reach elo1; `sprt.py power` prints it without queueing. `record` saves each match's pair sequence in `research/experiments/ID/pairs.txt`.

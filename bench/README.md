@@ -162,6 +162,9 @@ bench/sprt.py cancel NAME                        # stop it for good
 bench/sprt.py queue [--json] [--all]                  # every match on bawn in all worktrees: state, Elo, LLR, games/min, ETA; stalled ones flagged
 bench/sprt.py autorecord [--dry-run]             # record this worktree's finished matches with no experiment yet (0085b-x -> 0085-x if free)
 bench/sprt.py record NAME ID                     # write research/experiments/ID/{result,sprt}.json + patch.diff
+bench/sprt.py race start 0301 origin/main 0301-a=exp/0301-a 0301-b=exp/0301-b   # 2-6 candidates against one base, one SPRT per arm
+bench/sprt.py race status [RACE]                  # the race, its arms, and the confirm command for each winner
+bench/sprt.py race power --arm-games 4000         # simulated error rates and games per arm, with and without a budget
 python3 bench/test_sprt.py                       # unit tests (parsers, command line, lock, pause/resume, queue, autorecord)
 ```
 
@@ -229,6 +232,46 @@ its own; speed-sensitive changes still belong on bawn. The book is its first 200
 (its disk is shared with VMs), and the local match directory mirrors the remote job, so `status`, `wait`, `queue`,
 `cancel` and `record` work as for bawn (`sprt.json` gets `"machine": "proxmox"`). `pause`/`resume` are bawn only.
 Check the host first (`batch-pool status proxmox`, `pvesm status`, vesper `/health`) and stop a run with `cancel`.
+
+**Racing candidates: `sprt.py race` (bench/race.py).** `race start RACE BASE ARM=CAND ARM=CAND ...` plays 2-6 candidates
+against one base in one job. Each arm is an ordinary SPRT (same bounds, alpha and beta as `start`, default [0, 10], 0.05,
+0.2) with its own pentanomial LLR; the race only schedules them together. One controller holds the machine for the whole
+race (on bawn the SPRT lock: matches queue behind it, it queues behind them) and runs 16 workers, each a fastchess playing
+one game at a time on the P-cores, in batches of 4 pairs (`--batch-pairs`). Each batch goes to the live arm with the fewest
+pairs played or in play, so the arms advance in lockstep and their games share the cores at the same time; pair k of every
+arm is played on opening k of one seeded sample of the book. After each batch the arm's LLR is checked: H0 ends it and its
+share goes to the other arms, H1 ends it as a winner, the cap (or `--arm-games N`, a per-arm budget) ends it undecided.
+Batches of an ended arm still in play are stopped and not counted. Every arm is also a normal match
+(`bench/.work/sprt/ARM.json`, `ARM/` with `config.json`, `games.pgn`, `started`, `finished`), so `status`, `wait`, `queue`,
+`record` (`sprt.json` gets a `race` block; `pairs.txt` as usual) and `autorecord` work on it; name arms NUMBER-slug.
+`sprt.py cancel ARM` drops one arm and the rest play on; `race cancel RACE` stops the race; a killed or interrupted race
+(state in `bench/.work/sprt/_races/RACE/state.json`, saved after every batch) continues with `race resume RACE`; arms cannot
+be paused alone. `--runner batch` plays on the Proxmox slot one batch at a time (32 pairs at the slot's thread count, each
+batch its own `batch-pool` job, removed when it ends), takes `~/.cache/lemonate-sprt-batch.lock` and refuses to start while a
+plain batch match of this worktree still plays.
+
+What the race promises, per arm: P(H1) at a true Elo <= elo0 is about alpha (Wald's approximation, as for every SPRT here;
+at most alpha / (1 - beta) by Ville's inequality for the likelihood ratio; ending an arm without H1, by the budget or by
+hand, can only lower it); P(no H1) at elo1 is about beta, more with `--arm-games`. These rest on the usual SPRT model (pairs
+independent and alike, the pentanomial GSPRT behaving like the simple test it approximates). Across K arms they add up: with
+6 arms that all have no real gain, about 23% of races have at least one H1 (at most 6 x alpha / (1 - beta) = 38%), and a
+winner's Elo is biased up (the winner's curse). So a race H1 is a screen result: `race status` prints a normal
+`sprt.py start ARM-confirm BASE CAND` for it, and only the confirm SPRT counts for merging (a no-gain arm passes both with at
+most about alpha squared). What it does not do: cut the games an arm needs. With the same alpha and beta no test has fewer
+expected games than the SPRT at elo0 or at elo1 (Wald-Wolfowitz), and the only early drop is the SPRT's own H0 bound, so
+without a budget a race uses the games its arms' SPRTs would use one after another; it gets their verdicts side by side
+under the same conditions. Screening more candidates per day takes a budget, which costs power; `race power` simulates it
+(Brownian model of the power card, checked every 4 pairs, 2000 runs per row; [0, 10], beta 0.2):
+
+| true Elo | P(H1), no budget | mean games | P(H1), `--arm-games 4000` | mean games | P(H1), `--arm-games 2000` | mean games |
+|---|---|---|---|---|---|---|
+| -5 | 0.2% | 777 | 0.2% | 776 | 0.1% | 749 |
+| 0 | 4.3% | 1355 | 4.0% | 1297 | 2.9% | 1081 |
+| +5 | 34.8% | 2283 | 27.9% | 1975 | 14.7% | 1435 |
+| +10 | 82.8% | 1958 | 74.4% | 1807 | 48.8% | 1443 |
+| +20 | 99.4% | 905 | 99.4% | 905 | 96.7% | 895 |
+
+A 4000-game budget saves 4-13% of the games for 8 points of power at +10; a 2000-game one saves 20-37% for 34 points.
 
 **chess-test: cutechess, trinomial.** `--runner chess-test` sends the match to the container the
 research gate uses, with the gate's cutechess settings and its 4000-game cap (`[match]`). Engines

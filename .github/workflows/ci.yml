@@ -107,6 +107,7 @@ jobs:
         run: |
           python3 bench/test_bench.py
           python3 bench/test_sprt.py
+          python3 bench/test_race.py
           python3 bench/test_spsa.py
           python3 bench/test_batch.py
           python3 bench/test_candidate.py
