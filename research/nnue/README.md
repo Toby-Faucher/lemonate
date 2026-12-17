@@ -651,3 +651,30 @@ epochs, recipe `nets/net12.json`. Self-play SPRT [0,5] vs net 11d (experiment 01
 external A/B against Stockfish 2700 (experiment 0152): +30.4 ± 17.9 (2000 games each, two seeds). Net 11e (the same
 data without the relabelling, 17% more positions than net 11d) was +4.4 ± 7.6 (experiment 0150, inconclusive). On the
 1M val file (self-play labels) net 12 scores 0.007786 | 0.074425 against 0.007652 | 0.073524 for net 11d.
+
+## Cheap trainer experiments: WDL 0.4, smooth LR decay, deeper labels (2026-12-17)
+
+Three one-flag changes to a net recipe, each off by default (a default run stays bit-identical; `tests/nnue_trainer.rs`
+pins it):
+
+- **WDL share 0.4**: `--wdl 0.4` (the flag already existed; the default is 0.25). Score-only records (result 3, Lichess
+  and Stockfish relabels) ignore it, so it only acts on the self-play part of the mix.
+- **Smooth learning-rate decay**: `--lr-schedule cosine` or `linear`. The rate falls from `--lr` to 0 over the whole run,
+  updated every batch from the share of the run's samples already trained on, instead of the default `step` schedule
+  (x0.3 at 50%, 75% and 90% of the epochs). The epoch log keeps `lr` (the rate at the epoch's start) and adds
+  ` lr_end` at the end of the line (the rate after the epoch's last batch); the last epoch ends at 0.000000.
+- **Deeper labels on a sample**: `relabel-stockfish` takes any UCI engine, so lemonate itself relabels a sample at a
+  higher depth. `--depth N` searches to a depth instead of `--nodes`; `--keep-result` keeps each record's game result (the
+  default makes score-only records); `--orig-out DIR` also writes the unchanged records of exactly the positions that were
+  labelled, so the two arms train on the same positions. Use `--cp-scale 1`, lemonate's scores are already in its own
+  units (the 0.94 is Stockfish's):
+
+  ```text
+  relabel-stockfish --stockfish target/release/lemonate --depth 12 --cp-scale 1 --keep-result \
+      --rate 0.01 --seed 1 --shuffle --threads 4 --orig-out $SAMPLE/orig --out $SAMPLE/deep  DATA_DIR...
+  nnue-trainer --data $SAMPLE/orig --out a.nnue ... --val FIXED_VAL.bin     # same flags for both arms,
+  nnue-trainer --data $SAMPLE/deep --out b.nnue ... --val FIXED_VAL.bin     # compare val_result and val on one file
+  ```
+
+  The tool drops in-check, dead-drawn, mate and (unless `--keep-tactical`) capture/promotion-best-move positions, in both
+  output directories alike. `--limit` stops at a file boundary, so size the sample with `--rate`.

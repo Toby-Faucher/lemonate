@@ -104,6 +104,8 @@ fn default_run_is_identical_to_the_trainer_without_the_flags() {
         ["--loss-power", "2"],
         ["--sam-rho", "0"],
         ["--arch", "v2"],
+        ["--lr-schedule", "step"],
+        ["--wdl", "0.25"],
     ] {
         let (n, f) = train("off", &off);
         assert_eq!(
@@ -118,11 +120,14 @@ fn default_run_is_identical_to_the_trainer_without_the_flags() {
 #[test]
 fn each_flag_trains_and_the_engine_loads_the_net() {
     let default = (REFERENCE_NET_HASH, REFERENCE_F32_HASH);
-    let runs: [(&str, &[&str]); 5] = [
+    let runs: [(&str, &[&str]); 8] = [
         ("avg", &["--avg-last", "2"]),
         ("sam", &["--sam-rho", "0.05"]),
         ("sparse", &["--init-sparse"]),
         ("power", &["--loss-power", "2.4"]),
+        ("wdl", &["--wdl", "0.4"]),
+        ("cosine", &["--lr-schedule", "cosine"]),
+        ("linear", &["--lr-schedule", "linear"]),
         (
             "all",
             &["--avg-last", "2", "--init-sparse", "--loss-power", "2.4"],
@@ -207,6 +212,27 @@ fn float_eval(w: &[f32], arch: InputArch, board: &Board) -> f32 {
 /// the engine's evaluation (from scratch and incrementally along a game with castling and king
 /// walks across the d/e line) matches the trainer's float weights within quantisation error.
 #[test]
+fn smooth_lr_schedules_decay_within_the_epochs_and_end_at_zero() {
+    let (_, _, step) = train_logged("lr-step", &[]);
+    assert!(!step.contains("lr_end"), "the step log changed:\n{step}");
+    for name in ["cosine", "linear"] {
+        let (_, _, log) = train_logged(name, &["--lr-schedule", name]);
+        let epochs: Vec<&str> = log.lines().filter(|l| l.starts_with("epoch")).collect();
+        assert_eq!(epochs.len(), 3, "{log}");
+        // the run starts at --lr and the last batch's rate is 0; each epoch ends below its start
+        assert!(epochs[0].contains(" lr 0.001000 "), "{name}: {}", epochs[0]);
+        assert!(
+            epochs[2].ends_with(" lr_end 0.000000"),
+            "{name}: {}",
+            epochs[2]
+        );
+        for l in &epochs[..2] {
+            assert!(!l.ends_with(" lr_end 0.000000"), "{name}: {l}");
+        }
+    }
+}
+
+#[test]
 fn v3_net_trains_and_the_engine_evaluates_it_like_the_trainer() {
     let arch = InputArch::Mirrored { king_buckets: 4 };
     let (net, f32s) = train("v3", &["--arch", "v3", "--king-buckets", "4"]);
@@ -272,6 +298,7 @@ fn bad_flag_values_are_refused() {
         &["--loss-power", "NaN"],
         &["--lr", "0"],
         &["--wdl", "2"],
+        &["--lr-schedule", "exp"],
         &["--validation", "1"],
         &["--threads", "0"],
         &["--epochs", "0"],

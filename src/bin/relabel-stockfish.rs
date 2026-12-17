@@ -1,16 +1,21 @@
 //! Rescores lemonate's own training positions with Stockfish, as score-only records.
 //!
 //! ```text
-//! relabel-stockfish --stockfish PATH --out DIR [--nodes 5000] [--threads 4] [--rate 1.0] [--seed 1]
-//!     [--cp-scale 0.94] [--max-score 4000] [--hash 16] [--keep-tactical] [--shuffle] [--limit N] INPUT...
+//! relabel-stockfish --stockfish PATH --out DIR [--nodes 5000 | --depth N] [--threads 4] [--rate 1.0] [--seed 1]
+//!     [--cp-scale 0.94] [--max-score 4000] [--hash 16] [--keep-tactical] [--shuffle] [--limit N]
+//!     [--keep-result] [--orig-out DIR] INPUT...
 //! ```
+//!
+//! Any UCI engine will do, `PATH` need not be Stockfish: `--stockfish target/release/lemonate
+//! --depth 14 --cp-scale 1 --keep-result --orig-out DIR` relabels a sample with lemonate's own deeper search and
+//! keeps the game results (see "Deeper labels on a sample" in `research/nnue/README.md`).
 //!
 //! `INPUT` is a chunk file or a directory of `chunk-*.bin` files (symlinks are followed) in the
 //! 32-byte format of `lemonate::nnue::data`. Per input file the tool writes `DIR/NAME.bin` holding
 //! the sampled positions it could label, as `RESULT_NONE` records (like `import-lichess-evals`):
 //! the trainer fits them on the score alone, with the labels of an engine that is not lemonate on
 //! exactly the positions lemonate searches. The board, game id and king squares are copied; the
-//! score and result are replaced.
+//! score and result are replaced (`--keep-result` keeps the result).
 //!
 //! The record has no side to move, castling rights, en passant square or move counters (it is
 //! side-to-move relative: the side to move is "White"). Stockfish is given the board as White to
@@ -39,7 +44,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: relabel-stockfish --stockfish PATH --out DIR [--nodes 5000] [--threads 4] \
-[--rate 1.0] [--seed 1] [--cp-scale 0.94] [--max-score 4000] [--hash 16] [--keep-tactical] [--shuffle] [--limit N] INPUT...";
+[--rate 1.0] [--seed 1] [--cp-scale 0.94] [--max-score 4000] [--hash 16] [--keep-tactical] [--shuffle] [--limit N] \
+[--depth N] [--keep-result] [--orig-out DIR] INPUT...";
 
 #[derive(Debug, Clone, PartialEq)]
 struct Config {
@@ -57,6 +63,12 @@ struct Config {
     shuffle: bool,
     /// Stop taking new input files after this many positions have been labelled (0: no limit).
     limit: u64,
+    /// Search to this depth instead of `nodes` (0: use `nodes`).
+    depth: u32,
+    /// Keep each record's game result instead of making it a score-only record.
+    keep_result: bool,
+    /// Also write the unchanged records of the positions that were labelled, under the same names.
+    orig_out: Option<PathBuf>,
     inputs: Vec<PathBuf>,
 }
 
@@ -74,8 +86,12 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
         keep_tactical: false,
         shuffle: false,
         limit: 0,
+        depth: 0,
+        keep_result: false,
+        orig_out: None,
         inputs: Vec::new(),
     };
+    let mut nodes_given = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -90,9 +106,12 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
                 .map_err(|_| format!("{name}: '{s}' is not a number"))
         };
         match a {
-            "--stockfish" => cfg.stockfish = val(a)?.into(),
+            "--stockfish" | "--engine" => cfg.stockfish = val(a)?.into(),
             "--out" => cfg.out = val(a)?.into(),
-            "--nodes" => cfg.nodes = num(a, val(a)?)? as u64,
+            "--nodes" => {
+                cfg.nodes = num(a, val(a)?)? as u64;
+                nodes_given = true;
+            }
             "--threads" => cfg.threads = num(a, val(a)?)? as usize,
             "--rate" => cfg.rate = num(a, val(a)?)?,
             "--seed" => cfg.seed = num(a, val(a)?)? as u64,
@@ -100,6 +119,9 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             "--max-score" => cfg.max_score = num(a, val(a)?)? as i16,
             "--hash" => cfg.hash = num(a, val(a)?)? as u32,
             "--limit" => cfg.limit = num(a, val(a)?)? as u64,
+            "--depth" => cfg.depth = num(a, val(a)?)? as u32,
+            "--orig-out" => cfg.orig_out = Some(val(a)?.into()),
+            "--keep-result" => cfg.keep_result = true,
             "--keep-tactical" => cfg.keep_tactical = true,
             "--shuffle" => cfg.shuffle = true,
             s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}")),
@@ -113,12 +135,31 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
     {
         return Err(USAGE.into());
     }
-    if cfg.nodes == 0 || cfg.threads == 0 || !(cfg.rate > 0.0 && cfg.rate <= 1.0) {
+    if (cfg.nodes == 0 && cfg.depth == 0)
+        || cfg.threads == 0
+        || !(cfg.rate > 0.0 && cfg.rate <= 1.0)
+    {
         return Err(format!(
             "--nodes and --threads must be positive and --rate in (0, 1]\n{USAGE}"
         ));
     }
+    if nodes_given && cfg.depth > 0 {
+        return Err(format!(
+            "--depth and --nodes are two ways to limit the search; give one\n{USAGE}"
+        ));
+    }
     Ok(cfg)
+}
+
+impl Config {
+    /// The `go` limit of a search: `depth N` when `--depth` was given, else `nodes N`.
+    fn limit_text(&self) -> String {
+        if self.depth > 0 {
+            format!("depth {}", self.depth)
+        } else {
+            format!("nodes {}", self.nodes)
+        }
+    }
 }
 
 /// The placement field plus ` w - - 0 1` for a record, read as White (the side to move) to move.
@@ -250,9 +291,9 @@ impl Sf {
         }
     }
 
-    /// (score, best move) of a `go nodes` search of `fen`.
-    fn search(&mut self, fen: &str, nodes: u64) -> Result<(Option<Score>, String), String> {
-        self.send(&format!("position fen {fen}\ngo nodes {nodes}"))?;
+    /// (score, best move) of a `go` search of `fen` with `limit` (`nodes N` or `depth N`).
+    fn search(&mut self, fen: &str, limit: &str) -> Result<(Option<Score>, String), String> {
+        self.send(&format!("position fen {fen}\ngo {limit}"))?;
         let mut line = String::new();
         let mut score = None;
         loop {
@@ -342,7 +383,7 @@ fn label(cfg: &Config, sf: &mut Sf, cb: &ChessBoard) -> Result<Result<ChessBoard
     if board.is_insufficient_material() {
         return Ok(Err(Skip::DeadDraw));
     }
-    let (score, best) = sf.search(&fen, cfg.nodes)?;
+    let (score, best) = sf.search(&fen, &cfg.limit_text())?;
     let Some(score) = score else {
         return Ok(Err(Skip::NoScore));
     };
@@ -356,7 +397,11 @@ fn label(cfg: &Config, sf: &mut Sf, cb: &ChessBoard) -> Result<Result<ChessBoard
     let s = (f64::from(cp) * cfg.cp_scale).round().clamp(-max, max) as i16;
     Ok(Ok(ChessBoard {
         score: s,
-        result: RESULT_NONE,
+        result: if cfg.keep_result {
+            cb.result
+        } else {
+            RESULT_NONE
+        },
         ..*cb
     }))
 }
@@ -413,6 +458,17 @@ fn process_file(cfg: &Config, sf: &mut Sf, path: &Path, counts: &Counts) -> Resu
         ));
     }
     let mut w = BufWriter::new(File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?);
+    // The unchanged records of the labelled positions, for a paired comparison.
+    let orig = match &cfg.orig_out {
+        Some(dir) => {
+            let tmp = dir.join(format!("{name}.tmp"));
+            let w =
+                BufWriter::new(File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?);
+            Some((w, tmp, dir.join(&name)))
+        }
+        None => None,
+    };
+    let mut orig = orig;
     for (idx, rec) in data.as_chunks::<RECORD_SIZE>().0.iter().enumerate() {
         if !sampled(cfg.seed, &name, idx as u64, cfg.rate) {
             continue;
@@ -423,6 +479,10 @@ fn process_file(cfg: &Config, sf: &mut Sf, path: &Path, counts: &Counts) -> Resu
             Ok(out) => {
                 w.write_all(&out.to_bytes())
                     .map_err(|e| format!("{}: {e}", tmp.display()))?;
+                if let Some((ow, otmp, _)) = orig.as_mut() {
+                    ow.write_all(rec)
+                        .map_err(|e| format!("{}: {e}", otmp.display()))?;
+                }
                 counts.labelled.fetch_add(1, Ordering::Relaxed);
             }
             Err(skip) => {
@@ -440,6 +500,13 @@ fn process_file(cfg: &Config, sf: &mut Sf, path: &Path, counts: &Counts) -> Resu
     }
     w.flush().map_err(|e| format!("{}: {e}", tmp.display()))?;
     drop(w);
+    // The originals first: an output that exists means its originals do too, so a resumed run
+    // never skips a file whose pair is missing.
+    if let Some((mut ow, otmp, odest)) = orig {
+        ow.flush().map_err(|e| format!("{}: {e}", otmp.display()))?;
+        drop(ow);
+        std::fs::rename(&otmp, &odest).map_err(|e| format!("rename {}: {e}", otmp.display()))?;
+    }
     std::fs::rename(&tmp, &dest).map_err(|e| format!("rename {}: {e}", tmp.display()))?;
     counts.files_done.fetch_add(1, Ordering::Relaxed);
     Ok(())
@@ -464,6 +531,9 @@ fn summary(counts: &Counts, secs: f64) -> String {
 
 fn run(cfg: &Config) -> Result<Counts, String> {
     std::fs::create_dir_all(&cfg.out).map_err(|e| format!("{}: {e}", cfg.out.display()))?;
+    if let Some(dir) = &cfg.orig_out {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
     let mut files = input_files(&cfg.inputs)?;
     if cfg.shuffle {
         files.sort_by_key(|p| mix(cfg.seed ^ name_hash(&p.to_string_lossy())));
@@ -473,11 +543,11 @@ fn run(cfg: &Config) -> Result<Counts, String> {
         .filter(|p| !cfg.out.join(out_name(p)).exists())
         .collect();
     eprintln!(
-        "{} input files, {} still to do, {} threads, {} nodes",
+        "{} input files, {} still to do, {} threads, go {}",
         files.len(),
         todo.len(),
         cfg.threads,
-        cfg.nodes
+        cfg.limit_text()
     );
     let counts = Counts::default();
     let next = AtomicUsize::new(0);
@@ -639,6 +709,18 @@ mod tests {
         ))
         .unwrap();
         assert_eq!((c.nodes, c.threads, c.inputs.len()), (2000, 3, 2));
+        assert_eq!(c.limit_text(), "nodes 2000");
+        // the old behaviour is the default: nodes, score-only records, no originals
+        assert_eq!((c.depth, c.keep_result, c.orig_out), (0, false, None));
+        let d = parse_from(&a(
+            "--engine lem --out o --depth 14 --keep-result --orig-out p x",
+        ))
+        .unwrap();
+        assert_eq!(d.stockfish, PathBuf::from("lem"));
+        assert_eq!(d.limit_text(), "depth 14");
+        assert_eq!((d.keep_result, d.orig_out), (true, Some("p".into())));
+        let e = parse_from(&a("--stockfish sf --out o --nodes 100 --depth 9 x")).unwrap_err();
+        assert!(e.contains("--depth and --nodes"), "{e}");
         let e = parse_from(&a("--stockfish sf --out o")).unwrap_err();
         assert!(e.starts_with("usage:"), "{e}");
         let e = parse_from(&a("--stockfish sf --out o --rate 0 x")).unwrap_err();
@@ -659,9 +741,11 @@ while read -r line; do
     isready) echo readyok;;
     "position fen "*) fen=${line#position fen };;
     "go "*)
+      cp=17
+      case "$line" in "go depth "*) cp=40;; esac
       case "$fen" in
         4k3*) echo "info depth 3 score mate 3 nodes 10"; echo "bestmove e1d1";;
-        *) echo "info depth 3 score cp 17 nodes 10 pv e1d1"
+        *) echo "info depth 3 score cp $cp nodes 10 pv e1d1"
            echo "info depth 4 score cp 23 lowerbound nodes 12"
            echo "bestmove e1d1";;
       esac;;
@@ -717,6 +801,75 @@ done
         // a second run finds the output and does nothing
         let again = run(&cfg).unwrap();
         assert_eq!(again.read.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deeper_relabel_keeps_results_and_writes_the_unchanged_pairs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("relabel-depth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        let sf = dir.join("fake-uci.sh");
+        std::fs::write(&sf, FAKE_UCI).unwrap();
+        std::fs::set_permissions(&sf, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "4k3/8/8/8/8/8/4P3/4K3 w - - 0 1",
+            "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 2 3",
+        ];
+        let mut inputs = Vec::new();
+        let mut bytes = Vec::new();
+        for (i, f) in fens.iter().enumerate() {
+            // score 5, game result 2 (a win for the side to move): both must survive or not as asked
+            let cb = ChessBoard::from_board(&Board::from_fen(f).unwrap(), 5, 2);
+            assert_eq!(cb.result, 2, "{i}");
+            inputs.push(cb);
+            bytes.extend_from_slice(&cb.to_bytes());
+        }
+        std::fs::write(dir.join("in/chunk-0.bin"), &bytes).unwrap();
+        let cfg = parse_from(&[
+            "--stockfish".into(),
+            sf.display().to_string(),
+            "--out".into(),
+            dir.join("out").display().to_string(),
+            "--orig-out".into(),
+            dir.join("orig").display().to_string(),
+            "--depth".into(),
+            "9".into(),
+            "--cp-scale".into(),
+            "1".into(),
+            "--keep-result".into(),
+            "--threads".into(),
+            "1".into(),
+            dir.join("in").display().to_string(),
+        ])
+        .unwrap();
+        let counts = run(&cfg).unwrap();
+        assert_eq!(counts.labelled.load(Ordering::Relaxed), 2);
+        assert_eq!(counts.mate.load(Ordering::Relaxed), 1);
+        let read = |p: &str| {
+            let bytes = std::fs::read(dir.join(p)).unwrap();
+            let (recs, rest) = bytes.as_chunks::<RECORD_SIZE>();
+            assert!(rest.is_empty(), "{p}");
+            recs.iter().map(ChessBoard::from_bytes).collect::<Vec<_>>()
+        };
+        let relabelled = read("out/in__chunk-0.bin");
+        let originals = read("orig/in__chunk-0.bin");
+        // the labelled positions are the first and the third; the mate one is in neither file
+        assert_eq!(originals, vec![inputs[0], inputs[2]]);
+        assert_eq!(relabelled.len(), 2);
+        for (new, old) in relabelled.iter().zip(&originals) {
+            // `go depth` got the depth engine's score (40, unscaled); the result is kept
+            assert_eq!((new.score, new.result), (40, 2));
+            assert_eq!(
+                ChessBoard {
+                    score: old.score,
+                    ..*new
+                },
+                *old
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

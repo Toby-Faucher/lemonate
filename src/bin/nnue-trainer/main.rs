@@ -31,6 +31,9 @@
 //!   each perspective's board mirrored so its king is on files a-d, and N king buckets (1, 2 or
 //!   4, by that king's rank; default 1) of 768 inputs each. The net is written as a v3 file.
 //!   `--arch v2` (the default) is the plain 768 inputs.
+//! - `--lr-schedule cosine|linear`: decay the learning rate smoothly, every batch, from `--lr` to
+//!   0 over the whole run (by the share of the training samples seen), instead of the default
+//!   `step` schedule (x0.3 at 50%, 75% and 90% of the epochs).
 //!
 //! Every run logs the validation loss against the blended target (`val`, the quantity trained
 //! on) and against the game result alone (`val_result`).
@@ -92,6 +95,28 @@ struct Config {
     stream_chunk: usize,
     /// Input feature set (`--arch`, `--king-buckets`).
     arch: InputArch,
+    /// How the learning rate falls over the run (`--lr-schedule`).
+    lr_schedule: LrSchedule,
+}
+
+/// The learning-rate schedule: `Step` is the long-standing default (per epoch), the others are
+/// smooth, evaluated per batch from the share of the run's samples already trained on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LrSchedule {
+    Step,
+    Cosine,
+    Linear,
+}
+
+impl LrSchedule {
+    fn parse(name: &str) -> Option<LrSchedule> {
+        match name {
+            "step" => Some(LrSchedule::Step),
+            "cosine" => Some(LrSchedule::Cosine),
+            "linear" => Some(LrSchedule::Linear),
+            _ => None,
+        }
+    }
 }
 
 impl Default for Config {
@@ -120,6 +145,7 @@ impl Default for Config {
             shuffle_buffer: stream::DEFAULT_SHUFFLE_BUFFER,
             stream_chunk: stream::DEFAULT_CHUNK,
             arch: InputArch::Plain,
+            lr_schedule: LrSchedule::Step,
         }
     }
 }
@@ -128,6 +154,7 @@ const USAGE: &str = "usage: nnue-trainer --data DIR [--data DIR ...] --out FILE 
 [--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N] \
 [--init FILE.f32 [--replicate-output]] [--avg-last N] [--init-sparse] [--loss-power 2.0] \
 [--val FILE.bin] [--dedupe] [--sam-rho 0] [--arch v2|v3] [--king-buckets 1|2|4] \
+[--lr-schedule step|cosine|linear] \
 [--stream [--shuffle-buffer 50000000] [--stream-chunk 65536]]
        nnue-trainer --data DIR [--data DIR ...] --stats [--limit N]";
 
@@ -192,6 +219,10 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             "--loss-power" => cfg.loss_power = v.parse().map_err(|_| bad.clone())?,
             "--sam-rho" => cfg.sam_rho = v.parse().map_err(|_| bad.clone())?,
             "--arch" => arch_name = v.clone(),
+            "--lr-schedule" => {
+                cfg.lr_schedule = LrSchedule::parse(v)
+                    .ok_or_else(|| format!("--lr-schedule {v} must be step, cosine or linear"))?
+            }
             "--king-buckets" => king_buckets = Some(v.parse().map_err(|_| bad.clone())?),
             "--shuffle-buffer" => {
                 cfg.shuffle_buffer = v.parse().map_err(|_| bad.clone())?;
@@ -1136,11 +1167,23 @@ impl Adam {
     }
 }
 
-/// Learning rate for `epoch` (0-based): full rate, then x0.3 at 50%, 75% and 90% of the run.
+/// Learning rate for `epoch` (0-based) of the `step` schedule: full rate, then x0.3 at 50%, 75%
+/// and 90% of the run.
 fn lr_at(cfg: &Config, epoch: usize) -> f32 {
     let f = epoch as f32 / cfg.epochs as f32;
     let drops = [0.5, 0.75, 0.9].iter().filter(|&&d| f >= d).count();
     cfg.lr * 0.3f32.powi(drops as i32)
+}
+
+/// Learning rate when a share `progress` (0 to 1) of the run's samples has been trained on:
+/// `lr_at` of the epoch for `step`, `lr` falling to 0 along a half cosine or a line otherwise.
+fn lr_at_progress(cfg: &Config, epoch: usize, progress: f64) -> f32 {
+    let p = progress.clamp(0.0, 1.0);
+    match cfg.lr_schedule {
+        LrSchedule::Step => lr_at(cfg, epoch),
+        LrSchedule::Cosine => cfg.lr * (0.5 * (1.0 + (std::f64::consts::PI * p).cos())) as f32,
+        LrSchedule::Linear => cfg.lr * (1.0 - p) as f32,
+    }
 }
 
 /// The engine's v2 file (see `lemonate::nnue::NetHeader`): the 32-byte header, then little-endian
@@ -1579,11 +1622,17 @@ fn run_epochs(
     let mut avg = WeightAvg::new(params);
     let mut export = p.clone();
 
+    // Samples per run, for the smooth schedules (a batch counts as the samples it holds, so the
+    // streaming mode's uneven batches still end the run at 0).
+    let run_samples = (cfg.epochs * n_train).max(1) as f64;
+    let mut seen = 0usize;
     for epoch in 0..cfg.epochs {
         let te = Instant::now();
-        let lr = lr_at(cfg, epoch);
+        let lr = lr_at_progress(cfg, epoch, seen as f64 / run_samples);
         let mut train_loss = 0f64;
         epoch_batches(epoch, &mut |batch: Batch| {
+            let lr = lr_at_progress(cfg, epoch, seen as f64 / run_samples);
+            seen += batch.len();
             train_loss += batch_gradient(arch, &p, batch, wdl, power, &mut grads, &mut total);
             if cfg.sam_rho > 0.0 {
                 // SAM: the step uses the gradient at the perturbed weights, then the weights
@@ -1598,8 +1647,16 @@ fn run_epochs(
         })?;
         let (val_now, val_result) = val_losses_for(arch, &p, val, wdl, power, cfg.threads);
         let secs = te.elapsed().as_secs_f64();
+        // A smooth schedule moves within the epoch: say where it ended.
+        let lr_end = match cfg.lr_schedule {
+            LrSchedule::Step => String::new(),
+            _ => format!(
+                " lr_end {:.6}",
+                lr_at_progress(cfg, epoch, seen as f64 / run_samples)
+            ),
+        };
         eprintln!(
-            "epoch {:>3}/{} lr {lr:.6} train {:.6} val {val_now:.6} val_result {val_result:.6} {secs:.1} s ({:.0} pos/s)",
+            "epoch {:>3}/{} lr {lr:.6} train {:.6} val {val_now:.6} val_result {val_result:.6} {secs:.1} s ({:.0} pos/s){lr_end}",
             epoch + 1,
             cfg.epochs,
             train_loss / n_train as f64,
@@ -2491,6 +2548,67 @@ mod tests {
         assert_eq!((val.len(), games), (0, 0));
         // Validation 0: no set.
         assert_eq!(split_by_game(legacy(10), 0.0, &mut Rng(1)).0.len(), 0);
+    }
+
+    #[test]
+    fn lr_schedule_flag_is_validated_and_defaults_to_step() {
+        assert_eq!(parse(&[]).unwrap().lr_schedule, LrSchedule::Step);
+        for (name, want) in [
+            ("step", LrSchedule::Step),
+            ("cosine", LrSchedule::Cosine),
+            ("linear", LrSchedule::Linear),
+        ] {
+            assert_eq!(parse(&["--lr-schedule", name]).unwrap().lr_schedule, want);
+        }
+        assert_eq!(
+            parse(&["--lr-schedule", "exp"]).unwrap_err(),
+            "--lr-schedule exp must be step, cosine or linear"
+        );
+        assert_eq!(
+            parse(&["--lr-schedule"]).unwrap_err(),
+            "--lr-schedule needs a value"
+        );
+    }
+
+    #[test]
+    fn lr_schedules_fall_from_the_base_rate_to_zero() {
+        let cfg = |s| Config {
+            lr: 0.001,
+            epochs: 10,
+            lr_schedule: s,
+            ..Config::default()
+        };
+        // step: the epoch's rate whatever the progress inside it (the old behaviour)
+        let step = cfg(LrSchedule::Step);
+        for epoch in 0..10 {
+            assert_eq!(lr_at_progress(&step, epoch, 0.37), lr_at(&step, epoch));
+        }
+        assert_eq!(lr_at(&step, 0), 0.001);
+        assert_eq!(lr_at(&step, 5), 0.001 * 0.3);
+        let linear = cfg(LrSchedule::Linear);
+        let cosine = cfg(LrSchedule::Cosine);
+        for (p, lin, cos) in [
+            (0.0, 0.001, 0.001),
+            (0.25, 0.00075, 0.000_853_553),
+            (0.5, 0.0005, 0.0005),
+            (1.0, 0.0, 0.0),
+        ] {
+            let (l, c) = (lr_at_progress(&linear, 0, p), lr_at_progress(&cosine, 0, p));
+            assert!((l - lin).abs() < 1e-8, "linear at {p}: {l}");
+            assert!((c - cos).abs() < 1e-8, "cosine at {p}: {c}");
+        }
+        // never below 0 or above the base rate, even past the end of the run
+        for s in [&linear, &cosine] {
+            assert_eq!(lr_at_progress(s, 9, 1.5), 0.0);
+            assert_eq!(lr_at_progress(s, 0, -0.5), 0.001);
+        }
+        // and falling all the way
+        let mut last = f32::MAX;
+        for k in 0..=100 {
+            let l = lr_at_progress(&cosine, 0, f64::from(k) / 100.0);
+            assert!(l <= last, "cosine rose at {k}: {l} > {last}");
+            last = l;
+        }
     }
 
     fn parse(extra: &[&str]) -> Result<Config, String> {
