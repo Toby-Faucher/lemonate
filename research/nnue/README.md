@@ -621,7 +621,11 @@ nice -n 19 target/release/import-binpack --out DIR [--shards 64] [--cp-scale aut
   173,249 promotions), and every chain ends on the byte where the next one starts, 1 MB block after block. Two points differ
   from `docs/binpack.md`: the score code holds `current + previous` (the document says `-previous - current`, which gives scores
   that stop agreeing with Stockfish within a few plies), in 16-bit arithmetic (the marker `VALUE_NONE`, 32002, is a sum that
-  wraps). Moves are the same pseudo-legal piece and destination indices in check as anywhere else.
+  wraps). Moves are the same pseudo-legal piece and destination indices in check as anywhere else. One more rule
+  came from the 5000-node file (the smallnet file has no such case): **the en passant square is a destination only if
+  the capture is legal for at least one pawn**. A pawn pinned to its king (or a king in check that the capture does not
+  resolve) does not count; a decoder that offers the square whenever a pawn attacks it reads one bit too many at that
+  move and loses the rest of the chain. It happens about once in 20 million entries, and the first case is in block 113.
 - **Filters** (the Lichess importer's): `VALUE_NONE` (the generators write it for positions they do not want trained on,
   among them most of those in check), the side to move in check, dead drawn material, a best move that captures
   (en passant included) or promotes, and mate scores (`|score| >= 31000`). Records keep the **game result** (loss 0, draw 1,
@@ -652,8 +656,18 @@ nice -n 19 target/release/import-binpack --out DIR [--shards 64] [--cp-scale aut
   second to twelfth and the later entries of a chain alike, which is how the sign of the score code was found), and
   the sign of the game result in 1,552 of 1,556 decisive games. The stored move is Stockfish's own choice in 29%: the
   moves are those of the games, not a search.
-- **Taking a share of a large file.** The 5000-node set is `data_pv-2_diff-100_nodes-5000.binpack` (31,580,023,731 bytes;
-  not downloaded yet). About 600M positions of it:
+- **The 5000-node file** (`data_pv-2_diff-100_nodes-5000.binpack`, 31,580,023,731 bytes, 30,176 blocks; 2026-12-17).
+  The whole file decodes: **10,284,450,101 entries in 362,068,635 chains**, the blocks ending exactly on the file's last
+  byte, in 562 s on four E-cores at nice 19. Every one of the 10.28 billion moves is legal (`Pos::is_legal`: no move leaves
+  its king attacked, castlings included), and lemonate's own move generator agrees on every 997th entry (10,300,382
+  entries, no illegal move). Counts of what the importer's filters would do: 0 `VALUE_NONE`, 0 mate scores, 997,946,522 in
+  check, 7,277 dead draws, 1,655,099,002 best moves that capture or promote, **7,631,397,300 kept (74.2%)**; 18,944,386
+  castlings, 6,420,139 en passant captures, 40,565,474 promotions. `--fit-scale` (64 blocks, 2.6 s): K = 304.0 on 16.6M
+  positions (mean squared error 0.034), factor **0.8389**, and it sizes the file at 10.50 billion entries with 74.3% kept
+  (2% over, 0.1 points off). The importer end to end, one E-core: `--target-positions 3000000` read all 10.28 billion
+  entries in 1,393 s (7.4M entries/s) and wrote 2,933,015 positions (loss/draw/win 0.77M / 1.39M / 0.77M; 18,234 scores
+  clamped to +-4000). After the factor the mean absolute score is 564 and 20% of the positions are beyond 1000 (the smallnet file's 90% clamp).
+- **Taking a share of a large file.** About 600M positions of the 5000-node set:
 
   ```bash
   target/release/import-binpack --fit-scale ~/data/lemonate-nnue/sf-binpack/raw/data_pv-2_diff-100_nodes-5000.binpack
@@ -662,8 +676,8 @@ nice -n 19 target/release/import-binpack --out DIR [--shards 64] [--cp-scale aut
       ~/data/lemonate-nnue/sf-binpack/raw/data_pv-2_diff-100_nodes-5000.binpack
   ```
 
-  The conversion reads the whole file once, at 2 to 3M entries per second per core (a file of 10 billion entries takes
-  an hour or so; the number of entries of the 5000-node file is in the `--fit-scale` output). Skip `dfrc_n5000.binpack` (Chess960 starts; lemonate plays standard chess; the decoder has not been
+  The conversion reads the whole file once, at about 7M entries per second per core when it samples (25 minutes for the
+  10.28 billion entries of this file) and 2 to 3M when it keeps most of them (an hour or so). Skip `dfrc_n5000.binpack` (Chess960 starts; lemonate plays standard chess; the decoder has not been
   run on it).
 - **Tests.** `src/nnue/binpack.rs` (a writer in the tests: random legal games from five starts, with castling, en passant
   and promotions favoured, round-trip through the format and compared with the board's own records; corrupted bytes give

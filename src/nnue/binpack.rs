@@ -41,7 +41,13 @@
 //! score" marker, 32002 ([`VALUE_NONE`]), is stored as a sum that does not fit 16 bits.
 //! `ply_result` is the ply in the low 14 bits and the result of the stem's side to move (loss,
 //! draw, win) in the top 2. Moves are always the index of the piece and then of its
-//! pseudo-legal destination, whether or not the side to move is in check.
+//! pseudo-legal destination, whether or not the side to move is in check or the piece is pinned,
+//! with one exception: the en passant square is a destination only if the en passant capture
+//! is legal for at least one pawn (a pawn pinned to its king, or a king in check that the
+//! capture does not resolve, does not count). A reader that offers it whenever a pawn attacks
+//! the square reads one bit too many there and loses the rest of the chain; this happens once in
+//! about 20 million entries (the first case in `data_pv-2_diff-100_nodes-5000.binpack` is in
+//! block 113).
 //!
 //! Piece nibbles: `0..=11` are P p N n B b R r Q q K k (even white, odd black); `12` is a
 //! pawn that may be captured en passant, `13` and `14` a white and a black rook that still has
@@ -472,6 +478,42 @@ impl Pos {
         }
     }
 
+    /// Whether `mv` is a legal move here: it passes [`Pos::check_move`], does not leave the mover's
+    /// king attacked and, for a castling move, the king is not in check, does not cross an attacked
+    /// square and the squares between king and rook are empty.
+    pub fn is_legal(&self, mv: PackedMove) -> bool {
+        if self.check_move(mv).is_err() {
+            return false;
+        }
+        let us = self.stm;
+        if mv.kind != MoveKind::Castle {
+            let mut after = self.clone();
+            after.apply(mv);
+            return !after.king_attacked(us);
+        }
+        if self.king_attacked(us) {
+            return false;
+        }
+        let rank = mv.from / 8 * 8;
+        let long = mv.to < mv.from;
+        let king_to = rank + if long { 2 } else { 6 };
+        let rook_to = rank + if long { 3 } else { 5 };
+        let lo = mv.from.min(mv.to).min(king_to).min(rook_to);
+        let hi = mv.from.max(mv.to).max(king_to).max(rook_to);
+        if (lo..=hi)
+            .any(|sq| sq != mv.from && sq != mv.to && self.mailbox[usize::from(sq)] != EMPTY)
+        {
+            return false;
+        }
+        // The king's way, its start square included, is not attacked.
+        (mv.from.min(king_to)..=mv.from.max(king_to)).all(|sq| {
+            let mut p = self.clone();
+            p.remove(mv.from);
+            p.put(sq, us, KING);
+            !p.king_attacked(us)
+        })
+    }
+
     /// Checks that `mv` can be made here: it moves a piece of the side to move, never onto one
     /// of its own pieces (a castling move onto its own rook apart), and its kind fits the piece.
     /// The decoder only makes such moves; a stem's is read as it is, so it is checked.
@@ -495,6 +537,29 @@ impl Pos {
         } else {
             Err(format!("{} is not a {:?} move here", mv.uci(), mv.kind))
         }
+    }
+
+    /// Whether one of the pawns in `capturers` may capture en passant on `target` without leaving
+    /// its king in check (a pinned pawn, a king in check). The writers set the en passant square
+    /// only then, so a pawn that could capture only illegally does not get it as a destination.
+    fn en_passant_is_legal(&self, target: u8, capturers: u64) -> bool {
+        let mut rest = capturers;
+        while rest != 0 {
+            let from = rest.trailing_zeros() as u8;
+            rest &= rest - 1;
+            let mut after = self.clone();
+            after.stm = 1 - self.stm;
+            after.apply(PackedMove {
+                from,
+                to: target,
+                kind: MoveKind::EnPassant,
+                promo: 0,
+            });
+            if !after.king_attacked(1 - self.stm) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Makes `mv`, which must have come from this position's decoder (or passed `check_move`).
@@ -538,11 +603,10 @@ impl Pos {
                 }
                 if moved & 7 == PAWN && mv.from.abs_diff(mv.to) == 16 {
                     let target = (mv.from + mv.to) / 2;
-                    if pawn_attacks(target, us)
+                    let capturers = pawn_attacks(target, us)
                         & self.by_color[usize::from(them)]
-                        & self.by_type[usize::from(PAWN)]
-                        != 0
-                    {
+                        & self.by_type[usize::from(PAWN)];
+                    if capturers != 0 && self.en_passant_is_legal(target, capturers) {
                         self.ep = target;
                     }
                 }
@@ -553,7 +617,12 @@ impl Pos {
 
     /// Whether the side to move is in check.
     pub fn in_check(&self) -> bool {
-        let us = usize::from(self.stm);
+        self.king_attacked(self.stm)
+    }
+
+    /// Whether the king of colour `color` (0 White, 1 Black) is attacked.
+    fn king_attacked(&self, color: u8) -> bool {
+        let us = usize::from(color);
         let kings = self.by_color[us] & self.by_type[usize::from(KING)];
         if kings == 0 {
             return false;
@@ -564,7 +633,7 @@ impl Pos {
         let t = &self.by_type;
         let diag = t[usize::from(BISHOP)] | t[usize::from(QUEEN)];
         let line = t[usize::from(ROOK)] | t[usize::from(QUEEN)];
-        them & (pawn_attacks(ksq, self.stm) & t[usize::from(PAWN)]
+        them & (pawn_attacks(ksq, color) & t[usize::from(PAWN)]
             | knight_attacks(ksq) & t[usize::from(KNIGHT)]
             | king_attacks(ksq) & t[usize::from(KING)]
             | bishop_attacks(ksq, occ) & diag
@@ -1351,6 +1420,72 @@ mod tests {
         assert!(
             castles >= 5 && eps >= 5 && promos >= 20 && checks >= 20,
             "{castles} {eps} {promos} {checks}"
+        );
+    }
+
+    /// A `Pos` from a FEN, with the en passant square left out: it is set by the double step.
+    fn pos(fen: &str) -> Pos {
+        pos_from_board(&Board::from_fen(fen).unwrap())
+    }
+
+    fn double_step(pos: &mut Pos, from: u8, to: u8) {
+        pos.apply(PackedMove {
+            from,
+            to,
+            kind: MoveKind::Normal,
+            promo: 0,
+        });
+    }
+
+    #[test]
+    fn the_en_passant_square_is_set_only_if_the_capture_is_legal() {
+        // Black plays c7-c5 next to White's pawn d5. Free to capture: the square is set.
+        let mut free = pos("3K3k/2p5/4Q2p/3P3P/8/6P1/8/8 b - - 0 1");
+        double_step(&mut free, 50, 34);
+        assert_eq!(free.to_fen(), "3K3k/8/4Q2p/2pP3P/8/6P1/8/8 w - c6 0 1");
+        // The same with a black queen on d4: the pawn on d5 is pinned to the king on d8, and
+        // capturing en passant would leave the file. No square, and so no destination.
+        let mut pinned = pos("3K3k/2p5/4Q2p/3P3P/3q4/6P1/8/8 b - - 0 1");
+        double_step(&mut pinned, 50, 34);
+        assert_eq!(pinned.to_fen(), "3K3k/8/4Q2p/2pP3P/3q4/6P1/8/8 w - - 0 1");
+        assert_eq!(pinned.pawn_dests(35), bit(43), "only the push d5-d6");
+        assert_eq!(
+            free.pawn_dests(35),
+            bit(43) | bit(42),
+            "the push and the capture on c6"
+        );
+        // A king in check that the capture does not resolve: the double step c7-c5 uncovers the
+        // bishop on b8 against White's king on e5, and dxc6 does not answer the check.
+        let mut checked = pos("1b5k/2p5/8/3PK3/8/8/8/8 b - - 0 1");
+        double_step(&mut checked, 50, 34);
+        assert_eq!(checked.to_fen(), "1b5k/8/8/2pPK3/8/8/8/8 w - - 0 1");
+    }
+
+    #[test]
+    fn is_legal_agrees_with_the_boards_move_generator() {
+        let (mut legal_n, mut illegal_n, mut castles) = (0, 0, 0);
+        for (i, fen) in STARTS.iter().cycle().take(30).enumerate() {
+            let (boards, _) = random_game(fen, 500 + i as u64, 70);
+            for board in &boards {
+                let p = pos_from_board(board);
+                let legal: Vec<PackedMove> = board
+                    .generate_legal_moves()
+                    .iter()
+                    .map(packed_move)
+                    .collect();
+                for m in board.generate_pseudo_legal_moves() {
+                    let mv = packed_move(&m);
+                    let expect = legal.contains(&mv);
+                    assert_eq!(p.is_legal(mv), expect, "{} in {}", mv.uci(), p.to_fen());
+                    legal_n += usize::from(expect);
+                    illegal_n += usize::from(!expect);
+                    castles += usize::from(expect && mv.kind == MoveKind::Castle);
+                }
+            }
+        }
+        assert!(
+            legal_n > 1000 && illegal_n > 50 && castles > 0,
+            "{legal_n} {illegal_n} {castles}"
         );
     }
 

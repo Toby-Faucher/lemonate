@@ -8,6 +8,7 @@ use lemonate::nnue::binpack::{MoveKind, Reader, VALUE_NONE};
 use lemonate::{Board, MoveType};
 
 const SLICE: &[u8] = include_bytes!("data/binpack-slice/slice.binpack");
+const PINNED_EP: &[u8] = include_bytes!("data/binpack-slice/pinned-ep.binpack");
 
 /// Whether `board` has a legal move that is `mv` as the binpack writes it.
 fn is_legal(board: &Board, mv: &lemonate::nnue::binpack::PackedMove) -> bool {
@@ -45,6 +46,11 @@ fn every_move_of_the_slice_is_legal_and_the_stream_ends_on_its_last_byte() {
         assert!(
             is_legal(&board, &e.mv),
             "{fen}: {} is not legal",
+            e.mv.uci()
+        );
+        assert!(
+            e.pos.is_legal(e.mv),
+            "{fen}: Pos::is_legal refuses {}",
             e.mv.uci()
         );
         assert_eq!(e.pos.side_to_move(), board.side_to_move());
@@ -128,4 +134,39 @@ fn a_cut_slice_is_an_error_naming_the_block() {
             SLICE.len() - 8
         )
     );
+}
+
+/// Seven chains of `data_pv-2_diff-100_nodes-5000.binpack` (Stockfish self-play at 5000 nodes)
+/// that an en passant square offered to a pinned pawn broke: when a pawn that could capture en
+/// passant only illegally (pinned to its king, or the king in check) was given the square as a
+/// destination, the decoder read one bit too many at that move and lost the rest of its chain
+/// (the first of them in 20 million entries: "en passant pawn on square 2" from the next stem,
+/// "a 0 on 16 with no moves", "piece move index 24 of 21"). The chains are whole and follow each
+/// other, so any slip shows at the next stem.
+#[test]
+fn chains_with_an_en_passant_square_nobody_can_use_decode_to_their_ends() {
+    let mut r = Reader::new(PINNED_EP);
+    let (mut per_chain, mut last_chain) = (Vec::new(), u64::MAX);
+    while let Some(e) = r.next_entry().unwrap().cloned() {
+        let fen = e.pos.to_fen();
+        let board = Board::from_fen(&fen).unwrap_or_else(|err| panic!("{fen}: {err:?}"));
+        assert!(
+            is_legal(&board, &e.mv),
+            "{fen}: {} is not legal",
+            e.mv.uci()
+        );
+        assert!(
+            e.pos.is_legal(e.mv),
+            "{fen}: Pos::is_legal refuses {}",
+            e.mv.uci()
+        );
+        let chain = r.chain_offset();
+        if chain != last_chain {
+            last_chain = chain;
+            per_chain.push(0);
+        }
+        *per_chain.last_mut().unwrap() += 1;
+    }
+    assert_eq!(per_chain, [79, 86, 82, 38, 37, 92, 102]);
+    assert_eq!(r.bytes_read(), PINNED_EP.len() as u64);
 }

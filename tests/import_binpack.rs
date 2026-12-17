@@ -460,3 +460,31 @@ fn a_target_picks_the_sample_rate_from_the_size_of_the_input() {
         "error: --target-positions needs files, not standard input: pass --sample-rate"
     );
 }
+
+#[test]
+fn the_fit_samples_blocks_spread_over_a_file_of_many() {
+    // Forty copies of the slice's block: a file of 40 blocks and 125,000 entries. The fit asked for
+    // 8 blocks reads 8 of them and sizes the file from them (the estimate is exact for equal blocks).
+    let mut data = Vec::new();
+    for _ in 0..40 {
+        data.extend_from_slice(SLICE_BYTES);
+    }
+    let dir = scratch("many");
+    let file = dir.join("many.binpack");
+    std::fs::write(&file, &data).unwrap();
+    let (ok, out, log) = import(
+        &["--fit-scale", "--fit-blocks", "8", file.to_str().unwrap()],
+        None,
+    );
+    assert!(ok, "{log}");
+    assert!(log.contains("on 19784 positions of 8 blocks"), "{log}");
+    assert!(out.contains("entries_estimate 125000\n"), "{out}");
+    assert!(out.contains("kept_fraction 0.7914\n"), "{out}");
+    // More blocks than the file holds read each once.
+    let (ok, _, log) = import(
+        &["--fit-scale", "--fit-blocks", "500", file.to_str().unwrap()],
+        None,
+    );
+    assert!(ok, "{log}");
+    assert!(log.contains("on 98920 positions of 40 blocks"), "{log}");
+}

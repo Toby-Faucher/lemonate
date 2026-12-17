@@ -9,3 +9,8 @@ the file, then chains of the first 12 MB that add something (a castling, an en p
 
 The data is licensed under the Open Database License 1.0 (<https://opendatacommons.org/licenses/odbl/1-0/>); see
 "Stockfish binpack data" in `research/nnue/README.md` for the notice.
+
+`pinned-ep.binpack` (1,278 bytes) is seven whole chains (516 entries) of `data_pv-2_diff-100_nodes-5000.binpack` of
+<https://huggingface.co/datasets/official-stockfish/master-binpacks> (31,580,023,731 bytes), the first seven chains
+a decoder that offered a pinned pawn the en passant square failed on (blocks 113, 140, 195, 300, 349, 396 and 397 of
+the file); see `tests/binpack_fixture.rs`. Same licence and notice.
