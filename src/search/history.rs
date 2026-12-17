@@ -10,8 +10,8 @@
 //! - Use "gravity" approach: bonus for good moves, penalty for bad moves
 
 use super::params::tp;
-use crate::board::Move;
-use crate::types::Color;
+use crate::board::{Board, Move};
+use crate::types::{Color, PieceType};
 
 /// Gravity update of one history value: `bonus` (negative for a penalty) pulls it toward
 /// +-MAX_HISTORY_SCORE, less the closer it already is.
@@ -221,6 +221,62 @@ impl ContinuationHistory {
     }
 }
 
+/// Pawn-structure buckets of the pawn history (a power of two).
+const PAWN_BUCKETS: usize = 512;
+
+/// Pawn history: how well a quiet move did in this pawn structure, whatever else was going on.
+/// Indexed by a hash of both sides' pawns, then the move's [`PieceTo`]. The structure sets which
+/// advances, lever pushes and piece routes make sense, so it orders quiets better than the
+/// side-blind main history near the root of a line.
+pub struct PawnHistory {
+    table: Box<[PieceToScores; PAWN_BUCKETS]>,
+}
+
+impl PawnHistory {
+    pub fn new() -> Self {
+        let rows = vec![[0; 12 * 64]; PAWN_BUCKETS].into_boxed_slice();
+        Self {
+            table: rows.try_into().expect("PAWN_BUCKETS rows"),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.table.iter_mut().for_each(|row| row.fill(0));
+    }
+
+    /// The bucket of `board`'s pawn structure.
+    #[inline]
+    pub fn bucket(board: &Board) -> usize {
+        let white = board.piece_bitboard(Color::White, PieceType::Pawn).0;
+        let black = board.piece_bitboard(Color::Black, PieceType::Pawn).0;
+        let mix =
+            white.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ black.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        (mix >> (64 - PAWN_BUCKETS.trailing_zeros())) as usize
+    }
+
+    /// The scores of every quiet move in `bucket`.
+    #[inline]
+    pub fn row(&self, bucket: usize) -> &PieceToScores {
+        &self.table[bucket]
+    }
+
+    /// `best` caused a cutoff in `bucket`; the quiets in `failed` were tried before it.
+    pub fn update(&mut self, bucket: usize, best: &Move, failed: &[Move], depth: i32) {
+        let row = &mut self.table[bucket];
+        gravity_i16(&mut row[PieceTo::of(best).0 as usize], history_bonus(depth));
+        let malus = history_malus(depth);
+        for mv in failed.iter().filter(|m| *m != best) {
+            gravity_i16(&mut row[PieceTo::of(mv).0 as usize], -malus);
+        }
+    }
+}
+
+impl Default for PawnHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Default for ContinuationHistory {
     fn default() -> Self {
         Self::new()
@@ -255,8 +311,40 @@ mod tests {
         ch.clear();
         assert!(ch.row(prev).iter().all(|&v| v == 0));
     }
+    #[test]
+    fn pawn_history_is_kept_per_pawn_structure() {
+        let start = Board::starting_position();
+        let advanced =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1").unwrap();
+        // Pieces moving does not change the structure; a pawn move does.
+        let developed =
+            Board::from_fen("rnbqkb1r/pppppppp/5n2/8/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2")
+                .unwrap();
+        assert_eq!(PawnHistory::bucket(&start), PawnHistory::bucket(&developed));
+        assert_ne!(PawnHistory::bucket(&start), PawnHistory::bucket(&advanced));
+
+        let best = make_move("g1", "f3", PieceType::Knight);
+        let failed = make_move("b1", "c3", PieceType::Knight);
+        let mut ph = PawnHistory::new();
+        let here = PawnHistory::bucket(&start);
+        ph.update(here, &best, &[failed, best], 6);
+        assert!(ph.row(here)[PieceTo::of(&best).index()] > 0);
+        assert!(ph.row(here)[PieceTo::of(&failed).index()] < 0);
+        assert!(
+            ph.row(PawnHistory::bucket(&advanced))
+                .iter()
+                .all(|&v| v == 0)
+        );
+        for _ in 0..1000 {
+            ph.update(here, &best, &[], 20);
+        }
+        assert!(ph.row(here)[PieceTo::of(&best).index()] <= MAX_HISTORY_SCORE as i16);
+        ph.clear();
+        assert!(ph.row(here).iter().all(|&v| v == 0));
+    }
+
     use crate::board::MoveType;
-    use crate::types::{Piece, PieceType, Square};
+    use crate::types::{Piece, Square};
 
     fn make_move(from: &str, to: &str, piece_type: PieceType) -> Move {
         Move {
