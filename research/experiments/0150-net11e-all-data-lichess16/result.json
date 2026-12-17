@@ -1,0 +1,44 @@
+{
+  "baseline_commit": "4977c6ac8d2c4ff09c205ec8f78d0cbe0364d95c",
+  "candidate_commit": "b8c430d18ecb507dbdc8141ba84698e14de5f9c9",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "fail"
+  },
+  "sprt": {
+    "games": 3000,
+    "wins": 805,
+    "losses": 767,
+    "draws": 1428,
+    "elo": 4.4,
+    "elo_err": 7.58,
+    "llr": 0.635495002110256,
+    "verdict": "inconclusive",
+    "penta": [
+      43,
+      357,
+      672,
+      375,
+      53
+    ],
+    "nelo": 7.22,
+    "nelo_err": 12.43,
+    "wall_s": 5535,
+    "machine": "bawn",
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      0.0,
+      5.0
+    ],
+    "game_cap": 16000,
+    "budget": 3000
+  },
+  "status": "inconclusive",
+  "reason": "stopped at its budget of 3000 games with no verdict"
+}

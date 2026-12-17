@@ -1,0 +1,1 @@
+{"W": {"base": [666, 730, 604], "cand": [742, 631, 627]}, "strength": {"base": [-11.1, 12.7, 2000, 0.478], "cand": [19.3, 12.6, 2000, 0.528]}, "diff": [30.42, 17.93], "blocks": [30.43, 15.16, 1000], "note": "blocks: mean of the two runs' block differences, error = hypot of the two errors / 2"}

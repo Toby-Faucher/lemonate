@@ -639,3 +639,15 @@ Measured 2026-12-16 at 5000 nodes, four E-core threads at nice 19 with the P-cor
 (about 100 per thread); 96% of the sampled positions survive (tactical 4.3%, mate 0.1%, none in check). On 10,163 sampled
 positions Stockfish's score correlates 0.95 with the score lemonate's own net-11b-labelled data holds (standard
 deviation 239 against 416 after the 0.94 factor).
+
+**Net 12: the relabelled share in training (2026-12-16).** Net 12 is net 11e's data (older 120.9M, all v2 data banked at
+11:56, 18 Lichess shards = 72.2M) with 50,715,481 v2 positions relabelled by Stockfish 15.1 at 5000 nodes
+(`relabel-stockfish`, 35% sample of the v2 chunk files in a seeded random order, E-cores, the 20 local CPUs and the
+Proxmox slice, about 3400 positions/s together). The relabelled rows replace their originals:
+`build_mixr.py` (numpy) writes the v2 chunk files without the rows whose 24 board bytes are in a relabelled output
+(52,670,953 rows removed: a board repeated in one file loses every copy but one relabelled copy comes back), so the
+relabelled boards are seen once, with Stockfish's score (result byte 3, no WDL share); 469,752,096 positions, 10
+epochs, recipe `nets/net12.json`. Self-play SPRT [0,5] vs net 11d (experiment 0151): +25.0 ± 11.8, H1 in 1154 games;
+external A/B against Stockfish 2700 (experiment 0152): +30.4 ± 17.9 (2000 games each, two seeds). Net 11e (the same
+data without the relabelling, 17% more positions than net 11d) was +4.4 ± 7.6 (experiment 0150, inconclusive). On the
+1M val file (self-play labels) net 12 scores 0.007786 | 0.074425 against 0.007652 | 0.073524 for net 11d.
