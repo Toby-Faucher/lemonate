@@ -23,7 +23,7 @@ mod polyglot_hash;
 pub use polyglot_hash::polyglot_hash;
 
 use crate::board::{Board, Move, MoveType};
-use crate::types::{Color, PieceType, Square};
+use crate::types::{Color, Piece, PieceType, Square};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -239,7 +239,7 @@ fn decode_polyglot_move(raw: u16, board: &Board) -> Option<Move> {
 
     // Get the piece that's moving
     let piece = board.piece_at(from)?;
-    let captured = board.piece_at(to);
+    let mut captured = board.piece_at(to);
 
     // Handle special case: Polyglot encodes castling as king captures rook
     // We need to detect this and convert to standard castling notation
@@ -286,6 +286,11 @@ fn decode_polyglot_move(raw: u16, board: &Board) -> Option<Move> {
         };
         MoveType::Promotion(promo_piece)
     } else if piece.piece_type == PieceType::Pawn && board.en_passant_square() == Some(to) {
+        // The captured pawn is beside the target square, not on it.
+        captured = Some(Piece {
+            piece_type: PieceType::Pawn,
+            color: piece.color.opposite(),
+        });
         MoveType::EnPassant
     } else if captured.is_some() {
         MoveType::Capture
@@ -490,6 +495,30 @@ mod tests {
         assert_eq!(mv.from.rank(), 1); // rank 2
         assert_eq!(mv.to.file(), 3); // d-file
         assert_eq!(mv.to.rank(), 3); // rank 4
+    }
+
+    #[test]
+    fn decoded_en_passant_removes_the_captured_pawn() {
+        // e5xf6 en passant: from e5 (index 36) to f6 (index 45).
+        let mut board =
+            Board::from_fen("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3")
+                .unwrap();
+        let mv = decode_polyglot_move(poly_move(36, 45), &board).unwrap();
+        assert_eq!(mv.move_type, MoveType::EnPassant);
+        assert_eq!(
+            mv.captured,
+            Some(Piece {
+                piece_type: PieceType::Pawn,
+                color: Color::Black
+            })
+        );
+
+        assert!(board.make_move(mv));
+        let f5 = Square::from_coords(5, 4);
+        assert_eq!(board.piece_at(f5), None, "the captured pawn stayed on f5");
+        let after = Board::from_fen("rnbqkbnr/ppp1p1pp/5P2/3p4/8/8/PPPP1PPP/RNBQKBNR b KQkq - 0 3")
+            .unwrap();
+        assert_eq!(board.position_hash(), after.position_hash());
     }
 
     #[test]

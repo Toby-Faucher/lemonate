@@ -27,9 +27,29 @@ jobs:
       # Release mode: the search tests and perft are far too slow in debug.
       # No target-cpu flags here: the runner's CPU is not the one the engine is tuned for.
       - name: Test (unit, perft, end-to-end UCI)
+        # The runner has AVX2: the NNUE tests must run the AVX2 kernels beside the portable ones.
+        env:
+          LEMONATE_REQUIRE_KERNELS: avx2
         run: cargo test --release
       - name: Build both binaries
         run: cargo build --release --bins
+
+  nnue-avx2-build:
+    name: NNUE kernels, AVX2 build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install && rustc --version
+      # A build with AVX2 enabled, as `-C target-cpu=native` gives on bawn, compiles the AVX2
+      # kernels inline instead of as run-time-chosen `#[target_feature]` calls (see
+      # `src/nnue/simd.rs`). The default build above never compiles that variant.
+      - name: NNUE tests with AVX2 enabled at build time
+        env:
+          RUSTFLAGS: -C target-feature=+avx2,+bmi2,+popcnt
+          LEMONATE_REQUIRE_KERNELS: avx2
+        run: cargo test --release --lib nnue
 
   deep-perft:
     name: deep perft
