@@ -128,6 +128,13 @@ impl Board {
         self.halfmove_clock
     }
 
+    /// Plies played since the start of the game, from the fullmove number
+    /// and side to move (0 for White's first move).
+    pub fn game_ply(&self) -> u32 {
+        let black = u32::from(self.side_to_move == Color::Black);
+        2 * u32::from(self.fullmove_number.saturating_sub(1)) + black
+    }
+
     pub fn en_passant_square(&self) -> Option<Square> {
         self.en_passant_square
     }

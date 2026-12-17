@@ -501,20 +501,22 @@ impl SearchEngine {
         self.stats.reset();
 
         // Run iterative deepening.
-        self.iterative_deepening(board, max_depth, start_depth)
+        self.iterative_deepening(board, max_depth, start_depth, 0)
     }
 
     /// Worker entry point for Lazy SMP searches sharing one table.
     ///
-    /// Identical to [`search_from_depth`](Self::search_from_depth) except
-    /// it does NOT bump the shared table age — the coordinator bumps it
-    /// exactly once per search so replacement stays equivalent to the
-    /// single-threaded table.
+    /// Like [`search`](Self::search) except it does NOT bump the shared
+    /// table age — the coordinator bumps it exactly once per search so
+    /// replacement stays equivalent to the single-threaded table — and
+    /// helpers (`helper > 0`) skip some iterations, see
+    /// [`smp::helper_skips_depth`]. Worker 0 searches every depth, so a
+    /// one-thread search is unchanged.
     pub(crate) fn search_worker(
         &mut self,
         board: &Board,
         limits: SearchLimits,
-        start_depth: u8,
+        helper: usize,
     ) -> SearchResult {
         // Create and start time manager.
         self.time_manager = TimeManager::new(&limits);
@@ -541,18 +543,21 @@ impl SearchEngine {
         self.stats.reset();
 
         // Run iterative deepening.
-        self.iterative_deepening(board, max_depth, start_depth)
+        self.iterative_deepening(board, max_depth, 1, helper)
     }
 
     /// Iterative deepening search.
     ///
     /// Searches to increasing depths until time runs out.
     /// Each iteration uses results from previous iterations for move ordering.
+    /// `helper` is the Lazy SMP worker index (0 for the main thread and
+    /// single-threaded searches, which never skip a depth).
     fn iterative_deepening(
         &mut self,
         board: &Board,
         max_depth: Option<u8>,
         start_depth: u8,
+        helper: usize,
     ) -> SearchResult {
         let mut result = SearchResult::default();
         let mut board = board.clone();
@@ -563,11 +568,17 @@ impl SearchEngine {
         let max_depth = max_depth.unwrap_or(MAX_DEPTH).max(1);
         // Helpers with a stagger above the cap still search the cap.
         let start_depth = start_depth.clamp(1, max_depth);
+        let game_ply = board.game_ply();
 
         // Best-move stability and score trend, for scaling the soft time limit.
         let mut stable_iters = 0u32;
 
         for depth in start_depth..=max_depth {
+            // Lazy SMP diversification: helpers leave some depths to other threads.
+            if smp::helper_skips_depth(helper, depth, game_ply) {
+                continue;
+            }
+
             // Check if we should stop before starting new iteration.
             if depth > 1 && !self.time_manager.can_start_iteration() {
                 break;
