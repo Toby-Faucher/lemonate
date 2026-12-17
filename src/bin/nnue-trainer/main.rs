@@ -48,6 +48,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Instant;
 
 const H: usize = HIDDEN;
@@ -888,6 +889,12 @@ fn screlu(x: f32) -> f32 {
 
 /// Forward pass; fills the two accumulators and returns the raw output.
 fn forward(p: &[f32], s: &Sample, acc: &mut [f32; 2 * H]) -> f32 {
+    accumulate(p, s, acc);
+    output(p, s, acc)
+}
+
+/// Fills the two accumulators of `s`: the feature bias plus each active feature's row.
+fn accumulate(p: &[f32], s: &Sample, acc: &mut [f32; 2 * H]) {
     let l = Layout::of(p.len());
     let (us, them) = acc.split_at_mut(H);
     us.copy_from_slice(&p[l.fb..l.ow]);
@@ -900,10 +907,34 @@ fn forward(p: &[f32], s: &Sample, acc: &mut [f32; 2 * H]) -> f32 {
         let row = &p[FW + f as usize * H..][..H];
         them.iter_mut().zip(row).for_each(|(a, w)| *a += w);
     }
+}
+
+/// The raw output from filled accumulators: the bucket's bias plus the SCReLU products, added
+/// one at a time in index order.
+fn output(p: &[f32], s: &Sample, acc: &[f32; 2 * H]) -> f32 {
+    let l = Layout::of(p.len());
     let ow = &p[l.ow + s.bucket * 2 * H..][..2 * H];
     let mut out = p[l.ob + s.bucket];
     for i in 0..2 * H {
         out += screlu(acc[i]) * ow[i];
+    }
+    out
+}
+
+/// Samples whose forward passes run together in [`part_gradient`].
+const GROUP: usize = 4;
+
+/// [`output`] of `GROUP` samples at once. Each output is the same chain of additions in the same
+/// order as [`output`] (so the same bits); running the chains side by side lets the CPU overlap
+/// their latencies, which a single chain of 2H dependent additions cannot.
+fn outputs(p: &[f32], s: &[Sample; GROUP], acc: &[[f32; 2 * H]; GROUP]) -> [f32; GROUP] {
+    let l = Layout::of(p.len());
+    let ow: [&[f32]; GROUP] = std::array::from_fn(|j| &p[l.ow + s[j].bucket * 2 * H..][..2 * H]);
+    let mut out: [f32; GROUP] = std::array::from_fn(|j| p[l.ob + s[j].bucket]);
+    for i in 0..2 * H {
+        for j in 0..GROUP {
+            out[j] += screlu(acc[j][i]) * ow[j][i];
+        }
     }
     out
 }
@@ -923,9 +954,22 @@ fn power_loss(err: f32, power: f32) -> (f32, f32) {
 }
 
 /// Adds this sample's gradient into `g` and returns its loss (`|err|^power`).
+#[cfg(test)]
 fn backward(p: &[f32], s: &Sample, g: &mut [f32], acc: &mut [f32; 2 * H], power: f32) -> f32 {
-    let l = Layout::of(p.len());
     let out = forward(p, s, acc);
+    backward_from(p, s, acc, out, g, power)
+}
+
+/// [`backward`] after the forward pass: `acc` and `out` are what [`forward`] gave for `s`.
+fn backward_from(
+    p: &[f32],
+    s: &Sample,
+    acc: &[f32; 2 * H],
+    out: f32,
+    g: &mut [f32],
+    power: f32,
+) -> f32 {
+    let l = Layout::of(p.len());
     let pred = sigmoid(out);
     let err = pred - s.target;
     let (loss, d_err) = power_loss(err, power);
@@ -1079,50 +1123,74 @@ impl<'a> Batch<'a> {
     }
 }
 
-/// Gradient of the mean loss over `batch` at `params`, written to `total`; returns the summed
-/// loss. Each thread sums its slice of the batch, then the slices are added in thread order, so
-/// the result depends on the data, the weights and `grads.len()` and on nothing else.
+/// Gradient of the summed loss over `batch` at `params`: worker `k` of `pool` adds the gradients
+/// of the `k`-th slice of the batch into `grads[k]` (in batch order) and writes their summed loss
+/// to `losses[k]`. Returns how many slices there are; [`update`] then adds `grads[..used]` in
+/// order. The slices depend only on the batch length and `grads.len()`, so the result depends on
+/// the data, the weights and the thread count and on nothing else.
 #[allow(clippy::too_many_arguments)]
 fn batch_gradient(
+    pool: &Pool,
     arch: InputArch,
     params: &[f32],
     batch: Batch,
     wdl: f32,
     power: f32,
     grads: &mut [Vec<f32>],
-    total: &mut [f32],
-) -> f64 {
+    losses: &mut [f64],
+) -> usize {
     let per = batch.len().div_ceil(grads.len());
     let parts = (0..batch.len())
         .step_by(per)
         .map(|start| start..(start + per).min(batch.len()));
-    let losses: Vec<f64> = std::thread::scope(|s| {
-        let handles: Vec<_> = grads
-            .iter_mut()
-            .zip(parts)
-            .map(|(g, part)| {
-                s.spawn(move || {
-                    g.fill(0.0);
-                    let mut acc = [0f32; 2 * H];
-                    let mut l = 0f64;
-                    for k in part {
-                        let smp = decode_for(arch, batch.get(k), wdl);
-                        l += f64::from(backward(params, &smp, g, &mut acc, power));
-                    }
-                    l
-                })
+    let tasks: Vec<Task> = grads
+        .iter_mut()
+        .zip(losses.iter_mut())
+        .zip(parts)
+        .map(|((g, loss), part)| -> Task {
+            Box::new(move || {
+                g.fill(0.0);
+                *loss = part_gradient(arch, params, batch, part, wdl, power, g);
             })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    let used = batch.len().div_ceil(per);
-    let scale = 1.0 / batch.len() as f32;
-    total.fill(0.0);
-    for g in &grads[..used] {
-        total.iter_mut().zip(g).for_each(|(t, x)| *t += x);
+        })
+        .collect();
+    let used = tasks.len();
+    pool.run(tasks);
+    used
+}
+
+/// Adds the gradients of `batch[part]` into `g` and returns their summed loss. [`GROUP`] samples
+/// at a time go through the forward pass together (see [`outputs`]); the backward passes and the
+/// loss sum then run one sample at a time in batch order, so `g` and the loss get exactly the
+/// additions of a one-sample-at-a-time loop. A short last group repeats its last sample in the
+/// unused slots, whose results are dropped.
+#[allow(clippy::too_many_arguments)]
+fn part_gradient(
+    arch: InputArch,
+    params: &[f32],
+    batch: Batch,
+    part: Range<usize>,
+    wdl: f32,
+    power: f32,
+    g: &mut [f32],
+) -> f64 {
+    let mut acc = [[0f32; 2 * H]; GROUP];
+    let mut l = 0f64;
+    let mut k = part.start;
+    while k < part.end {
+        let n = GROUP.min(part.end - k);
+        let smp: [Sample; GROUP] =
+            std::array::from_fn(|j| decode_for(arch, batch.get(k + j.min(n - 1)), wdl));
+        for (s, a) in smp.iter().zip(acc.iter_mut()) {
+            accumulate(params, s, a);
+        }
+        let out = outputs(params, &smp, &acc);
+        for j in 0..n {
+            l += f64::from(backward_from(params, &smp[j], &acc[j], out[j], g, power));
+        }
+        k += n;
     }
-    total.iter_mut().for_each(|t| *t *= scale);
-    losses.iter().sum::<f64>()
+    l
 }
 
 /// SAM's ascent step: moves `p` by `rho * g / ||g||`, with `||g||` the L2 norm over all
@@ -1150,19 +1218,201 @@ struct Adam {
     t: i32,
 }
 
+const B1: f32 = 0.9;
+const B2: f32 = 0.999;
+
 impl Adam {
-    fn step(&mut self, p: &mut [f32], g: &[f32], lr: f32) {
-        const B1: f32 = 0.9;
-        const B2: f32 = 0.999;
-        const EPS: f32 = 1e-8;
+    /// The next Adam step of `p` at learning rate `lr`, for [`update`] to apply.
+    fn step<'a>(&'a mut self, p: &'a mut [f32], lr: f32) -> AdamStep<'a> {
         self.t += 1;
-        let c1 = 1.0 - B1.powi(self.t);
-        let c2 = 1.0 - B2.powi(self.t);
-        for i in 0..p.len() {
-            self.m[i] = B1 * self.m[i] + (1.0 - B1) * g[i];
-            self.v[i] = B2 * self.v[i] + (1.0 - B2) * g[i] * g[i];
-            let step = lr * (self.m[i] / c1) / ((self.v[i] / c2).sqrt() + EPS);
-            p[i] = (p[i] - step).clamp(-CLIP, CLIP);
+        AdamStep {
+            p,
+            m: &mut self.m,
+            v: &mut self.v,
+            lr,
+            c1: 1.0 - B1.powi(self.t),
+            c2: 1.0 - B2.powi(self.t),
+        }
+    }
+}
+
+/// One Adam step: the weights and moments it changes and its bias corrections.
+struct AdamStep<'a> {
+    p: &'a mut [f32],
+    m: &'a mut [f32],
+    v: &'a mut [f32],
+    lr: f32,
+    c1: f32,
+    c2: f32,
+}
+
+impl<'a> AdamStep<'a> {
+    /// Splits off the step of the first `n` weights; `self` keeps the rest.
+    fn split_off(&mut self, n: usize) -> AdamStep<'a> {
+        AdamStep {
+            p: split_off(&mut self.p, n),
+            m: split_off(&mut self.m, n),
+            v: split_off(&mut self.v, n),
+            ..*self
+        }
+    }
+
+    /// Applies the step with gradient `g` (one entry per weight of this step).
+    fn apply(self, g: &[f32]) {
+        const EPS: f32 = 1e-8;
+        let AdamStep {
+            p,
+            m,
+            v,
+            lr,
+            c1,
+            c2,
+        } = self;
+        assert_eq!(g.len(), p.len());
+        for (((w, m), v), &g) in p.iter_mut().zip(m.iter_mut()).zip(v.iter_mut()).zip(g) {
+            *m = B1 * *m + (1.0 - B1) * g;
+            *v = B2 * *v + (1.0 - B2) * g * g;
+            let step = lr * (*m / c1) / ((*v / c2).sqrt() + EPS);
+            *w = (*w - step).clamp(-CLIP, CLIP);
+        }
+    }
+}
+
+/// The first `n` entries of `*s`, leaving the rest in `*s`.
+fn split_off<'a>(s: &mut &'a mut [f32], n: usize) -> &'a mut [f32] {
+    let (head, tail) = std::mem::take(s).split_at_mut(n);
+    *s = tail;
+    head
+}
+
+/// One pass over the weights, split into a contiguous range per worker of `pool`. With `sum =
+/// Some((grads, scale))` it first sets `total = scale * (grads[0] + grads[1] + ...)`, adding the
+/// vectors in that order for every weight; then, with `step`, it takes that Adam step with
+/// gradient `total`. Each weight's arithmetic is the same whatever the ranges, so the result
+/// does not depend on the number of workers.
+fn update(
+    pool: &Pool,
+    sum: Option<(&[Vec<f32>], f32)>,
+    total: &mut [f32],
+    mut step: Option<AdamStep>,
+) {
+    // Ranges of whole cache lines, so no two workers write to the same line.
+    let n = total.len();
+    let chunk = n.div_ceil(pool.threads()).next_multiple_of(16);
+    let mut rest = total;
+    let mut tasks: Vec<Task> = Vec::with_capacity(pool.threads());
+    let mut start = 0;
+    while start < n {
+        let len = chunk.min(n - start);
+        let t = split_off(&mut rest, len);
+        let part = step.as_mut().map(|s| s.split_off(len));
+        tasks.push(Box::new(move || {
+            if let Some((grads, scale)) = sum {
+                t.fill(0.0);
+                for g in grads {
+                    t.iter_mut()
+                        .zip(&g[start..start + len])
+                        .for_each(|(t, x)| *t += x);
+                }
+                t.iter_mut().for_each(|t| *t *= scale);
+            }
+            if let Some(part) = part {
+                part.apply(t);
+            }
+        }));
+        start += len;
+    }
+    pool.run(tasks);
+}
+
+/// A task for [`Pool::run`], borrowing from the caller for `'a`.
+type Task<'a> = Box<dyn FnOnce() + Send + 'a>;
+
+/// Worker threads that live for a whole training run. [`Pool::run`] gives each task to its own
+/// worker and returns once all have finished, like `std::thread::scope`, so a minibatch wakes
+/// the workers instead of spawning new threads.
+struct Pool {
+    senders: Vec<mpsc::Sender<Task<'static>>>,
+    done: mpsc::Receiver<std::thread::Result<()>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Pool {
+    fn new(threads: usize) -> Pool {
+        let (done_tx, done) = mpsc::channel();
+        let (senders, workers) = (0..threads)
+            .map(|k| {
+                let (tx, rx) = mpsc::channel::<Task<'static>>();
+                let done_tx = done_tx.clone();
+                let worker = std::thread::Builder::new()
+                    .name(format!("trainer-{k}"))
+                    .spawn(move || {
+                        for task in rx {
+                            // The task (and what it borrows) is dropped before `done` is sent.
+                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                            if done_tx.send(r).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .expect("start a trainer worker");
+                (tx, worker)
+            })
+            .unzip();
+        Pool {
+            senders,
+            done,
+            workers,
+        }
+    }
+
+    fn threads(&self) -> usize {
+        self.senders.len()
+    }
+
+    /// Runs each task on its own worker (at most [`Pool::threads`] tasks) and waits for all of
+    /// them. A panic in a task is raised here once every task has finished.
+    fn run<'a>(&self, tasks: Vec<Task<'a>>) {
+        assert!(tasks.len() <= self.threads(), "more tasks than workers");
+        let (mut sent, mut lost) = (0, false);
+        for (tx, task) in self.senders.iter().zip(tasks) {
+            // SAFETY: only the lifetime changes. The task borrows for `'a`, which lasts until
+            // `run` returns; `run` does not return (nor unwind: nothing below panics before the
+            // wait ends) until every task that was sent has finished and been dropped, which the
+            // worker reports on `done` after the call consumed it.
+            let task = unsafe { std::mem::transmute::<Task<'a>, Task<'static>>(task) };
+            // A failed send hands the task back, and it is dropped here, inside `'a`.
+            match tx.send(task) {
+                Ok(()) => sent += 1,
+                Err(_) => lost = true,
+            }
+        }
+        let mut panic = None;
+        for _ in 0..sent {
+            match self.done.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(payload)) => {
+                    panic.get_or_insert(payload);
+                }
+                // Every worker has exited, so no task is running any more.
+                Err(_) => {
+                    lost = true;
+                    break;
+                }
+            }
+        }
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
+        }
+        assert!(!lost, "a trainer worker has stopped");
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.senders.clear();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
         }
     }
 }
@@ -1612,7 +1862,9 @@ fn run_epochs(
         v: vec![0.0; params],
         t: 0,
     };
+    let pool = Pool::new(cfg.threads);
     let mut grads: Vec<Vec<f32>> = (0..cfg.threads).map(|_| vec![0f32; params]).collect();
+    let mut losses = vec![0f64; cfg.threads];
     let mut total = vec![0f32; params];
     let mut saved = if cfg.sam_rho > 0.0 {
         vec![0f32; params]
@@ -1633,17 +1885,25 @@ fn run_epochs(
         epoch_batches(epoch, &mut |batch: Batch| {
             let lr = lr_at_progress(cfg, epoch, seen as f64 / run_samples);
             seen += batch.len();
-            train_loss += batch_gradient(arch, &p, batch, wdl, power, &mut grads, &mut total);
+            let scale = 1.0 / batch.len() as f32;
+            let used = batch_gradient(&pool, arch, &p, batch, wdl, power, &mut grads, &mut losses);
+            train_loss += losses[..used].iter().sum::<f64>();
+            let mut sum = Some((&grads[..used], scale));
             if cfg.sam_rho > 0.0 {
                 // SAM: the step uses the gradient at the perturbed weights, then the weights
                 // go back to where they were. The train loss above is the unperturbed one.
+                update(&pool, sum, &mut total, None);
                 saved.copy_from_slice(&p);
-                if sam_perturb(&mut p, &total, cfg.sam_rho) {
-                    batch_gradient(arch, &p, batch, wdl, power, &mut grads, &mut total);
+                sum = if sam_perturb(&mut p, &total, cfg.sam_rho) {
+                    let used =
+                        batch_gradient(&pool, arch, &p, batch, wdl, power, &mut grads, &mut losses);
                     p.copy_from_slice(&saved);
-                }
+                    Some((&grads[..used], scale))
+                } else {
+                    None
+                };
             }
-            adam.step(&mut p, &total, lr);
+            update(&pool, sum, &mut total, Some(adam.step(&mut p, lr)));
         })?;
         let (val_now, val_result) = val_losses_for(arch, &p, val, wdl, power, cfg.threads);
         let secs = te.elapsed().as_secs_f64();
@@ -1775,6 +2035,155 @@ mod tests {
         // A larger power weighs a large miss more and a small one less than the squared error.
         assert!(power_loss(0.9, 2.4).0 / power_loss(0.9, 2.0).0 > 0.9f32.powf(0.4) - 1e-6);
         assert!(power_loss(0.1, 2.4).0 < power_loss(0.1, 2.0).0);
+    }
+
+    /// The pool runs tasks that borrow from the caller, again and again on the same workers, and
+    /// a task's panic reaches the caller only once the other tasks have finished.
+    #[test]
+    fn pool_runs_borrowed_tasks_and_reports_panics() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pool = Pool::new(3);
+        let mut out = [0u64; 3];
+        for round in 1..=50u64 {
+            let tasks: Vec<Task> = out
+                .iter_mut()
+                .zip(1u64..)
+                .map(|(o, k)| -> Task { Box::new(move || *o += round * k) })
+                .collect();
+            pool.run(tasks);
+        }
+        assert_eq!(out, [1275, 2550, 3825]);
+
+        let finished = AtomicUsize::new(0);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let tasks: Vec<Task> = (0..3)
+                .map(|k| -> Task {
+                    let finished = &finished;
+                    Box::new(move || {
+                        assert_ne!(k, 1, "task 1 fails");
+                        finished.fetch_add(1, Ordering::Relaxed);
+                    })
+                })
+                .collect();
+            pool.run(tasks);
+        }));
+        let message = caught.expect_err("the panic is passed on");
+        let message = message
+            .downcast_ref::<String>()
+            .expect("a formatted message");
+        assert!(message.contains("task 1 fails"), "{message}");
+        assert_eq!(finished.load(Ordering::Relaxed), 2);
+
+        // The workers are still there after a panic.
+        let mut after = 0;
+        pool.run(vec![Box::new(|| after = 9)]);
+        assert_eq!(after, 9);
+    }
+
+    /// The parallel gradient sum and Adam step give the bits of the serial loops they replace,
+    /// for any thread count and a length that the workers split unevenly.
+    #[test]
+    #[allow(clippy::needless_range_loop)] // the old loop, kept as it was
+    fn parallel_update_matches_the_serial_loops() {
+        let n = 1003;
+        let mut rng = Rng(5);
+        let grads: Vec<Vec<f32>> = (0..5)
+            .map(|_| (0..n).map(|_| rng.uniform() - 0.5).collect())
+            .collect();
+        let p0: Vec<f32> = (0..n).map(|_| 4.0 * rng.uniform() - 2.0).collect();
+        let (scale, lr) = (1.0 / 7.0, 0.05);
+        // The trainer's serial loops before the pool.
+        let serial_total = |grads: &[Vec<f32>]| {
+            let mut total = vec![0f32; n];
+            for g in grads {
+                total.iter_mut().zip(g).for_each(|(t, x)| *t += x);
+            }
+            total.iter_mut().for_each(|t| *t *= scale);
+            total
+        };
+        let total = serial_total(&grads);
+        let (mut p, mut m, mut v) = (p0.clone(), vec![0f32; n], vec![0f32; n]);
+        for t in 1..=3 {
+            let (c1, c2) = (1.0 - B1.powi(t), 1.0 - B2.powi(t));
+            for i in 0..n {
+                m[i] = B1 * m[i] + (1.0 - B1) * total[i];
+                v[i] = B2 * v[i] + (1.0 - B2) * total[i] * total[i];
+                let step = lr * (m[i] / c1) / ((v[i] / c2).sqrt() + 1e-8);
+                p[i] = (p[i] - step).clamp(-CLIP, CLIP);
+            }
+        }
+        assert!(
+            p.iter().any(|&w| w.abs() == CLIP),
+            "no weight reaches the clip"
+        );
+        let bits = |x: &[f32]| x.iter().map(|w| w.to_bits()).collect::<Vec<_>>();
+        for threads in [1, 2, 3, 7, 64] {
+            let pool = Pool::new(threads);
+            let mut got_total = vec![f32::NAN; n];
+            update(&pool, Some((&grads, scale)), &mut got_total, None);
+            assert_eq!(bits(&got_total), bits(&total), "sum, {threads} threads");
+            let mut adam = Adam {
+                m: vec![0.0; n],
+                v: vec![0.0; n],
+                t: 0,
+            };
+            let mut got = p0.clone();
+            for _ in 0..3 {
+                update(
+                    &pool,
+                    Some((&grads, scale)),
+                    &mut got_total,
+                    Some(adam.step(&mut got, lr)),
+                );
+            }
+            assert_eq!(bits(&got), bits(&p), "weights, {threads} threads");
+            assert_eq!(bits(&adam.m), bits(&m), "m, {threads} threads");
+            assert_eq!(bits(&adam.v), bits(&v), "v, {threads} threads");
+            // A step without a new sum uses `total` as it is.
+            let mut again = p.clone();
+            update(&pool, None, &mut got_total, Some(adam.step(&mut again, lr)));
+            assert_ne!(bits(&again), bits(&p), "{threads} threads");
+        }
+    }
+
+    /// Running the forward passes in groups leaves the gradient and the loss of a
+    /// one-sample-at-a-time loop unchanged to the bit, short last groups included.
+    #[test]
+    fn grouped_part_gradient_matches_one_sample_at_a_time() {
+        let data = tiny_data();
+        let mut rng = Rng(9);
+        let mut p = init(&mut rng, false);
+        // Feature biases inside SCReLU's (0, 1) range, so the first layer gets gradient too.
+        p[FB..OW]
+            .iter_mut()
+            .for_each(|b| *b = 0.3 + 0.4 * rng.uniform());
+        for part in [0..1, 3..8, 10..21, 0..data.len()] {
+            let mut want = vec![0f32; PARAMS];
+            let mut want_loss = 0f64;
+            for b in &data[part.clone()] {
+                let s = decode(b, 0.25);
+                want_loss += f64::from(backward(&p, &s, &mut want, &mut [0f32; 2 * H], 2.0));
+            }
+            assert!(want[FW..FB].iter().any(|&x| x != 0.0), "{part:?}");
+            let mut got = vec![0f32; PARAMS];
+            let batch = Batch::Slice(&data);
+            let got_loss = part_gradient(
+                InputArch::Plain,
+                &p,
+                batch,
+                part.clone(),
+                0.25,
+                2.0,
+                &mut got,
+            );
+            assert_eq!(got_loss.to_bits(), want_loss.to_bits(), "{part:?}");
+            let differ = got
+                .iter()
+                .zip(&want)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(differ, 0, "{part:?}");
+        }
     }
 
     /// Mean of known weight vectors, in any count.
