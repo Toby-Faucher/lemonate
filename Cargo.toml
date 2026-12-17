@@ -25,6 +25,9 @@ slow-tests = []
 # Search constants become UCI spin options for SPSA (bench/spsa.py); normal builds keep them
 # as consts. See src/search/params.rs.
 tune = []
+# HIDDEN = 640 instead of 512, for engine and trainer alike (a build has one width; narrower nets
+# load zero-padded). For growing a 512 net into 640 (`nnue-trainer --grow`) and playing the result.
+hidden-640 = []
 
 [dependencies]
 
