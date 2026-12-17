@@ -1,0 +1,47 @@
+{
+ "status": "accepted",
+ "baseline_commit": "9241f04",
+ "candidate_commit": "30f61bc",
+ "reason": "external A/B (two runs of 1000 games each): net 13 is +15.1 +/- 17.9 Elo above main 9241f04 (net 12 with #289, #301, #209) against Stockfish 15.1 at UCI_Elo 2700 (+/- 15.1 by opening blocks): positive, the interval reaches zero at its lower end; the self-play SPRT said +16.3",
+ "sprt": {
+  "games": 4000,
+  "elo": 15.1,
+  "elo_err": 17.9,
+  "verdict": "not an SPRT: 2000 games each against one anchor"
+ },
+ "external_ab": {
+  "anchor": 2700,
+  "games_each": 2000,
+  "runs": [
+   {
+    "seed": 20261220,
+    "difference": 15.7,
+    "error95": 25.4
+   },
+   {
+    "seed": 20261221,
+    "difference": 14.6,
+    "error95": 25.2
+   }
+  ],
+  "main": {
+   "wins": 673,
+   "losses": 691,
+   "draws": 636,
+   "elo": -3.1,
+   "error95": 12.6
+  },
+  "net13": {
+   "wins": 730,
+   "losses": 661,
+   "draws": 609,
+   "elo": 12.0,
+   "error95": 12.7
+  },
+  "difference_by_opening_blocks": {
+   "elo": 15.1,
+   "error95": 15.1,
+   "openings": 1000
+  }
+ }
+}

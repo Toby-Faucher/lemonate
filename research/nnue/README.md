@@ -678,3 +678,12 @@ pins it):
 
   The tool drops in-check, dead-drawn, mate and (unless `--keep-tactical`) capture/promotion-best-move positions, in both
   output directories alike. `--limit` stops at a file boundary, so size the sample with `--rate`.
+
+**Net 13: more relabelled positions (2026-12-17).** Net 12's recipe and mix with 79,917,509 Stockfish-relabelled positions
+(the relabel pool at 01:05, a 35% sample of the v2 positions) instead of 50,715,481: the same `build_mixr.py` replacement of
+the original rows (82,994,752 removed), 468,630,325 positions, 10 epochs, recipe `nets/net13.json`. Self-play SPRT [0,10]
+(beta 0.2) against main with net 12 and #289, #301, #209 (experiment 0153): +16.3 ± 12.3, H1 in 1068 games; external A/B
+against Stockfish 2700 (experiment 0154): +15.1 ± 17.9 (2000 games each, two seeds). On the 1M val file (self-play
+labels) it scores 0.008005 | 0.075177 (net 12 0.007786 | 0.074425). The relabelled share went from 10.8% to 17.1%; the
+gain per 10M positions fell from about +5 (net 12: +25.0 for 50.7M) to about +5.6 (net 13: +16.3 for 29.2M more), so the pool
+is not saturated; `relabel-stockfish --rate-from` (#303) extends it by a disjoint band.
