@@ -77,12 +77,19 @@ fn import(out: &Path, input: &str, extra: &[&str]) -> (bool, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("run import-lichess-evals");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    // The importer may legitimately exit without reading its input (it refuses a directory that
+    // already holds shards before it reads a line), and then the write fails with a broken pipe
+    // when the child is gone before the input is all in the pipe. That is the child's answer, not
+    // a failure of the helper: every caller checks the exit status, the log and the shards. Any
+    // other write error is a real one.
+    let wrote = child.stdin.take().unwrap().write_all(input.as_bytes());
+    if let Err(e) = wrote {
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "writing the input: {e}"
+        );
+    }
     let o = child.wait_with_output().unwrap();
     (
         o.status.success(),
