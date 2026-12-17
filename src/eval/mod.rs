@@ -158,12 +158,12 @@ mod tests {
         ),
         (
             "r1bqkbnr/pppppppp/8/8/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 1",
-            449,
+            489,
         ),
         ("r3k2r/ppp2ppp/8/8/8/8/PPP2PPP/R3K2R w KQkq - 0 1", 0),
         (
             "r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R w KQ - 0 1",
-            245,
+            146,
         ),
     ];
 
@@ -241,10 +241,10 @@ mod tests {
         let board = Board::from_fen(fen).unwrap();
         let evaluator = Evaluator::new();
 
-        assert_eq!(evaluator.evaluate(&board), -449 + rook::TEMPO);
+        assert_eq!(evaluator.evaluate(&board), -489 + rook::TEMPO);
         assert_eq!(
             evaluator.static_eval_white_pov(&board, &EvalWeights::DEFAULT),
-            449
+            489
         );
     }
 
@@ -323,19 +323,19 @@ mod tests {
             ),
             (
                 "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
-                85,
-                75,
+                157,
+                147,
             ),
-            ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", 65, 55),
+            ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", 19, 9),
             (
                 "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
-                -145,
-                -155,
+                169,
+                159,
             ),
             (
                 "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
-                -55,
-                -65,
+                121,
+                111,
             ),
             (
                 "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
@@ -344,31 +344,31 @@ mod tests {
             ),
             (
                 "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4",
-                -145,
-                -155,
+                26,
+                16,
             ),
             (
                 "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1",
-                176,
-                166,
+                473,
+                463,
             ),
-            ("8/8/4k3/8/2p5/8/B2K4/8 w - - 0 1", 166, 156),
-            ("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1", 258, 248),
-            ("8/5pk1/6p1/8/8/6P1/5PK1/3R4 w - - 0 1", 709, 699),
+            ("8/8/4k3/8/2p5/8/B2K4/8 w - - 0 1", 137, 127),
+            ("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1", 124, 114),
+            ("8/5pk1/6p1/8/8/6P1/5PK1/3R4 w - - 0 1", 691, 681),
             (
                 "r2q1rk1/pp2ppbp/2np1np1/2pP4/4P1b1/2N1BN2/PPP1BPPP/R2Q1RK1 w - - 0 9",
-                54,
-                44,
+                51,
+                41,
             ),
             (
                 "3r2k1/pp3ppp/2p5/8/3P4/2P2N2/PP3PPP/6K1 b - - 0 1",
-                248,
-                -238,
+                250,
+                -240,
             ),
             (
                 "r1b2rk1/2q1bppp/p2p1n2/np2p3/3NP3/1BN1BP2/PPP3PP/R2Q1RK1 w - - 0 12",
-                355,
-                345,
+                76,
+                66,
             ),
         ];
         let evaluator = Evaluator::new();

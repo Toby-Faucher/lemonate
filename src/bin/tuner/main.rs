@@ -1,7 +1,7 @@
 mod dataset;
 mod optimizer;
 
-use dataset::load_dataset;
+use dataset::{check_dataset, load_dataset};
 use lemonate::EvalWeights;
 use optimizer::{coordinate_descent_range, fit_k, format_weights};
 
@@ -45,10 +45,13 @@ fn main() {
     };
 
     eprintln!("loading dataset from {dataset_path}...");
-    let positions = load_dataset(dataset_path);
-    eprintln!("loaded {} positions", positions.len());
-    if positions.is_empty() {
-        eprintln!("no usable positions loaded, aborting");
+    let (positions, skipped) = load_dataset(dataset_path);
+    eprintln!(
+        "loaded {} positions ({skipped} lines skipped)",
+        positions.len()
+    );
+    if let Err(problem) = check_dataset(positions.len(), skipped, range.len()) {
+        eprintln!("{problem}; aborting");
         std::process::exit(1);
     }
 
@@ -133,7 +136,7 @@ mod tests {
         let path = dir.join("lemonate_tuner_pipeline_test.epd");
         std::fs::write(&path, sample).unwrap();
 
-        let positions = load_dataset(path.to_str().unwrap());
+        let (positions, _) = load_dataset(path.to_str().unwrap());
         std::fs::remove_file(&path).unwrap();
         assert_eq!(positions.len(), 3);
 

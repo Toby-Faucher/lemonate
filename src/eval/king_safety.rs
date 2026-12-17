@@ -313,14 +313,8 @@ impl KingSafetyEval {
 
         let king_file = king_sq.file() as usize;
 
-        let files_to_check = [
-            king_file.saturating_sub(1),
-            king_file,
-            (king_file + 1).min(7),
-        ];
-
-        for &file in &files_to_check {
-            let file_mask = FILES[file];
+        // The king's file and its neighbours: two files for a king on the a- or h-file.
+        for &file_mask in &FILES[king_file.saturating_sub(1)..=(king_file + 1).min(7)] {
             let our_on_file = (our_pawns & file_mask).is_not_empty();
             let enemy_on_file = (enemy_pawns & file_mask).is_not_empty();
 
@@ -438,6 +432,28 @@ mod tests {
 
         // Open e-file penalty included.
         assert!(mg < 0);
+    }
+
+    #[test]
+    fn an_edge_king_counts_each_open_file_once() {
+        use crate::eval::EvalWeights;
+
+        // No pawns at all: every file near the king is open. A king in the corner has two
+        // files near it, a king one file in has three.
+        let w = &EvalWeights::DEFAULT;
+        let eval = KingSafetyEval::new();
+        let none = Bitboard::EMPTY;
+        for (file, files) in [(0, 2), (1, 3), (6, 3), (7, 2)] {
+            let king = Square::from_coords(file, 0);
+            assert_eq!(
+                eval.evaluate_open_files_with_weights(king, none, none, w),
+                (
+                    files * w.open_file_near_king_mg,
+                    files * w.open_file_near_king_eg
+                ),
+                "king on file {file}"
+            );
+        }
     }
 
     #[test]

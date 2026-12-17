@@ -547,9 +547,11 @@ impl Features {
                     4 => lemonate::PieceType::Queen,
                     _ => lemonate::PieceType::King,
                 };
+                // The tables list rank 8 first: White reads them rank-flipped, Black as is
+                // (as `PieceSquareTableEval` does).
                 let mut bb = board.piece_bitboard(Color::White, piece_type);
                 while bb.0 != 0 {
-                    let sq = bb.pop_lsb().unwrap().index();
+                    let sq = bb.pop_lsb().unwrap().index() ^ 56;
                     pst_mg_counts[piece_idx * 64 + sq] += 1;
                     pst_eg_counts[piece_idx * 64 + sq] += 1;
                     fixed_mg += MG_VALUE[piece_idx];
@@ -557,7 +559,7 @@ impl Features {
                 }
                 let mut bb = board.piece_bitboard(Color::Black, piece_type);
                 while bb.0 != 0 {
-                    let sq = bb.pop_lsb().unwrap().index() ^ 56;
+                    let sq = bb.pop_lsb().unwrap().index();
                     pst_mg_counts[piece_idx * 64 + sq] -= 1;
                     pst_eg_counts[piece_idx * 64 + sq] -= 1;
                     fixed_mg -= MG_VALUE[piece_idx];
@@ -761,13 +763,10 @@ impl Features {
                     }
                 }
 
-                let files_to_check = [
-                    king_file.saturating_sub(1),
-                    king_file,
-                    (king_file + 1).min(7),
-                ];
-                for file in files_to_check {
-                    let file_mask = lemonate::FILES[file];
+                // As `KingSafetyEval`: two files for a king on the a- or h-file.
+                for &file_mask in
+                    &lemonate::FILES[king_file.saturating_sub(1)..=(king_file + 1).min(7)]
+                {
                     let our_on_file = (our_pawns & file_mask).is_not_empty();
                     let enemy_on_file = (enemy_pawns & file_mask).is_not_empty();
                     if !our_on_file && !enemy_on_file {
@@ -1548,7 +1547,7 @@ mod tests {
             hash = hash.wrapping_mul(0x100_0000_01b3);
         }
         assert_eq!(
-            hash, 0xfd6e_30bb_9246_c8f8,
+            hash, 0x5f8b_3a3c_0ce4_b29e,
             "golden tuned weights changed (k={k})"
         );
     }

@@ -174,12 +174,12 @@ impl PieceSquareTableEval {
             let table = &PACKED_PST[piece_type as usize];
             let mut white_bb = board.piece_bitboard(Color::White, piece_type);
             while white_bb.0 != 0 {
-                let square = white_bb.pop_lsb().unwrap().index();
+                let square = white_bb.pop_lsb().unwrap().index() ^ 56;
                 w_pack += table[square];
             }
             let mut black_bb = board.piece_bitboard(Color::Black, piece_type);
             while black_bb.0 != 0 {
-                let square = black_bb.pop_lsb().unwrap().index() ^ 56;
+                let square = black_bb.pop_lsb().unwrap().index();
                 b_pack += table[square];
             }
         }
@@ -217,25 +217,25 @@ impl PieceSquareTableEval {
             let mg_table = &weights.pst_mg[piece_idx];
             let eg_table = &weights.pst_eg[piece_idx];
 
-            // White pieces
+            // The tables list rank 8 first (index 0 is a8 from White's side) while square
+            // indices start at a1: White reads them with the rank flipped, and Black, whose
+            // rank 1 is the board's rank 8, reads them as they are.
             let mut white_bb = board.piece_bitboard(Color::White, piece_type);
             while white_bb.0 != 0 {
-                let square = white_bb.pop_lsb().unwrap().index() as u8;
+                let square = white_bb.pop_lsb().unwrap().index() ^ 56;
                 mg_score += MG_VALUE[piece_idx];
                 eg_score += EG_VALUE[piece_idx];
-                mg_score += mg_table[square as usize];
-                eg_score += eg_table[square as usize];
+                mg_score += mg_table[square];
+                eg_score += eg_table[square];
             }
 
-            // Black pieces (flip square vertically for Black's perspective)
             let mut black_bb = board.piece_bitboard(Color::Black, piece_type);
             while black_bb.0 != 0 {
-                let square = black_bb.pop_lsb().unwrap().index() as u8;
-                let flipped_square = square ^ 56; // Flip rank
+                let square = black_bb.pop_lsb().unwrap().index();
                 mg_score -= MG_VALUE[piece_idx];
                 eg_score -= EG_VALUE[piece_idx];
-                mg_score -= mg_table[flipped_square as usize];
-                eg_score -= eg_table[flipped_square as usize];
+                mg_score -= mg_table[square];
+                eg_score -= eg_table[square];
             }
         }
 
@@ -267,7 +267,26 @@ mod tests {
             eval.evaluate_with_phase_and_weights(&board, phase, &EvalWeights::DEFAULT);
 
         assert_eq!(default_score, weighted_score);
-        assert_eq!(default_score, 338); // captured ground truth for this FEN
+        assert_eq!(default_score, 378); // captured ground truth for this FEN
+    }
+
+    #[test]
+    fn tables_read_from_each_side_s_own_point_of_view() {
+        // A pawn one step from promoting is worth more than one on its starting square, for
+        // either side, and the two sides' scores mirror each other.
+        let eval = PieceSquareTableEval::new();
+        let score = |fen: &str| eval.evaluate(&Board::from_fen(fen).unwrap());
+        let white_e7 = score("7k/4P3/8/8/8/8/8/K7 w - - 0 1");
+        let white_e2 = score("7k/8/8/8/8/8/4P3/K7 w - - 0 1");
+        assert!(white_e7 > white_e2, "e7 {white_e7} vs e2 {white_e2}");
+        let black_e2 = score("k7/8/8/8/8/8/4p3/7K w - - 0 1");
+        let black_e7 = score("k7/4p3/8/8/8/8/8/7K w - - 0 1");
+        assert_eq!(black_e2, -white_e7);
+        assert_eq!(black_e7, -white_e2);
+        // A knight in the centre beats one in the corner.
+        let centre = score("7k/8/8/8/3N4/8/8/K7 w - - 0 1");
+        let corner = score("7k/8/8/8/8/8/8/K6N w - - 0 1");
+        assert!(centre > corner, "d4 {centre} vs h1 {corner}");
     }
 
     #[test]
@@ -277,10 +296,10 @@ mod tests {
                 "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
                 0,
             ),
-            ("8/8/8/8/8/4k3/8/4K3 w - - 0 1", -34),
+            ("8/8/8/8/8/4k3/8/4K3 w - - 0 1", -48),
             (
                 "r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R w KQ - 0 1",
-                183,
+                84,
             ),
         ];
         let eval = PieceSquareTableEval::new();

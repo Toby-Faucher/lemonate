@@ -1085,9 +1085,25 @@ mod tests {
 
     /// Every kernel set this machine runs, the portable one first; on x86-64 with AVX2 that
     /// includes the AVX2 kernels, so they are always tested where they are used.
+    ///
+    /// `LEMONATE_REQUIRE_KERNELS` (comma-separated: `avx2`, `avxvnni`) names kernels that
+    /// must be among them. CI sets it, so a runner without AVX2 fails the tests instead of
+    /// quietly testing the portable kernels alone.
     fn kernels() -> Vec<Simd> {
         let simds = Simd::available();
         assert_eq!(simds[0], Simd::Scalar);
+        let required = std::env::var("LEMONATE_REQUIRE_KERNELS").unwrap_or_default();
+        for name in required.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let simd = match name {
+                "avx2" => Simd::Avx2,
+                "avxvnni" => Simd::AvxVnni,
+                other => panic!("LEMONATE_REQUIRE_KERNELS: unknown kernel set {other:?}"),
+            };
+            assert!(
+                simds.contains(&simd),
+                "LEMONATE_REQUIRE_KERNELS wants {name}, but this machine runs only {simds:?}"
+            );
+        }
         #[cfg(target_arch = "x86_64")]
         {
             assert_eq!(
