@@ -944,31 +944,12 @@ impl SearchEngine {
             return 0;
         }
 
-        // Leaf node - use quiescence search.
-        if depth <= 0 {
-            return self.quiescence(board, alpha, beta, ply);
-        }
-
-        // Enforce node limit exactly (the periodic check below can
-        // overshoot by up to 2047 nodes). Checked before counting: a node
-        // that only sees the limit and returns is not searched.
-        if self.time_manager.limit_reached() {
-            return 0;
-        }
-        self.stats.nodes += 1;
-        self.time_manager.add_nodes(1);
-
-        // Check for maximum ply.
-        if ply >= MAX_DEPTH {
-            return self.static_eval(board);
-        }
-
         let hash = board.position_hash();
-        let is_pv = beta - alpha > 1;
-        self.pawn_bucket[ply as usize] = PawnHistory::bucket(board) as u16;
 
         // Draws by rule. Checked before the TT probe so a stale stored score cannot
-        // hide them. Never at the root: the engine must still pick a move there.
+        // hide them, and before the horizon: the move that reached a leaf can complete a
+        // repetition or the 50-move count, which quiescence does not check. Never at the
+        // root: the engine must still pick a move there.
         if ply > 0 {
             if self.is_repetition(board, hash) || board.is_insufficient_material() {
                 return 0;
@@ -988,6 +969,28 @@ impl SearchEngine {
                 };
             }
         }
+
+        // Leaf node - use quiescence search.
+        if depth <= 0 {
+            return self.quiescence(board, alpha, beta, ply);
+        }
+
+        // Enforce node limit exactly (the periodic check below can
+        // overshoot by up to 2047 nodes). Checked before counting: a node
+        // that only sees the limit and returns is not searched.
+        if self.time_manager.limit_reached() {
+            return 0;
+        }
+        self.stats.nodes += 1;
+        self.time_manager.add_nodes(1);
+
+        // Check for maximum ply.
+        if ply >= MAX_DEPTH {
+            return self.static_eval(board);
+        }
+
+        let is_pv = beta - alpha > 1;
+        self.pawn_bucket[ply as usize] = PawnHistory::bucket(board) as u16;
 
         // TT probing - get hash move and potentially cutoff
         let mut hash_move: Option<Move> = None;
@@ -3280,5 +3283,41 @@ mod tests {
         let score = engine.quiescence(&mut board, 0, 1, 1);
 
         assert_eq!(score, 0, "stalemate scored {score}");
+    }
+
+    #[test]
+    fn fifty_move_draw_at_the_horizon() {
+        // Qc1 completes the 50-move count and is not mate: a draw at depth 1 as at depth 2.
+        let board = Board::from_fen("7k/8/8/8/8/8/8/1Q2K3 w - - 99 1").unwrap();
+        let qc1 = find_move(&board, "b1c1");
+        for depth in 1..=2 {
+            let r = SearchEngine::new().search(
+                &board,
+                SearchLimits::depth(depth).with_root_moves(vec![qc1]),
+            );
+            assert_eq!(r.score, 0, "depth {depth} scored Qc1 {}", r.score);
+        }
+        // Mate on the 100th half-move is still mate when it lands on the horizon.
+        let r = best("7k/8/6K1/8/8/8/6Q1/8 w - - 99 80", 1);
+        assert!(is_mate_score(r.score), "depth 1 scored {}", r.score);
+    }
+
+    #[test]
+    fn threefold_repetition_at_the_horizon() {
+        // White, a queen up, shuffles; Kg8-h8 now repeats the start position a third time.
+        let mut board = Board::from_fen("7k/8/8/8/8/8/8/1Q2K3 w - - 0 1").unwrap();
+        board.enable_history();
+        for m in ["b1c1", "h8g8", "c1b1", "g8h8", "b1c1", "h8g8", "c1b1"] {
+            let mv = find_move(&board, m);
+            assert!(board.make_move(mv), "illegal test move {m}");
+        }
+        let kh8 = find_move(&board, "g8h8");
+        let r =
+            SearchEngine::new().search(&board, SearchLimits::depth(1).with_root_moves(vec![kh8]));
+        assert_eq!(
+            r.score, 0,
+            "the threefold at the horizon scored {}",
+            r.score
+        );
     }
 }
