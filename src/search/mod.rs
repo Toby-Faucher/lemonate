@@ -56,7 +56,7 @@ use crate::board::BoardState;
 use crate::board::{Move, MoveType};
 use crate::nnue::NnueStack;
 use crate::types::PieceType;
-use correction::CorrectionHistory;
+use correction::{CorrectionHistory, MovePair};
 use fixed_list::FixedList;
 use params::tp;
 use std::sync::Arc;
@@ -280,7 +280,7 @@ pub struct SearchEngine {
     /// The move made at each ply of the searched line, as continuation-history context
     /// (`None` for a null move).
     played: [Option<PieceTo>; PV_SIZE + 2],
-    /// Learnt static-eval corrections per pawn structure.
+    /// Learnt static-eval corrections per pawn structure and per pair of last moves.
     correction: CorrectionHistory,
     /// NNUE accumulators along the line being searched.
     nnue: NnueStack,
@@ -1038,7 +1038,7 @@ impl SearchEngine {
         let static_eval = if in_check {
             NO_EVAL
         } else {
-            self.corrected_eval(board, raw_eval)
+            self.corrected_eval(board, raw_eval, ply)
         };
 
         // Improving: the static eval is higher than it was two plies ago, so this side is
@@ -1445,7 +1445,13 @@ impl SearchEngine {
 
                         // A quiet cutoff above the eval says the eval was too low.
                         if excluded.is_none() && !in_check && !is_tactical && score > static_eval {
-                            self.correction.update(board, depth, score, raw_eval);
+                            self.correction.update(
+                                board,
+                                depth,
+                                score,
+                                raw_eval,
+                                self.correction_moves(ply),
+                            );
                         }
 
                         // Store in TT with adjusted mate score (not from a verification search).
@@ -1503,7 +1509,13 @@ impl SearchEngine {
             let consistent = entry_type == EntryType::Exact
                 || (entry_type == EntryType::UpperBound && stored_bound < static_eval);
             if !in_check && quiet_best && consistent && stored_bound > -INFINITY {
-                self.correction.update(board, depth, stored_bound, raw_eval);
+                self.correction.update(
+                    board,
+                    depth,
+                    stored_bound,
+                    raw_eval,
+                    self.correction_moves(ply),
+                );
             }
 
             let stored_score = TranspositionTable::adjust_score_for_storage(stored_bound, ply);
@@ -1584,7 +1596,7 @@ impl SearchEngine {
         let stand_pat = if in_check {
             -INFINITY
         } else {
-            self.corrected_eval(board, raw_eval)
+            self.corrected_eval(board, raw_eval, ply)
         };
 
         if !in_check {
@@ -1965,14 +1977,25 @@ impl SearchEngine {
         eval_scale::scale_material(board, self.nnue.evaluate(board))
     }
 
-    /// `raw` (the static eval of `board`) with the correction history applied. Drawn material
-    /// stays exactly 0.
+    /// `raw` (the static eval of `board`, reached at `ply`) with the correction history applied.
+    /// Drawn material stays exactly 0.
     #[inline]
-    fn corrected_eval(&self, board: &Board, raw: i32) -> i32 {
+    fn corrected_eval(&self, board: &Board, raw: i32, ply: u8) -> i32 {
         if raw == 0 && board.is_drawn_material() {
             return 0;
         }
-        self.correction.correct(board, raw)
+        self.correction
+            .correct(board, raw, self.correction_moves(ply))
+    }
+
+    /// The opponent's last move and our own before it, the key of the continuation correction;
+    /// `None` when either is missing (the root's first plies, or a null move).
+    #[inline]
+    fn correction_moves(&self, ply: u8) -> Option<MovePair> {
+        match self.continuation_context(ply) {
+            [Some(theirs), Some(ours)] => Some((ours, theirs)),
+            _ => None,
+        }
     }
 
     /// Make a null move on the searched line. Repetitions below it may only match positions
@@ -2511,7 +2534,7 @@ mod tests {
         engine.time_manager.start();
         engine.nnue.reset(&board);
         let raw = engine.static_eval(&board);
-        let eval = engine.corrected_eval(&board, raw);
+        let eval = engine.corrected_eval(&board, raw, 0);
         let bound = eval + engine.futility_margin(2);
         let alpha = bound + 50;
 
@@ -2552,7 +2575,7 @@ mod tests {
         let mut fresh = SearchEngine::new();
         fresh.nnue.reset(&child);
         let child_raw = fresh.static_eval(&child);
-        let child_eval = fresh.corrected_eval(&child, child_raw);
+        let child_eval = fresh.corrected_eval(&child, child_raw, 0);
         let expected = -(child_eval - tp!(REVERSE_FUTILITY_MARGIN));
 
         assert_eq!(
@@ -3171,9 +3194,9 @@ mod tests {
         engine.time_manager.start();
         let raw = engine.static_eval(&board);
         for _ in 0..64 {
-            engine.correction.update(&board, 16, raw - 150, raw);
+            engine.correction.update(&board, 16, raw - 150, raw, None);
         }
-        let corrected = engine.corrected_eval(&board, raw);
+        let corrected = engine.corrected_eval(&board, raw, 0);
         assert_ne!(corrected, raw, "no correction learned");
         engine.move_buffers.resize_with(1, Vec::new);
         engine.generate_moves(&mut board, 0);
