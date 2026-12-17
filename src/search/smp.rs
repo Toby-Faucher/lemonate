@@ -1,10 +1,16 @@
 //! Lazy SMP parallel search.
 //!
 //! N worker threads each run the existing iterative-deepening search on
-//! the same position at staggered starting depths, sharing one
-//! lock-free transposition table ([`SharedTT`]) and one stop signal.
+//! the same position, sharing one lock-free transposition table
+//! ([`SharedTT`]) and one stop signal.
 //! Workers hold no shared mutable state besides the TT: each owns its
 //! killers, history, PV tables, and move buffers.
+//!
+//! Diversification: every worker starts at depth 1, and helpers skip
+//! some iterations by a fixed pattern ([`helper_skips_depth`], the
+//! Stockfish 8 skip tables), so at any moment the threads spread over
+//! several depths instead of racing through the same ones. Worker 0
+//! never skips.
 //!
 //! Threading model: threads are spawned per search and joined before
 //! returning, so no worker outlives its search and no threads leak
@@ -35,6 +41,26 @@ pub const MAX_THREADS: usize = 256;
 /// Stack size for search worker threads (matches the UCI search thread).
 const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+/// Helper `h` (1-based) uses pattern `(h - 1) % 20`: it searches runs of
+/// `SKIP_SIZE` consecutive depths and skips the next run, shifted by
+/// `SKIP_PHASE`. Stockfish 8's tables.
+const SKIP_SIZE: [u32; 20] = [1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4];
+const SKIP_PHASE: [u32; 20] = [0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7];
+
+/// Whether Lazy SMP worker `helper` skips the iteration at `depth`.
+///
+/// Worker 0 (the main thread, and every single-threaded search) never
+/// skips, and no worker skips depth 1, so each has a real move to report.
+/// `game_ply` shifts the pattern from move to move, so a helper does not
+/// always skip the same depths.
+pub(crate) fn helper_skips_depth(helper: usize, depth: u8, game_ply: u32) -> bool {
+    if helper == 0 || depth <= 1 {
+        return false;
+    }
+    let i = (helper - 1) % SKIP_SIZE.len();
+    ((u32::from(depth) + game_ply + SKIP_PHASE[i]) / SKIP_SIZE[i]) % 2 == 1
+}
+
 /// Run a Lazy SMP parallel search.
 ///
 /// # Arguments
@@ -62,12 +88,12 @@ pub fn parallel_search(
 ) -> (SearchEngine, SearchResult) {
     let num_threads = num_threads.clamp(1, MAX_THREADS);
 
-    // Single worker: no threads, same staggered start as worker 0.
+    // Single worker: no threads, searched exactly as worker 0.
     if num_threads == 1 {
         let mut engine = main_engine;
         engine.set_shared_tt(Some(Arc::clone(shared)));
         shared.new_search();
-        let result = engine.search_worker(board, limits, 1);
+        let result = engine.search_worker(board, limits, 0);
         engine.set_shared_tt(None);
         return (engine, result);
     }
@@ -92,8 +118,8 @@ pub fn parallel_search(
     for thread_id in 0..num_threads {
         let board = board.clone();
         let mut limits = limits.clone();
-        // Only worker 0 reports iterations; helpers search at staggered depths and would
-        // interleave misleading lines.
+        // Only worker 0 reports iterations; helpers skip depths and would interleave
+        // misleading lines.
         if thread_id != 0 {
             limits.info_sink = None;
             limits.smp_stop_signal = Some(Arc::clone(&helper_stop));
@@ -102,9 +128,6 @@ pub fn parallel_search(
             limits.shared_nodes = Some(Arc::clone(counter));
         }
         let shared = Arc::clone(shared);
-        // Stagger starting depths for diversity (worker i starts at
-        // depth 1+i, clamped to the depth cap inside the engine).
-        let start_depth = (1 + thread_id).min(u8::MAX as usize) as u8;
 
         if thread_id == 0 {
             let helper_stop = Arc::clone(&helper_stop);
@@ -115,7 +138,7 @@ pub fn parallel_search(
                     .stack_size(WORKER_STACK_SIZE)
                     .spawn(move || {
                         engine.set_shared_tt(Some(shared));
-                        let result = engine.search_worker(&board, limits, start_depth);
+                        let result = engine.search_worker(&board, limits, 0);
                         // Worker 0 is done (depth/time/nodes/mate): wake the
                         // helpers now, before the coordinator even joins us.
                         helper_stop.store(true, Ordering::Relaxed);
@@ -134,7 +157,7 @@ pub fn parallel_search(
                         // traffic goes to the shared table.
                         let mut engine = SearchEngine::with_hash_size(1);
                         engine.set_shared_tt(Some(shared));
-                        let result = engine.search_worker(&board, limits, start_depth);
+                        let result = engine.search_worker(&board, limits, thread_id);
                         (thread_id, engine, result)
                     })
                     .expect("failed to spawn SMP worker"),
@@ -375,46 +398,48 @@ mod tests {
         // (generous multiples of the same-run single-threaded baseline);
         // the deterministic mechanism itself is pinned by the
         // time_manager smp-stop test.
-        let (single_nodes, single_ms, parallel_nodes, parallel_ms, par_depth, legal) =
-            on_search_stack(move || {
-                let board = Board::starting_position();
-                let started = std::time::Instant::now();
-                let mut direct = SearchEngine::new();
-                let single = direct.search(&board, SearchLimits::depth(14));
-                let single_ms = started.elapsed().as_millis();
+        //
+        // No node-count bound: four workers sharing one table may search
+        // several times the single-threaded nodes before worker 0 reaches
+        // the cap (5x was seen on a loaded machine), which says nothing
+        // about how promptly the search returns. The time allowance grows
+        // with the number of workers sharing each available core.
+        const WORKERS: usize = 4;
+        let (single_ms, parallel_ms, par_depth, legal) = on_search_stack(move || {
+            let board = Board::starting_position();
+            let started = std::time::Instant::now();
+            let mut direct = SearchEngine::new();
+            direct.search(&board, SearchLimits::depth(14));
+            let single_ms = started.elapsed().as_millis();
 
-                let started = std::time::Instant::now();
-                let shared = Arc::new(SharedTT::new(1));
-                let (_, par) = parallel_search(
-                    &board,
-                    SearchLimits::depth(14),
-                    4,
-                    &shared,
-                    SearchEngine::new(),
-                );
-                let parallel_ms = started.elapsed().as_millis();
-                let legal = par
-                    .best_move
-                    .is_some_and(|mv| board.generate_legal_moves().contains(&mv));
-                (
-                    single.stats.total_nodes(),
-                    single_ms,
-                    par.stats.total_nodes(),
-                    parallel_ms,
-                    par.depth,
-                    legal,
-                )
-            });
+            let started = std::time::Instant::now();
+            let shared = Arc::new(SharedTT::new(1));
+            let (_, par) = parallel_search(
+                &board,
+                SearchLimits::depth(14),
+                WORKERS,
+                &shared,
+                SearchEngine::new(),
+            );
+            let parallel_ms = started.elapsed().as_millis();
+            let legal = par
+                .best_move
+                .is_some_and(|mv| board.generate_legal_moves().contains(&mv));
+            (single_ms, parallel_ms, par.depth, legal)
+        });
 
         assert_eq!(par_depth, 14);
         assert!(legal, "best move must be legal");
+        // Cores this process may use (cgroup quota and affinity included).
+        let cores = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(WORKERS);
+        let per_core = WORKERS.div_ceil(cores) as u128;
+        let allowed = (2 + 2 * per_core) * single_ms + 2_000;
         assert!(
-            parallel_nodes <= 5 * single_nodes,
-            "parallel total {parallel_nodes} wildly above single-threaded {single_nodes}"
-        );
-        assert!(
-            parallel_ms <= 4 * single_ms + 2_000,
-            "parallel search took {parallel_ms} ms vs single-threaded {single_ms} ms"
+            parallel_ms <= allowed,
+            "parallel search took {parallel_ms} ms vs single-threaded {single_ms} ms \
+             ({cores} cores, allowed {allowed} ms)"
         );
     }
 
@@ -437,5 +462,55 @@ mod tests {
         let best = result.best_move.expect("should find a move");
         let board = Board::from_fen(PARITY_FENS[1]).unwrap();
         assert!(board.generate_legal_moves().contains(&best));
+    }
+
+    #[test]
+    fn test_main_worker_and_depth_one_never_skip() {
+        for depth in 1..=64u8 {
+            for ply in 0..8 {
+                assert!(!helper_skips_depth(0, depth, ply), "worker 0 depth {depth}");
+            }
+        }
+        for helper in 1..=40 {
+            for ply in 0..8 {
+                assert!(
+                    !helper_skips_depth(helper, 1, ply),
+                    "helper {helper} ply {ply}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_skip_patterns() {
+        let searched = |helper: usize, ply: u32| -> Vec<u8> {
+            (2..=12u8)
+                .filter(|&d| !helper_skips_depth(helper, d, ply))
+                .collect()
+        };
+        // Helpers 1 and 2 split the depths into evens and odds.
+        assert_eq!(searched(1, 0), vec![2, 4, 6, 8, 10, 12]);
+        assert_eq!(searched(2, 0), vec![3, 5, 7, 9, 11]);
+        // Helper 3 (size 2, phase 0) searches runs of two depths.
+        assert_eq!(searched(3, 0), vec![4, 5, 8, 9, 12]);
+        // Helper 13 (size 4, phase 0) searches runs of four.
+        assert_eq!(searched(13, 0), vec![2, 3, 8, 9, 10, 11]);
+        // One ply later the pattern shifts by one depth.
+        assert_eq!(searched(1, 1), vec![3, 5, 7, 9, 11]);
+        // Helper 21 wraps around to helper 1's pattern.
+        assert_eq!(searched(21, 0), searched(1, 0));
+    }
+
+    #[test]
+    fn test_three_helpers_cover_every_depth() {
+        // At Threads=4 every depth is searched by some helper, whatever the ply.
+        for ply in 0..16 {
+            for depth in 2..=40u8 {
+                assert!(
+                    (1..=3).any(|h| !helper_skips_depth(h, depth, ply)),
+                    "depth {depth} ply {ply} skipped by all helpers"
+                );
+            }
+        }
     }
 }

@@ -233,6 +233,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn game_ply_counts_from_the_fen_move_number() {
+        assert_eq!(Board::starting_position().game_ply(), 0);
+        let black_first =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1").unwrap();
+        assert_eq!(black_first.game_ply(), 1);
+        let white_third =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 3").unwrap();
+        assert_eq!(white_third.game_ply(), 4);
+    }
+
+    #[test]
     fn fen_without_move_counters_is_accepted() {
         let board =
             Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -").unwrap();
