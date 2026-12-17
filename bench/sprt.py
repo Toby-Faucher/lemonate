@@ -834,15 +834,23 @@ def fmt(res):
         line += f"  ptnml {res['penta']}"
     if res.get("wall_s") is not None:
         line += f"  {res['wall_s'] // 3600}h{res['wall_s'] % 3600 // 60:02d}m"
+    if res.get("depth"):
+        line += f"  depth {fmt_depth(res['depth'])}"
     if res["verdict"]:
         line += f"  => {res['verdict']}"
     return line
 
 
+def fmt_depth(d):
+    """`+0.12 +/- 0.08 (cand 15.42, base 15.30)`: the mean search depth delta, candidate minus base."""
+    err = f" +/- {d['delta_err']:.2f}" if d.get("delta_err") is not None else ""
+    return f"{d['delta']:+.2f}{err} (cand {d['cand']:.2f}, base {d['base']:.2f})"
+
+
 def status(args):
     names = args.names or [p.stem for p in sorted(WORK.glob("*.json"))]
     for res in status_many(names):
-        print(fmt(res))
+        print(fmt(with_depth(res)))
 
 
 def wait(args):
@@ -910,6 +918,11 @@ def record_match(name, exp_id, reason=None, stopped=False, overwrite=True):
                     bounds=[meta["elo0"], meta["elo1"]], alpha=alpha, beta=beta, game_cap=game_cap(meta))
         if meta.get("budget"):
             sprt["budget"] = meta["budget"]
+        if meta.get("runner") in ("bawn", "batch"):
+            if depth := match_depth(meta, cache=False):
+                sprt["depth"] = depth
+            else:
+                print(f"no usable {Path(meta['dir']) / 'games.pgn'}: no depth in sprt.json")
     out.mkdir(parents=True, exist_ok=True)
     result = {
         "baseline_commit": meta["base"],
@@ -985,6 +998,118 @@ def write_pairs(out, meta, res):
         print(f"warning: pairs.txt not written: games.pgn holds pairs {have}, the match scored {res['penta']}")
         return
     (out / "pairs.txt").write_text(digits + "\n")
+
+
+# What fastchess writes after each move: {+1.27/16 0.444s} = score/depth time; a mate score is +M3, and the last
+# comment of a game may go on (", White wins by adjudication").
+PGN_TOKEN = re.compile(r"\{([^}]*)\}|\$\d+|\d+\.+|(?:1-0|0-1|1/2-1/2|\*)(?=\s|$)|(\S+)")
+MOVE_COMMENT = re.compile(r"[+-]?M?\d+(?:\.\d+)?/(\d+) \d+(?:\.\d+)?s")
+GAME_START = re.compile(rb"^\[Event ", re.M)
+GAME_END = re.compile(r"(?:1-0|0-1|1/2-1/2|\*)\s*$")
+
+
+def game_depths(game):
+    """(mean depth of the candidate, of the base) over the moves of one fastchess game, from the depth in each
+    move's comment; None when the game is not between 'new' and 'old' or one of them has no such comment.
+    A move without one (a book move) counts for nothing."""
+    tags = {m.group(1): m.group(2) for line in game.splitlines() if (m := PGN_TAG.match(line))}
+    if {tags.get("White"), tags.get("Black")} != {"new", "old"}:
+        return None
+    fen = tags.get("FEN", "").split()
+    mover = "Black" if fen[1:2] == ["b"] else "White"
+    depths = {"White": [], "Black": []}
+    last = None  # the colour whose move the next comment belongs to
+    for m in PGN_TOKEN.finditer("\n".join(line for line in game.splitlines() if not line.startswith("["))):
+        if m.group(2):  # a move
+            last, mover = mover, "Black" if mover == "White" else "White"
+        elif m.group(1) is not None and last and (c := MOVE_COMMENT.fullmatch(m.group(1).split(",")[0])):
+            depths[last].append(int(c.group(1)))
+            last = None
+    new, old = (depths["White"], depths["Black"]) if tags["White"] == "new" else (depths["Black"], depths["White"])
+    return (sum(new) / len(new), sum(old) / len(old)) if new and old else None
+
+
+def depth_acc():
+    return {"games": 0, "new": 0.0, "old": 0.0, "d": 0.0, "dd": 0.0}
+
+
+def depth_add(acc, game):
+    """Add one game to the running sums `acc`: its candidate and base mean depths and their difference. A game
+    is one sample, not a move: the moves of a game are not independent, so the interval is taken over games."""
+    if (d := game_depths(game)) is not None:
+        acc["games"] += 1
+        for key, x in (("new", d[0]), ("old", d[1]), ("d", d[0] - d[1]), ("dd", (d[0] - d[1]) ** 2)):
+            acc[key] += x
+
+
+def depth_result(acc):
+    """The depth section of a match's result from the sums of depth_add, or None without a game: the mean depth
+    of the candidate and of the base (over games), their difference (candidate minus base) and its 95% interval
+    (normal; needs two games)."""
+    n = acc["games"]
+    if not n:
+        return None
+    out = {"games": n, "cand": round(acc["new"] / n, 3), "base": round(acc["old"] / n, 3),
+           "delta": round(acc["d"] / n, 3)}
+    if n > 1:
+        var = max(0.0, (acc["dd"] - acc["d"] ** 2 / n) / (n - 1))
+        out["delta_err"] = round(1.96 * math.sqrt(var / n), 3)
+    return out
+
+
+def match_depth(meta, cache=True):
+    """depth_result of a local match's games.pgn, or None when there is none or it holds no usable game. With
+    `cache`, a call reads only the games added since the last one: their sums, the byte offset after the last
+    whole game and the bytes around the start and that offset are kept in the match directory (depth.json);
+    the cache is dropped when those bytes are not the file's (a match started over). A game whose last line is
+    not a result is still being written and is left for the next call."""
+    pgn = Path(meta["dir"]) / "games.pgn"
+    saved = pgn.parent / "depth.json"
+    try:
+        with open(pgn, "rb") as f:
+            def around(offset):  # the 64 bytes before `offset`
+                f.seek(max(0, offset - 64))
+                return f.read(min(64, offset)).hex()
+            f.seek(0)
+            state = {"offset": 0, "head": f.read(256).hex(), "tail": "", "acc": depth_acc()}
+            if cache:
+                try:
+                    old = json.loads(saved.read_text())
+                    if (old["head"] == state["head"] and old["acc"].keys() == state["acc"].keys()
+                            and 0 <= old["offset"] <= pgn.stat().st_size and old["tail"] == around(old["offset"])):
+                        state = old
+                except (OSError, ValueError, KeyError, AttributeError):
+                    pass
+            f.seek(state["offset"])
+            data = f.read()
+            starts = [m.start() for m in GAME_START.finditer(data)] + [len(data)]
+            consumed = 0
+            for a, b in zip(starts, starts[1:]):
+                game = data[a:b].decode(errors="replace")
+                if not GAME_END.search(game):
+                    break
+                depth_add(state["acc"], game)
+                consumed = b
+            state["offset"] += consumed
+            state["tail"] = around(state["offset"])
+    except OSError:
+        return None
+    if cache and consumed:
+        try:
+            tmp = saved.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state))
+            tmp.replace(saved)
+        except OSError:
+            pass
+    return depth_result(state["acc"])
+
+
+def with_depth(res):
+    """`res` (a status_many row) plus the depth of its match, for a match whose games.pgn is on this machine."""
+    meta = read_meta(res["name"], cancelled=True)
+    if meta and meta.get("runner") in ("bawn", "batch") and (d := match_depth(meta)):
+        res["depth"] = d
+    return res
 
 
 def ancestors():
