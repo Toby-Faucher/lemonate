@@ -1589,6 +1589,24 @@ impl SearchEngine {
 
         if !in_check {
             if stand_pat >= beta {
+                // Standing pat assumes the side to move has a move. With only king and pawns
+                // it can be stalemated on a winning eval (blocked pawns, boxed-in king), and
+                // the scan is cheap there. With a piece left, stalemate is too rare to pay a
+                // move scan at every cutoff; the stalemate check below still catches it when
+                // the eval does not cut.
+                let side = board.side_to_move();
+                let pieces = board.piece_bitboard(side, PieceType::Knight)
+                    | board.piece_bitboard(side, PieceType::Bishop)
+                    | board.piece_bitboard(side, PieceType::Rook)
+                    | board.piece_bitboard(side, PieceType::Queen);
+                if pieces.is_empty() {
+                    if self.move_buffers.len() <= ply as usize {
+                        self.move_buffers.resize_with(ply as usize + 1, Vec::new);
+                    }
+                    if !board.has_legal_move(&mut self.move_buffers[ply as usize]) {
+                        return 0; // Stalemate
+                    }
+                }
                 self.tt_store_qs(hash, beta, EntryType::LowerBound, tt_eval);
                 return beta;
             }
@@ -3183,5 +3201,25 @@ mod tests {
         assert!(cut.is_some(), "winning the queen should cut");
         let entry = engine.tt_probe(board.position_hash(), &board).unwrap();
         assert_eq!(entry.static_eval(), Some(raw));
+    }
+
+    #[test]
+    fn quiescence_does_not_stand_pat_in_stalemate() {
+        // White is stalemated (king boxed in, every pawn blocked) on an eval far above beta.
+        let mut board =
+            Board::from_fen("K7/P1k5/2p1p1p1/1pPpP1P1/1P1P2P1/8/8/8 w - - 0 1").unwrap();
+        assert!(board.generate_legal_moves().is_empty() && !board.is_in_check());
+        let mut engine = SearchEngine::new();
+        engine.nnue.reset(&board);
+        engine.time_manager = TimeManager::new(&SearchLimits::infinite());
+        engine.time_manager.start();
+        assert!(
+            engine.static_eval(&board) > 1,
+            "test needs an eval above beta"
+        );
+
+        let score = engine.quiescence(&mut board, 0, 1, 1);
+
+        assert_eq!(score, 0, "stalemate scored {score}");
     }
 }
