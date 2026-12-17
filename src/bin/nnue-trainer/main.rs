@@ -38,6 +38,7 @@
 //! Every run logs the validation loss against the blended target (`val`, the quantity trained
 //! on) and against the game result alone (`val_result`).
 
+mod kernels;
 mod stream;
 
 use lemonate::nnue::data::{ChessBoard, RECORD_SIZE};
@@ -896,17 +897,11 @@ fn forward(p: &[f32], s: &Sample, acc: &mut [f32; 2 * H]) -> f32 {
 /// Fills the two accumulators of `s`: the feature bias plus each active feature's row.
 fn accumulate(p: &[f32], s: &Sample, acc: &mut [f32; 2 * H]) {
     let l = Layout::of(p.len());
+    let k = kernels::Kernels::detect();
+    let (w, bias) = (&p[FW..l.fb], &p[l.fb..l.ow]);
     let (us, them) = acc.split_at_mut(H);
-    us.copy_from_slice(&p[l.fb..l.ow]);
-    them.copy_from_slice(&p[l.fb..l.ow]);
-    for &f in &s.stm[..s.len] {
-        let row = &p[FW + f as usize * H..][..H];
-        us.iter_mut().zip(row).for_each(|(a, w)| *a += w);
-    }
-    for &f in &s.ntm[..s.len] {
-        let row = &p[FW + f as usize * H..][..H];
-        them.iter_mut().zip(row).for_each(|(a, w)| *a += w);
-    }
+    kernels::add_rows(k, w, bias, &s.stm[..s.len], us);
+    kernels::add_rows(k, w, bias, &s.ntm[..s.len], them);
 }
 
 /// The raw output from filled accumulators: the bucket's bias plus the SCReLU products, added
@@ -921,22 +916,18 @@ fn output(p: &[f32], s: &Sample, acc: &[f32; 2 * H]) -> f32 {
     out
 }
 
-/// Samples whose forward passes run together in [`part_gradient`].
-const GROUP: usize = 4;
+/// Samples whose forward passes run together in [`part_gradient`]: one per lane of
+/// [`kernels::screlu_dots`].
+const GROUP: usize = kernels::LANES;
 
-/// [`output`] of `GROUP` samples at once. Each output is the same chain of additions in the same
-/// order as [`output`] (so the same bits); running the chains side by side lets the CPU overlap
-/// their latencies, which a single chain of 2H dependent additions cannot.
+/// [`output`] of `GROUP` samples at once ([`kernels::screlu_dots`]). Each output is the same
+/// chain of additions in the same order as [`output`], so the same bits.
 fn outputs(p: &[f32], s: &[Sample; GROUP], acc: &[[f32; 2 * H]; GROUP]) -> [f32; GROUP] {
     let l = Layout::of(p.len());
     let ow: [&[f32]; GROUP] = std::array::from_fn(|j| &p[l.ow + s[j].bucket * 2 * H..][..2 * H]);
-    let mut out: [f32; GROUP] = std::array::from_fn(|j| p[l.ob + s[j].bucket]);
-    for i in 0..2 * H {
-        for j in 0..GROUP {
-            out[j] += screlu(acc[j][i]) * ow[j][i];
-        }
-    }
-    out
+    let bias: [f32; GROUP] = std::array::from_fn(|j| p[l.ob + s[j].bucket]);
+    let acc: [&[f32]; GROUP] = std::array::from_fn(|j| &acc[j][..]);
+    kernels::screlu_dots(kernels::Kernels::detect(), acc, ow, bias)
 }
 
 /// The loss `|err|^power` and its derivative with respect to `err`. At `power == 2` these are
@@ -991,14 +982,10 @@ fn backward_from(
     for (gb, (a, b)) in g[l.fb..l.ow].iter_mut().zip(d_us.iter().zip(d_them)) {
         *gb += a + b;
     }
-    for &f in &s.stm[..s.len] {
-        let row = &mut g[FW + f as usize * H..][..H];
-        row.iter_mut().zip(d_us).for_each(|(gw, d)| *gw += d);
-    }
-    for &f in &s.ntm[..s.len] {
-        let row = &mut g[FW + f as usize * H..][..H];
-        row.iter_mut().zip(d_them).for_each(|(gw, d)| *gw += d);
-    }
+    let k = kernels::Kernels::detect();
+    let g_w = &mut g[FW..l.fb];
+    kernels::scatter_rows(k, g_w, &s.stm[..s.len], d_us);
+    kernels::scatter_rows(k, g_w, &s.ntm[..s.len], d_them);
     loss
 }
 
@@ -1136,7 +1123,7 @@ fn batch_gradient(
     batch: Batch,
     wdl: f32,
     power: f32,
-    grads: &mut [Vec<f32>],
+    grads: &mut [Floats],
     losses: &mut [f64],
 ) -> usize {
     let per = batch.len().div_ceil(grads.len());
@@ -1292,7 +1279,7 @@ fn split_off<'a>(s: &mut &'a mut [f32], n: usize) -> &'a mut [f32] {
 /// does not depend on the number of workers.
 fn update(
     pool: &Pool,
-    sum: Option<(&[Vec<f32>], f32)>,
+    sum: Option<(&[Floats], f32)>,
     total: &mut [f32],
     mut step: Option<AdamStep>,
 ) {
@@ -1323,6 +1310,50 @@ fn update(
         start += len;
     }
     pool.run(tasks);
+}
+
+/// 64 floats' worth of bytes: one cache line, the alignment of [`Floats`].
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Line([f32; 16]);
+
+/// A vector of floats that starts on a cache line (a large `Vec<f32>` is only 16-byte aligned),
+/// so the 32-byte loads and stores of the AVX2 kernels never straddle two lines: a row of the
+/// weights or of a gradient is whole cache lines.
+struct Floats {
+    lines: Vec<Line>,
+    len: usize,
+}
+
+impl Floats {
+    fn zeros(len: usize) -> Floats {
+        Floats {
+            lines: vec![Line([0.0; 16]); len.div_ceil(16)],
+            len,
+        }
+    }
+
+    fn from_slice(x: &[f32]) -> Floats {
+        let mut f = Floats::zeros(x.len());
+        f.copy_from_slice(x);
+        f
+    }
+}
+
+impl std::ops::Deref for Floats {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        // SAFETY: a `Line` is 16 floats without padding (`repr(C)`, size 64), so the lines are
+        // `16 * lines.len() >= len` contiguous, initialised floats.
+        unsafe { std::slice::from_raw_parts(self.lines.as_ptr().cast(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for Floats {
+    fn deref_mut(&mut self) -> &mut [f32] {
+        // SAFETY: as in `deref`, borrowed mutably through `self`.
+        unsafe { std::slice::from_raw_parts_mut(self.lines.as_mut_ptr().cast(), self.len) }
+    }
 }
 
 /// A task for [`Pool::run`], borrowing from the caller for `'a`.
@@ -1848,7 +1879,7 @@ fn run_epochs(
     cfg: &Config,
     n_train: usize,
     val: &[ChessBoard],
-    mut p: Vec<f32>,
+    p: Vec<f32>,
     mut on_epoch: impl FnMut(&[f32]),
     mut epoch_batches: impl FnMut(usize, &mut dyn FnMut(Batch)) -> Result<(), String>,
 ) -> Result<Vec<f32>, String> {
@@ -1857,13 +1888,14 @@ fn run_epochs(
     let arch = cfg.arch;
     let params = Layout::new(arch).params;
     assert_eq!(p.len(), params, "weights for another input feature set");
+    let mut p = Floats::from_slice(&p);
     let mut adam = Adam {
         m: vec![0.0; params],
         v: vec![0.0; params],
         t: 0,
     };
     let pool = Pool::new(cfg.threads);
-    let mut grads: Vec<Vec<f32>> = (0..cfg.threads).map(|_| vec![0f32; params]).collect();
+    let mut grads: Vec<Floats> = (0..cfg.threads).map(|_| Floats::zeros(params)).collect();
     let mut losses = vec![0f64; cfg.threads];
     let mut total = vec![0f32; params];
     let mut saved = if cfg.sam_rho > 0.0 {
@@ -1872,7 +1904,7 @@ fn run_epochs(
         Vec::new()
     };
     let mut avg = WeightAvg::new(params);
-    let mut export = p.clone();
+    let mut export = p.to_vec();
 
     // Samples per run, for the smooth schedules (a batch counts as the samples it holds, so the
     // streaming mode's uneven batches still end the run at 0).
@@ -2087,16 +2119,16 @@ mod tests {
     fn parallel_update_matches_the_serial_loops() {
         let n = 1003;
         let mut rng = Rng(5);
-        let grads: Vec<Vec<f32>> = (0..5)
-            .map(|_| (0..n).map(|_| rng.uniform() - 0.5).collect())
+        let grads: Vec<Floats> = (0..5)
+            .map(|_| Floats::from_slice(&(0..n).map(|_| rng.uniform() - 0.5).collect::<Vec<_>>()))
             .collect();
         let p0: Vec<f32> = (0..n).map(|_| 4.0 * rng.uniform() - 2.0).collect();
         let (scale, lr) = (1.0 / 7.0, 0.05);
         // The trainer's serial loops before the pool.
-        let serial_total = |grads: &[Vec<f32>]| {
+        let serial_total = |grads: &[Floats]| {
             let mut total = vec![0f32; n];
             for g in grads {
-                total.iter_mut().zip(g).for_each(|(t, x)| *t += x);
+                total.iter_mut().zip(g.iter()).for_each(|(t, x)| *t += x);
             }
             total.iter_mut().for_each(|t| *t *= scale);
             total
@@ -2143,6 +2175,16 @@ mod tests {
             let mut again = p.clone();
             update(&pool, None, &mut got_total, Some(adam.step(&mut again, lr)));
             assert_ne!(bits(&again), bits(&p), "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn floats_start_on_a_cache_line_and_keep_their_length() {
+        for len in [0, 1, 16, 1003] {
+            let x: Vec<f32> = (0..len).map(|i| i as f32).collect();
+            let f = Floats::from_slice(&x);
+            assert_eq!(f.as_ptr() as usize % 64, 0, "{len}");
+            assert_eq!(&f[..], &x[..]);
         }
     }
 
