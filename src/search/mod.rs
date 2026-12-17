@@ -38,7 +38,7 @@ mod smp;
 mod time_manager;
 mod transposition;
 
-pub use history::{ContinuationHistory, HistoryTable, PieceTo};
+pub use history::{ContinuationHistory, HistoryTable, PawnHistory, PieceTo};
 pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{
     MAX_MOVES, MoveOrderer, ScoredMove, ScoredMoves, is_good_capture, order_captures_into, see,
@@ -277,6 +277,10 @@ pub struct SearchEngine {
     history: HistoryTable,
     /// Continuation history (replies to the moves one and two plies back).
     continuation: ContinuationHistory,
+    /// Pawn history (quiet moves by pawn structure).
+    pawn_history: PawnHistory,
+    /// The pawn-history bucket of the position at each ply of the searched line.
+    pawn_bucket: [u16; PV_SIZE + 2],
     /// The move made at each ply of the searched line, as continuation-history context
     /// (`None` for a null move).
     played: [Option<PieceTo>; PV_SIZE + 2],
@@ -333,6 +337,8 @@ impl SearchEngine {
             killers: KillerMoveTable::new(),
             history: HistoryTable::new(),
             continuation: ContinuationHistory::new(),
+            pawn_history: PawnHistory::new(),
+            pawn_bucket: [0; PV_SIZE + 2],
             played: [None; PV_SIZE + 2],
             correction: CorrectionHistory::new(),
             nnue: NnueStack::new(MAX_DEPTH as usize + 2),
@@ -373,6 +379,7 @@ impl SearchEngine {
         self.killers.clear();
         self.history.clear();
         self.continuation.clear();
+        self.pawn_history.clear();
         self.correction.clear();
         self.stats.reset();
         self.pv_len = [0; PV_SIZE];
@@ -958,6 +965,7 @@ impl SearchEngine {
 
         let hash = board.position_hash();
         let is_pv = beta - alpha > 1;
+        self.pawn_bucket[ply as usize] = PawnHistory::bucket(board) as u16;
 
         // Draws by rule. Checked before the TT probe so a stale stored score cannot
         // hide them. Never at the root: the engine must still pick a move there.
@@ -1216,8 +1224,12 @@ impl SearchEngine {
                     }
                     let killer_moves = self.killers.get_killers(ply);
                     let context = self.continuation_context(ply);
-                    let rows =
+                    let [one, two] =
                         context.map(|c| c.map_or(&NO_CONTINUATION, |p| self.continuation.row(p)));
+                    let pawn = self
+                        .pawn_history
+                        .row(self.pawn_bucket[ply as usize] as usize);
+                    let rows = [one, two, pawn];
                     orderer = Some(MoveOrderer::new(
                         board,
                         &self.move_buffers[ply as usize],
@@ -1844,13 +1856,17 @@ impl SearchEngine {
     }
 
     /// The quiet move's combined history score, the one the quiet move orderer sorts by:
-    /// the history table plus the continuation history of the moves one and two plies back.
+    /// the history table plus the continuation history of the moves one and two plies back and
+    /// the pawn history of the position's pawn structure.
     fn quiet_history_score(&self, ply: u8, mv: &Move) -> i32 {
         let key = PieceTo::of(mv);
         let mut stat = self.history.get(mv.piece.color, mv);
         for prev in self.continuation_context(ply).into_iter().flatten() {
             stat += self.continuation.row(prev)[key.index()] as i32;
         }
+        stat += self
+            .pawn_history
+            .row(self.pawn_bucket[ply as usize] as usize)[key.index()] as i32;
         stat
     }
 
@@ -1888,6 +1904,10 @@ impl SearchEngine {
         for prev in self.continuation_context(ply).into_iter().flatten() {
             self.continuation.update(prev, mv, quiets_tried, depth);
         }
+
+        // And the pawn history of this pawn structure.
+        let bucket = self.pawn_bucket[ply as usize] as usize;
+        self.pawn_history.update(bucket, mv, quiets_tried, depth);
     }
 
     /// The moves one and two plies before `ply` on the searched line, where there were any.
