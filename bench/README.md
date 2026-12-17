@@ -242,7 +242,11 @@ sequence in `pairs.txt`: one digit per pair in the order the pairs finished (0 =
 and loss or two draws, 3 = win and draw, 4 = two wins), read from the match's `games.pgn` (the Round tag pairs the games).
 It is written only when its digit counts equal the match's pentanomial counts (a resumed match whose `games.pgn` holds
 replayed games, or a batch match, which keeps no PGN, gets none and a message). With it a test can be replayed under other
-bounds or alpha and beta. Unlike
+bounds or alpha and beta. It also records the mean search depth (`"depth"`: `cand`, `base`, `delta` = cand minus
+base and its 95% `delta_err`, over games) from the per-move comments of `games.pgn` (`{+1.27/16 0.444s}` = score/depth time);
+`sprt.py status` shows the same as `depth +0.12 +/- 0.08 (cand 15.42, base 15.30)` while the match plays, reading only the
+games added since the last look (the sums are cached in the match directory's `depth.json`). A deeper candidate at equal
+nodes is a faster search, so the delta helps explain a result; it is not part of the verdict. Unlike
 `gate.sh`, `sprt.py` does not check the diff against the protected paths or run the local test
 stages, so run the tests yourself.
 

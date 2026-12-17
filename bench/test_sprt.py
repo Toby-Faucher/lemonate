@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -874,6 +875,108 @@ class PentaStats(unittest.TestCase):
             self.assertIsNone(sprt.config_result(Path(t) / "nope", META))
 
 
+SAMPLE = Path(__file__).resolve().parent / "fixtures" / "games-sample.pgn"
+
+
+def depth_game(white, black, moves, fen=None, result="1-0"):
+    """A fastchess-shaped game: `moves` is the movetext as fastchess writes it (SAN, then its comment)."""
+    tags = f'[Event "x"]\n[Round "1"]\n[White "{white}"]\n[Black "{black}"]\n[Result "{result}"]\n'
+    return tags + (f'[SetUp "1"]\n[FEN "{fen}"]\n' if fen else "") + f"\n{moves} {result}\n\n"
+
+
+class DepthDelta(unittest.TestCase):
+    """The mean search depth of the candidate ('new') and the base ('old'), from the per-move comments of
+    games.pgn. SAMPLE is 4 pairs (8 games) cut from the real PGN of 0077-fifty-move-scale (fastchess 1.8.3,
+    10+0.1): `{+1.27/16 0.444s}` is score/depth time; it holds mate scores, a draw and a game that starts with
+    black to move. The expected numbers were computed apart from sprt.py (per-game means, 95% normal interval)."""
+
+    def sums(self, pgn):
+        acc = sprt.depth_acc()
+        for g in re.split(r"^(?=\[Event )", pgn, flags=re.M):
+            if g.strip():
+                sprt.depth_add(acc, g)
+        return sprt.depth_result(acc)
+
+    def test_a_real_sample_gives_the_delta_and_its_interval(self):
+        r = self.sums(SAMPLE.read_text())
+        self.assertEqual((r["games"], r["cand"], r["base"]), (8, 14.226, 14.104))
+        self.assertEqual((r["delta"], r["delta_err"]), (0.122, 0.326))
+
+    def test_a_game_gives_each_engines_mean_whichever_colour_it_has(self):
+        moves = "1. e4 {+0.30/10 0.1s} e5 {-0.20/20 0.1s} 2. Nf3 {+0.30/12 0.1s} Nc6 {-0.20/18 0.1s}"
+        self.assertEqual(sprt.game_depths(depth_game("new", "old", moves)), (11, 19))
+        self.assertEqual(sprt.game_depths(depth_game("old", "new", moves)), (19, 11))
+
+    def test_the_fen_decides_who_moves_first(self):
+        fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1"
+        moves = "1... e5 {-0.20/10 0.1s} 2. Nf3 {+0.30/20 0.1s}"
+        self.assertEqual(sprt.game_depths(depth_game("new", "old", moves, fen)), (20, 10))
+
+    def test_mate_scores_and_the_ending_note_still_count_their_depth(self):
+        moves = ("1. e4 {+M5/17 0.1s} e5 {-M4/18 0.1s} 2. Qh5 {+M3/17 0.1s} "
+                 "Ke7 {-M2/20 0.1s, White wins by adjudication}")
+        self.assertEqual(sprt.game_depths(depth_game("new", "old", moves)), (17, 19))
+
+    def test_a_move_without_a_comment_counts_for_nothing(self):
+        moves = "1. e4 e5 {-0.20/10 0.1s} 2. Nf3 {+0.30/20 0.1s} Nc6"
+        self.assertEqual(sprt.game_depths(depth_game("new", "old", moves)), (20, 10))
+
+    def test_games_that_cannot_say_are_left_out(self):
+        self.assertIsNone(sprt.game_depths(depth_game("new", "old", "1. e4 e5")))  # no comments
+        self.assertIsNone(sprt.game_depths(depth_game("new", "old", "1. e4 {+0.3/10 0.1s} e5")))  # one side only
+        self.assertIsNone(sprt.game_depths(depth_game("a", "b", "1. e4 {+0.3/10 0.1s} e5 {-0.2/9 0.1s}")))
+        self.assertIsNone(sprt.depth_result(sprt.depth_acc()))
+        self.assertEqual(self.sums(""), None)
+
+    def test_the_interval_needs_two_games(self):
+        moves = "1. e4 {+0.30/10 0.1s} e5 {-0.20/8 0.1s}"
+        r = self.sums(depth_game("new", "old", moves))
+        self.assertEqual((r["games"], r["delta"], "delta_err" in r), (1, 2.0, False))
+        r = self.sums(depth_game("new", "old", moves) + depth_game("old", "new", moves))
+        self.assertEqual((r["games"], r["delta"], r["delta_err"]), (2, 0.0, 3.92))  # +2 and -2: sd 2.83
+
+    def test_the_cache_reads_only_what_was_added_and_agrees_with_a_full_read(self):
+        text = SAMPLE.read_text()
+        games = [g for g in re.split(r"^(?=\[Event )", text, flags=re.M) if g]
+        cut = len("".join(games[:3])) + 40  # the 4th game is cut mid-line: still being written
+        with tempfile.TemporaryDirectory() as t:
+            meta, pgn = {"dir": t}, Path(t) / "games.pgn"
+            pgn.write_text(text[:cut])
+            self.assertEqual(sprt.match_depth(meta)["games"], 3)
+            saved = json.loads((Path(t) / "depth.json").read_text())
+            self.assertEqual(saved["offset"], len("".join(games[:3]).encode()))
+            with mock.patch.object(sprt, "depth_add", wraps=sprt.depth_add) as add:
+                pgn.write_text(text)
+                full = sprt.match_depth(meta)
+                self.assertEqual(add.call_count, 5)  # games 4-8 only
+            self.assertEqual(full, self.sums(text))
+            self.assertEqual(sprt.match_depth(meta, cache=False), full)
+
+    def test_a_match_started_over_is_not_read_from_the_old_cache(self):
+        games = [g for g in re.split(r"^(?=\[Event )", SAMPLE.read_text(), flags=re.M) if g]
+        with tempfile.TemporaryDirectory() as t:
+            meta, pgn = {"dir": t}, Path(t) / "games.pgn"
+            pgn.write_text("".join(games[:6]))
+            sprt.match_depth(meta)
+            pgn.write_text("".join(games[4:]))  # another file, still longer than the cached offset's prefix
+            self.assertEqual(sprt.match_depth(meta), self.sums("".join(games[4:])))
+            pgn.write_text("".join(games[:1]))  # shorter than the offset
+            self.assertEqual(sprt.match_depth(meta), self.sums("".join(games[:1])))
+
+    def test_no_pgn_is_no_depth(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertIsNone(sprt.match_depth({"dir": t}))
+
+    def test_the_line_shows_it_beside_the_score(self):
+        res = {"name": "m", "state": "RUNNING", "games": 8, "w": 3, "l": 2, "d": 3, "verdict": None,
+               "depth": {"games": 8, "cand": 14.226, "base": 14.104, "delta": 0.122, "delta_err": 0.326}}
+        self.assertIn("  depth +0.12 +/- 0.33 (cand 14.23, base 14.10)", sprt.fmt(res))
+        del res["depth"]["delta_err"]
+        self.assertIn("  depth +0.12 (cand 14.23, base 14.10)", sprt.fmt(res))
+        del res["depth"]
+        self.assertNotIn("depth", sprt.fmt(res))
+
+
 class RecordStopped(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.TemporaryDirectory()
@@ -921,6 +1024,24 @@ class RecordStopped(unittest.TestCase):
             self.record()
         result, _ = self.record(stopped=True)
         self.assertEqual(result["status"], "inconclusive")
+
+    def test_record_keeps_the_depth_delta_and_status_shows_it(self):
+        (self.rdir / "games.pgn").write_text(SAMPLE.read_text())
+        (sprt.WORK / "m.json").write_text(json.dumps(self.meta))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sprt.status(argparse.Namespace(names=["m"]))
+        self.assertIn("depth +0.12 +/- 0.33 (cand 14.23, base 14.10)", out.getvalue())
+        _, s = self.record(stopped=True)
+        self.assertEqual(s["depth"], {"games": 8, "cand": 14.226, "base": 14.104, "delta": 0.122, "delta_err": 0.326})
+
+    def test_record_without_a_pgn_has_no_depth_and_says_so(self):
+        (sprt.WORK / "m.json").write_text(json.dumps(self.meta))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sprt.record(argparse.Namespace(name="m", id="0099-x", reason=None, stopped=True))
+        self.assertIn("no depth in sprt.json", out.getvalue())
+        self.assertNotIn("depth", json.loads((sprt.ROOT / "research/experiments/0099-x/sprt.json").read_text()))
 
 
 class Pace(unittest.TestCase):
