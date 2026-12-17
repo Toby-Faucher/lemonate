@@ -32,11 +32,11 @@ class Parse(unittest.TestCase):
         self.assertNotEqual(a, b)  # two worktrees may both have a match called foo
         self.assertRegex(a, r"^sprt-[0-9a-f]{6}-foo$")
 
-    def test_remote_cmd_has_no_pgn_and_a_threads_placeholder(self):
+    def test_remote_cmd_writes_the_pgn_into_the_job_directory_and_has_a_threads_placeholder(self):
         cmd = batch.remote_cmd("c", "b", "/home/batch/book20k.epd", 3000, 0, 5, 0.05, 0.05, "logistic", "10+0.1")
         self.assertEqual(cmd[0], "fastchess-static")
         self.assertIn("{threads}", cmd)
-        self.assertFalse([a for a in cmd if "pgn" in a])
+        self.assertEqual([a for a in cmd if "pgn" in a], ["-pgnout", "file=games.pgn"])
         self.assertIn("cmd=/home/batch/bin/c", cmd)
         self.assertIn("elo1=5", cmd)
 
@@ -47,6 +47,9 @@ class Sync(unittest.TestCase):
         self.d = Path(self.tmp.name)
         (self.d / "started").write_text("started=100\n")
         self.meta = {"name": "0090-x", "dir": str(self.d), "runner": "batch", "job": "sprt-abc123-0090-x"}
+        p = mock.patch.object(batch, "fetch_pgn")  # no network in these tests
+        self.fetch = p.start()
+        self.addCleanup(p.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -65,6 +68,14 @@ class Sync(unittest.TestCase):
             self.assertEqual(batch.sync(self.meta), "done")
         self.assertEqual((self.d / "finished").read_text().strip(), "finished=1797000000 rc=0")
 
+    def test_done_fetches_the_pgn_and_running_does_not(self):
+        with self.fake(RUNNING):
+            batch.sync(self.meta)
+        self.fetch.assert_not_called()
+        with self.fake(DONE):
+            batch.sync(self.meta)
+        self.fetch.assert_called_once_with(self.meta)
+
     def test_a_missing_unit_is_gone_not_finished(self):
         with self.fake(GONE):
             self.assertEqual(batch.sync(self.meta), "gone")
@@ -78,6 +89,34 @@ class Sync(unittest.TestCase):
     def test_unreachable_host_is_not_running(self):
         with self.fake("", rc=255):
             self.assertEqual(batch.sync(self.meta), "unreachable")
+
+
+class FetchPgn(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.meta = {"dir": str(self.d), "job": "sprt-abc123-0090-x"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_copies_the_games_once_with_scp(self):
+        def scp(*args, **kw):
+            Path(args[-1]).write_text("[Event \"x\"]\n")
+            return mock.Mock(returncode=0)
+        with mock.patch.object(batch, "run", side_effect=scp) as run:
+            batch.fetch_pgn(self.meta)
+            batch.fetch_pgn(self.meta)  # the second call finds the file and does nothing
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0], "scp")
+        self.assertIn("jobs/sprt-abc123-0090-x/games.pgn", run.call_args.args[-2])
+        self.assertEqual((self.d / "games.pgn").read_text(), "[Event \"x\"]\n")
+        self.assertFalse((self.d / "games.pgn.tmp").exists())
+
+    def test_a_job_without_games_leaves_nothing_behind(self):
+        with mock.patch.object(batch, "run", return_value=mock.Mock(returncode=1)):
+            batch.fetch_pgn(self.meta)
+        self.assertEqual(sorted(p.name for p in self.d.iterdir()), [])
 
 
 class StatusHook(unittest.TestCase):
