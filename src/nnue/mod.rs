@@ -580,6 +580,12 @@ impl Network {
     /// Output in centipawns for the side whose accumulator is `us`, from output layer `bucket`.
     pub fn output(&self, us: &[i16; HIDDEN], them: &[i16; HIDDEN], bucket: usize) -> i32 {
         let (a, b) = simd::screlu_pair(self.simd, us, them, &self.output_weights[bucket]);
+        self.scale_output(a, b, bucket)
+    }
+
+    /// Centipawns from the two halves of the output layer (see [`simd::screlu_pair`]).
+    #[inline(always)]
+    fn scale_output(&self, a: i32, b: i32, bucket: usize) -> i32 {
         // Each half fits i32 (the loader's row bound), their sum and the scaling may not: i64.
         let sum = i64::from(a) + i64::from(b);
         let cp = (sum / i64::from(QA) + i64::from(self.output_bias[bucket])) * i64::from(SCALE)
@@ -815,6 +821,16 @@ impl NnueStack {
 
     /// Evaluation of the current position (which must be `board`) for the side to move.
     pub fn evaluate(&mut self, board: &Board) -> i32 {
+        let (stm, bucket) = (board.side_to_move(), board_bucket(board));
+        let fused = self.update_and_evaluate(stm, bucket);
+        if let Some(eval) = fused {
+            debug_assert_eq!(
+                eval,
+                self.net.evaluate(board),
+                "fused update and evaluation differ from a refresh"
+            );
+            return eval;
+        }
         self.update_to_top(board);
         let acc = &self.entries[self.top].acc;
         debug_assert!(
@@ -824,7 +840,25 @@ impl NnueStack {
             },
             "incremental accumulator differs from a refresh"
         );
-        acc.evaluate(self.net, board.side_to_move(), board_bucket(board))
+        acc.evaluate(self.net, stm, bucket)
+    }
+
+    /// The common case of [`evaluate`](Self::evaluate): both perspectives of the top entry are
+    /// stale, the entry below is fresh and the move changed no king transform. Update both from
+    /// the entry below and run the output layer on the registers as they are written
+    /// ([`simd::apply_screlu`]). `None` (nothing changed) in every other case.
+    #[inline]
+    fn update_and_evaluate(&mut self, stm: Color, bucket: usize) -> Option<i32> {
+        let top = self.top;
+        if top == 0 {
+            return None;
+        }
+        let (below, above) = self.entries.split_at_mut(top);
+        let (prev, e) = (&below[top - 1], &mut above[0]);
+        if e.fresh != [false; 2] || e.king_moved != [false; 2] || prev.fresh != [true; 2] {
+            return None;
+        }
+        update(self.net, &prev.acc, e, [true; 2], Some((stm, bucket)))
     }
 
     /// Bring both perspectives of the top entry up to date.
@@ -854,7 +888,7 @@ impl NnueStack {
         for j in lowest + 1..=top {
             let which = [0, 1].map(|p| !rebuild[p] && from[p] < j);
             let (below, above) = self.entries.split_at_mut(j);
-            update(self.net, &below[j - 1].acc, &mut above[0], which);
+            update(self.net, &below[j - 1].acc, &mut above[0], which, None);
         }
         for (p, _) in rebuild.iter().enumerate().filter(|(_, r)| **r) {
             self.rebuild(board, p);
@@ -922,9 +956,17 @@ fn first<const N: usize>(r: [&Row; 2]) -> [&Row; N] {
     std::array::from_fn(|i| r[i])
 }
 
-/// Fill the perspectives `which` of `e.acc` from `prev` and the move `e.mv`.
+/// Fill the perspectives `which` of `e.acc` from `prev` and the move `e.mv`. With `out` (the
+/// side to move and the output bucket) and both perspectives, also return the evaluation,
+/// computed while the accumulators are written (see [`simd::apply_screlu`]).
 #[inline]
-fn update(net: &Network, prev: &Accumulator, e: &mut Entry, which: [bool; 2]) {
+fn update(
+    net: &Network,
+    prev: &Accumulator,
+    e: &mut Entry,
+    which: [bool; 2],
+    out: Option<(Color, usize)>,
+) -> Option<i32> {
     let mv = e.mv;
     let us = mv.piece.color;
     let moved_to = match mv.move_type {
@@ -971,6 +1013,7 @@ fn update(net: &Network, prev: &Accumulator, e: &mut Entry, which: [bool; 2]) {
     let [d0, d1] = &mut e.acc.v;
     let [p0, p1] = &prev.v;
     let simd = net.simd;
+    let mut eval = None;
     // One kernel call per perspective set and move shape, so the row counts are constants.
     macro_rules! go {
         ($na:literal, $ns:literal) => {{
@@ -979,7 +1022,17 @@ fn update(net: &Network, prev: &Accumulator, e: &mut Entry, which: [bool; 2]) {
             match which {
                 [true, true] => {
                     let ((a0, s0), (a1, s1)) = (rows(0), rows(1));
-                    simd::apply(simd, [d0, d1], [p0, p1], [a(a0), a(a1)], [s(s0), s(s1)])
+                    let (dst, src) = ([d0, d1], [p0, p1]);
+                    let (adds, subs) = ([a(a0), a(a1)], [s(s0), s(s1)]);
+                    match out {
+                        Some((stm, bucket)) => {
+                            let w = &net.output_weights[bucket];
+                            let (x, y) =
+                                simd::apply_screlu(simd, dst, src, adds, subs, stm as usize, w);
+                            eval = Some(net.scale_output(x, y, bucket));
+                        }
+                        None => simd::apply(simd, dst, src, adds, subs),
+                    }
                 }
                 [true, false] => {
                     let (a0, s0) = rows(0);
@@ -1002,6 +1055,7 @@ fn update(net: &Network, prev: &Accumulator, e: &mut Entry, which: [bool; 2]) {
     for (f, w) in e.fresh.iter_mut().zip(which) {
         *f |= w;
     }
+    eval
 }
 
 #[cfg(test)]
@@ -1204,6 +1258,67 @@ mod tests {
             let expected = run(Simd::Scalar);
             for &simd in &simds[1..] {
                 assert!(run(simd) == expected, "{simd:?} differs in round {round}");
+            }
+        }
+    }
+
+    /// `apply_screlu` is `apply` on both perspectives followed by `screlu_pair`, bit for bit, for
+    /// every move shape and either side to move: random rows, and every few rounds the extremes
+    /// where the output halves are largest.
+    #[test]
+    fn fused_apply_screlu_matches_apply_then_screlu_pair() {
+        let mut rng = Rng(0xfeed_5eed_0123_4567);
+        let wmax = max_uniform_output_weight();
+        for round in 0..200 {
+            let rows: Vec<Row> = (0..10).map(|_| rng.row()).collect();
+            let r: Vec<&Row> = rows.iter().collect();
+            let mut w: [i16; 2 * HIDDEN] =
+                std::array::from_fn(|_| rng.below(2 * wmax as usize + 1) as i16 - wmax);
+            let mut src = [rows[0], rows[1]];
+            if round % 3 == 0 {
+                w.fill(if round % 2 == 0 { wmax } else { -wmax });
+                src = [[QA as i16; HIDDEN]; 2];
+            }
+            let [s0, s1] = &src;
+            for simd in kernels() {
+                for stm in 0..2 {
+                    macro_rules! check {
+                        ($a:literal, $s:literal, $adds:expr, $subs:expr) => {{
+                            let (mut f0, mut f1) = ([0i16; HIDDEN], [0i16; HIDDEN]);
+                            let got = simd::apply_screlu(
+                                simd,
+                                [&mut f0, &mut f1],
+                                [s0, s1],
+                                $adds,
+                                $subs,
+                                stm,
+                                &w,
+                            );
+                            let (mut d0, mut d1) = ([0i16; HIDDEN], [0i16; HIDDEN]);
+                            simd::apply(simd, [&mut d0, &mut d1], [s0, s1], $adds, $subs);
+                            let want = if stm == 0 {
+                                simd::screlu_pair(simd, &d0, &d1, &w)
+                            } else {
+                                simd::screlu_pair(simd, &d1, &d0, &w)
+                            };
+                            assert_eq!(
+                                (got, f0, f1),
+                                (want, d0, d1),
+                                "{simd:?} stm {stm} shape {}/{} round {round}",
+                                $a,
+                                $s
+                            );
+                        }};
+                    }
+                    check!(1, 1, [[r[2]], [r[3]]], [[r[4]], [r[5]]]);
+                    check!(1, 2, [[r[2]], [r[3]]], [[r[4], r[6]], [r[5], r[7]]]);
+                    check!(
+                        2,
+                        2,
+                        [[r[2], r[8]], [r[3], r[9]]],
+                        [[r[4], r[6]], [r[5], r[7]]]
+                    );
+                }
             }
         }
     }
