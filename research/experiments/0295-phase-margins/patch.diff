@@ -1,0 +1,214 @@
+diff --git a/src/search/eval_scale.rs b/src/search/eval_scale.rs
+index 9ea155a..d7ba651 100644
+--- a/src/search/eval_scale.rs
++++ b/src/search/eval_scale.rs
+@@ -49,6 +49,50 @@ pub(super) fn scale_material(board: &Board, score: i32) -> i32 {
+     scale_score(score, npm, pawns)
+ }
+ 
++/// A margin is in 64ths of itself: 64 leaves it alone.
++pub(super) const MARGIN_ONE: i32 = 64;
++
++/// The game phase (`eval::phase`: knight and bishop 1, rook 2, queen 4, at most 24) at which
++/// the pruning margins are the tuned ones.
++const PHASE_MARGIN_MID: i32 = 16;
++
++/// The phase of the start position, as in `eval::phase`.
++const MAX_GAME_PHASE: i32 = 24;
++
++/// Game phase of `board`, 0 (bare kings and pawns) to 24 (all pieces).
++#[inline]
++fn game_phase(board: &Board) -> i32 {
++    let count = |pt: PieceType| {
++        (board.piece_bitboard(Color::White, pt).count_pieces()
++            + board.piece_bitboard(Color::Black, pt).count_pieces()) as i32
++    };
++    let phase = count(PieceType::Knight)
++        + count(PieceType::Bishop)
++        + 2 * count(PieceType::Rook)
++        + 4 * count(PieceType::Queen);
++    phase.min(MAX_GAME_PHASE)
++}
++
++/// Factor, in 64ths, for the reverse futility and futility margins at `phase`: exactly
++/// `MARGIN_ONE` at `PHASE_MARGIN_MID`, wider in the endgame (the eval is further from the
++/// search score there) and narrower with all the pieces on. Never below half.
++#[inline]
++pub(super) fn margin_factor_at(phase: i32) -> i32 {
++    (MARGIN_ONE + tp!(PHASE_MARGIN_SLOPE) * (PHASE_MARGIN_MID - phase)).max(MARGIN_ONE / 2)
++}
++
++/// `margin_factor_at` for the phase of `board`.
++#[inline]
++pub(super) fn margin_factor(board: &Board) -> i32 {
++    margin_factor_at(game_phase(board))
++}
++
++/// `margin` scaled by `factor` (in 64ths).
++#[inline]
++pub(super) fn scale_margin(margin: i32, factor: i32) -> i32 {
++    margin * factor / MARGIN_ONE
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -133,4 +177,34 @@ mod tests {
+             }
+         }
+     }
++
++    #[test]
++    fn game_phase_counts_pieces_like_the_eval() {
++        assert_eq!(game_phase(&board(START)), 24);
++        assert_eq!(game_phase(&board("8/8/4k3/8/8/4K3/4R3/4r3 w - - 0 1")), 4);
++        assert_eq!(
++            game_phase(&board("4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 w - - 0 1")),
++            0
++        );
++    }
++
++    #[test]
++    fn margins_are_the_tuned_ones_in_the_middlegame() {
++        assert_eq!(margin_factor_at(PHASE_MARGIN_MID), MARGIN_ONE);
++        assert_eq!(scale_margin(149 * 3, MARGIN_ONE), 149 * 3);
++    }
++
++    #[test]
++    fn margins_widen_as_the_pieces_come_off() {
++        let opening = margin_factor(&board(START));
++        let endgame = margin_factor(&board("8/8/4k3/8/8/4K3/4R3/4r3 w - - 0 1"));
++        assert!(
++            opening < MARGIN_ONE && MARGIN_ONE < endgame,
++            "{opening} {endgame}"
++        );
++        assert!(opening >= MARGIN_ONE / 2);
++        for phase in 0..24 {
++            assert!(margin_factor_at(phase) >= margin_factor_at(phase + 1));
++        }
++    }
+ }
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index a344d73..7c5b3df 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1050,6 +1050,15 @@ impl SearchEngine {
+             && self.eval_stack[ply as usize - 2] != NO_EVAL
+             && static_eval > self.eval_stack[ply as usize - 2];
+ 
++        // The pruning margins widen as pieces come off: the eval is further from the search
++        // score in the endgame. 64ths; `MARGIN_ONE` in a PV node or in check, which prune
++        // nothing with them.
++        let margin_factor = if is_pv || in_check {
++            eval_scale::MARGIN_ONE
++        } else {
++            eval_scale::margin_factor(board)
++        };
++
+         // Reverse futility pruning: static eval far above beta at shallow depth.
+         if !is_pv
+             && !in_check
+@@ -1057,12 +1066,15 @@ impl SearchEngine {
+             && beta.abs() < MATE_SCORE - MAX_DEPTH as i32
+             && self.can_null_move(board, ply)
+         {
+-            let margin = tp!(REVERSE_FUTILITY_MARGIN) * depth
+-                - if improving {
+-                    tp!(RFP_IMPROVING_MARGIN)
+-                } else {
+-                    0
+-                };
++            let margin = eval_scale::scale_margin(
++                tp!(REVERSE_FUTILITY_MARGIN) * depth
++                    - if improving {
++                        tp!(RFP_IMPROVING_MARGIN)
++                    } else {
++                        0
++                    },
++                margin_factor,
++            );
+             if static_eval - margin >= beta {
+                 return static_eval - margin;
+             }
+@@ -1303,7 +1315,7 @@ impl SearchEngine {
+                 && move_count > 1
+                 && !is_tactical
+                 && lmr_depth <= tp!(FUTILITY_MAX_DEPTH)
+-                && static_eval + self.futility_margin(lmr_depth) <= alpha;
++                && static_eval + self.futility_margin(lmr_depth, margin_factor) <= alpha;
+             let lmp_prunable = !is_pv
+                 && !in_check
+                 && depth <= tp!(LMP_MAX_DEPTH)
+@@ -1319,7 +1331,8 @@ impl SearchEngine {
+                 // fail-soft score keeps ignoring it, so the parent sees what it saw before.
+                 // The bound is <= alpha, so the node still fails low. LMP and SEE pruning
+                 // assume no score bound, so they fold nothing.
+-                pruned_bound = pruned_bound.max(static_eval + self.futility_margin(lmr_depth));
++                pruned_bound =
++                    pruned_bound.max(static_eval + self.futility_margin(lmr_depth, margin_factor));
+                 continue;
+             }
+ 
+@@ -1854,12 +1867,13 @@ impl SearchEngine {
+         stat
+     }
+ 
+-    /// Futility pruning margin.
++    /// Futility pruning margin, widened or narrowed by `margin_factor` (64ths, see
++    /// `eval_scale::margin_factor`).
+     ///
+     /// If the static eval plus a margin can't beat alpha,
+     /// we can skip searching this move.
+-    fn futility_margin(&self, depth: i32) -> i32 {
+-        tp!(FUTILITY_MARGIN_BASE) * depth
++    fn futility_margin(&self, depth: i32, margin_factor: i32) -> i32 {
++        eval_scale::scale_margin(tp!(FUTILITY_MARGIN_BASE) * depth, margin_factor)
+     }
+ 
+     /// Check if a move is tactical (capture, promotion, check).
+@@ -2501,7 +2515,7 @@ mod tests {
+     /// reverse futility needs the eval above beta), the first move is searched and every later
+     /// move, all quiet, is futility-pruned. The first move's reply node fails high by reverse
+     /// futility and returns its fail-soft score, about the eval plus that margin: well below
+-    /// `static_eval + futility_margin(2)`, the most the pruning vouches each pruned move scores
++    /// `static_eval + futility_margin(2, ..)`, the most the pruning vouches each pruned move scores
+     /// (the second move is not reduced). Returns the engine after the search, the node's
+     /// returned score, that pruning bound and the null window's alpha.
+     fn search_futility_pruned_node() -> (SearchEngine, Board, i32, i32, i32) {
+@@ -2512,7 +2526,7 @@ mod tests {
+         engine.nnue.reset(&board);
+         let raw = engine.static_eval(&board);
+         let eval = engine.corrected_eval(&board, raw);
+-        let bound = eval + engine.futility_margin(2);
++        let bound = eval + engine.futility_margin(2, eval_scale::margin_factor(&board));
+         let alpha = bound + 50;
+ 
+         let mut b = board.clone();
+@@ -2553,7 +2567,11 @@ mod tests {
+         fresh.nnue.reset(&child);
+         let child_raw = fresh.static_eval(&child);
+         let child_eval = fresh.corrected_eval(&child, child_raw);
+-        let expected = -(child_eval - tp!(REVERSE_FUTILITY_MARGIN));
++        let expected = -(child_eval
++            - eval_scale::scale_margin(
++                tp!(REVERSE_FUTILITY_MARGIN),
++                eval_scale::margin_factor(&child),
++            ));
+ 
+         assert_eq!(
+             score, expected,
+diff --git a/src/search/params.rs b/src/search/params.rs
+index 218b00f..d63ee21 100644
+--- a/src/search/params.rs
++++ b/src/search/params.rs
+@@ -82,6 +82,10 @@ tunables! {
+     REVERSE_FUTILITY_MAX_DEPTH = 6, 3, 10, 0.5;
+     /// Futility: margin per ply of depth.
+     FUTILITY_MARGIN_BASE = 149, 50, 300, 10.0;
++    /// Reverse futility and futility: the margin grows by this many 64ths of itself for every
++    /// unit of game phase (0..=24, 24 = all pieces) below the middlegame (`PHASE_MARGIN_MID`),
++    /// and shrinks the same way above it. 0 turns the scaling off.
++    PHASE_MARGIN_SLOPE = 3, 0, 8, 0.5;
+     /// Futility: deepest node where quiet moves are pruned.
+     FUTILITY_MAX_DEPTH = 3, 1, 6, 0.5;
+     /// Late move pruning: quiet moves tried before the rest are skipped is `LMP_BASE + depth^2`.

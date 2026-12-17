@@ -1,0 +1,10 @@
+{
+ "status": "inconclusive",
+ "reason": "not tested: effect below resolution (bench 842868 vs 843520 nodes, -0.08%; a [0, 5] gain test at beta 0.2 needs ~7400 games at +5 Elo)",
+ "sprt": {
+  "games": 0,
+  "elo": 0,
+  "elo_err": 0,
+  "verdict": "not tested"
+ }
+}

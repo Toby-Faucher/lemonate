@@ -15,6 +15,7 @@ CCRL or FIDE; one 400-game gauntlet is good to about ±45, so only differences a
 | 2026-12-15 | 0ae0124 (net 10e) | **2593 ± 42** | 2100 87-6-7, 2400 47-30-23, 2700 24-42-34, 2850 24-57-19 | net 10e: 512-wide first layer (+10.4 in self-play) |
 | 2026-12-15 | 589763a (net 11a2) | **2606 ± 41** | 2100 91-4-5, 2400 44-29-27, 2700 20-49-31, 2850 28-45-27 | net 11a2: net 10e's architecture trained on 191M positions, 70M of them from the v2 datagen (+57.7 in self-play) |
 | 2026-12-15 | e511b62 (net 11b) | **2610 ± 41** | 2100 87-6-7, 2400 49-24-27, 2700 29-46-25, 2850 20-50-30 | net 11b: all banked data, older 121M + v2 178M positions (+30.1 in self-play) |
+| 2026-12-17 | 82383cc (net 13) | **2703 ± 42** | 2100 93-3-4, 2400 58-22-20, 2700 37-39-24, 2850 35-34-31 | net 13: 79.9M Stockfish-relabelled positions (net 12: +25.0 in self-play, net 13 +16.3 over it), pawn history (#289 +10.2), capture margin (#209 +8.4), faster NNUE output layer (#301), the F27 + F3 correctness fixes (#305) |
 
 2026-12-10: no game lost on time (360 adjudicated, 40 played out). +45 over the net 7 row and +54
 over the net 5 row, inside one error bar of each; the 2400 anchor moved most (24 to 34 wins). As
@@ -51,3 +52,9 @@ about ±59), on the same four anchors and 400 games. The self-play SPRTs of the 
 the gauntlet cannot resolve steps of this size, so a dedicated external A/B was run (experiment 0142, 1000 games each
 against the 2700 anchor): net 11b is +43.2 ± 26.0 over net 10e against Stockfish. The same differences measured with
 STS (full suite, 100,000 nodes): 74.3%, 74.8%, 75.7%.
+
+2026-12-17 (morning): main 82383cc (net 13) **2703 ± 42**, +93 over net 11b's 2610 (the error of the difference is about ±59,
+so the size is uncertain; it is the first rating above the 2700 anchor's own level). The self-play steps since net 11b add up
+to more than that (net 11c +29.0, net 11d +13.9, net 12 +25.0, net 13 +16.3, plus the search changes), as in the earlier
+gauntlets: self-play gains transfer to Stockfish only in part, though the external A/Bs of net 12 (+30.4 ± 17.9) and net 13
+(+15.1 ± 17.9) each showed most of their self-play step. 2100 anchor: 93-3-4 (it no longer informs); 2850: 35-34-31, level.
