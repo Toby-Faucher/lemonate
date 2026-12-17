@@ -88,6 +88,14 @@ pub const MAX_DOUBLE_EXTS: u8 = 6;
 /// Late move reductions: the first this many moves are never reduced.
 pub const LMR_FULL_DEPTH_MOVES: usize = 3;
 
+/// Late move reductions: a move is reduced `CUTOFF_LMR_EXTRA` more when the node's children
+/// have already cut off more than this many times (Stockfish `cutoffCnt`).
+const CUTOFF_LMR_THRESHOLD: u8 = 2;
+
+/// Late move reductions: extra plies once the children's beta cutoffs pass
+/// `CUTOFF_LMR_THRESHOLD`.
+const CUTOFF_LMR_EXTRA: i32 = 1;
+
 /// Precomputed LMR table indexed by [depth][move_count], from `params::lmr_cell`;
 /// see the `lmr_table_matches_formula` test.
 #[cfg(not(feature = "tune"))]
@@ -320,6 +328,10 @@ pub struct SearchEngine {
     /// the first move tried at their node (see `next_discrepancies`). Slot `p` is the count for
     /// the line through the move being searched at ply `p`; the child at `p + 1` reads it.
     discrepancies: [u8; PV_SIZE + 2],
+    /// Beta cutoffs counted at each ply (Stockfish `cutoffCnt`): a node that cuts off adds to
+    /// its own slot, and a node resets the slot two plies below it on entry. The parent reads
+    /// slot `ply + 1` for how often its children have been cutting off.
+    cutoff_cnt: [u8; PV_SIZE + 2],
     /// MultiPV lines of the last finished iteration.
     prev_lines: Vec<PvLine>,
 }
@@ -351,6 +363,7 @@ impl SearchEngine {
             multipv: 1,
             double_exts: [0; PV_SIZE + 2],
             discrepancies: [0; PV_SIZE + 2],
+            cutoff_cnt: [0; PV_SIZE + 2],
             prev_lines: Vec::new(),
         }
     }
@@ -959,6 +972,13 @@ impl SearchEngine {
         let hash = board.position_hash();
         let is_pv = beta - alpha > 1;
 
+        // The grandchildren start counting cutoffs afresh; at the root the slots read by
+        // this node and its children are cleared too.
+        if ply == 0 {
+            self.cutoff_cnt[..2].fill(0);
+        }
+        self.cutoff_cnt[ply as usize + 2] = 0;
+
         // Draws by rule. Checked before the TT probe so a stale stored score cannot
         // hide them. Never at the root: the engine must still pick a move there.
         if ply > 0 {
@@ -1291,9 +1311,18 @@ impl SearchEngine {
             // worse bet than the table assumes: reduce it a little more.
             let strayed = !is_pv && discrepancies >= tp!(DISC_LMR_THRESHOLD) as u8;
             let lmr_reduction = if lmr_applies {
-                self.late_move_reduction(depth, move_count, &mv, ply)
+                let base = self.late_move_reduction(depth, move_count, &mv, ply)
                     + i32::from(!improving)
-                    + if strayed { tp!(DISC_LMR_EXTRA) } else { 0 }
+                    + if strayed { tp!(DISC_LMR_EXTRA) } else { 0 };
+                // The extra ply never takes the child below depth 1: a child at depth 0 goes
+                // straight to quiescence, which sees no draw by repetition, so a reduced
+                // drawing move would look as bad as the position around it.
+                let extra = if self.cutoff_cnt[ply as usize + 1] > CUTOFF_LMR_THRESHOLD {
+                    CUTOFF_LMR_EXTRA.min((depth - 2 - base).max(0))
+                } else {
+                    0
+                };
+                base + extra
             } else {
                 0
             };
@@ -1431,6 +1460,12 @@ impl SearchEngine {
                     // Beta cutoff.
                     if score >= beta {
                         self.stats.beta_cutoffs += 1;
+
+                        // Count the cutoff for the parent's reductions: more when there was no
+                        // hash move (the cutoff was a surprise), less after a double extension.
+                        let cut = 1 + u8::from(hash_move.is_none()) - u8::from(ext >= 2);
+                        let slot = &mut self.cutoff_cnt[ply as usize];
+                        *slot = slot.saturating_add(cut);
 
                         // Update heuristics for quiet moves.
                         if !is_capture {
@@ -2319,6 +2354,29 @@ mod tests {
         engine.search(&Board::starting_position(), SearchLimits::depth(4));
         assert_eq!(engine.discrepancies[0], 1);
         assert!(engine.discrepancies[1] <= 2);
+    }
+
+    #[test]
+    fn cutoff_counts_are_taken_during_a_search_and_never_carried_over() {
+        let board = Board::starting_position();
+        let mut fresh = SearchEngine::new();
+        let nodes = fresh
+            .search(&board, SearchLimits::depth(6))
+            .stats
+            .total_nodes();
+        assert!(
+            fresh.cutoff_cnt.iter().any(|&c| c > 0),
+            "no beta cutoff was counted"
+        );
+        // Counts left over from an earlier search (or any value at all) must not change the
+        // tree: every slot a node reads was cleared by the node two plies above it.
+        let mut stale = SearchEngine::new();
+        stale.cutoff_cnt.fill(u8::MAX);
+        let again = stale
+            .search(&board, SearchLimits::depth(6))
+            .stats
+            .total_nodes();
+        assert_eq!(again, nodes);
     }
 
     #[test]
