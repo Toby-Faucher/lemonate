@@ -39,7 +39,7 @@ Python >= 3.11 (`tomllib`), `jq`, `git`, `bash` and `ssh`.
 
 | status | meaning |
 |---|---|
-| `accepted` | Preflight, build, test, perft all passed AND SPRT accepted H1: a gain of at least `elo1` Elo. Merge is up to you. |
+| `accepted` | Preflight, build, test, perft all passed AND SPRT accepted H1: a gain of at least `elo1` Elo (`[sprt]` in `config.toml`: [0, 10], alpha 0.05, beta 0.2; a non-regression guard is `[sprt.guard]`). Merge is up to you. |
 | `rejected` | Build, test, or perft failed, OR SPRT accepted H0. |
 | `inconclusive` | Hit the game cap with no verdict. Never treated as accepted. |
 | `broken` | Protected paths touched, or an infrastructure failure (see `reason`). |

@@ -11,10 +11,16 @@ Two machines can run matches, one match at a time each:
   [match] game_cap. Engines are built in the pinned Rust container and copied over.
 
 Time control, book and default bounds come from research/config.toml, so results are comparable
-with the research gate and the catalog.
+with the research gate and the catalog. A gain SPRT (elo0 >= 0) defaults to [0, 10] with beta 0.2; a
+non-regression guard (elo0 < 0, `--guard` = [-3, 1]) keeps beta 0.05. `start` prints the test's power card
+(expected games and chance of H1 at a few true Elos) and warns when the game cap cannot reach elo1.
+`record` also writes pairs.txt (one digit per pair, in play order) when the match's games.pgn is there.
 
-    sprt.py start NAME BASE CAND [--elo0 0] [--elo1 5] [--tc 10+0.1] [--games N] [--max-games N]
-                                 [--runner bawn|chess-test|auto]     build, (ship,) queue
+    sprt.py start NAME BASE CAND [--elo0 0] [--elo1 10] [--guard] [--alpha A] [--beta B] [--tc 10+0.1]
+                                 [--games N] [--max-games N] [--runner bawn|chess-test|auto]
+                                                                      build, (ship,) queue, print the power card
+    sprt.py power [--elo0 0] [--elo1 10] [--guard] [--alpha A] [--beta B] [--games N]
+                                                                      the power card of a test, nothing queued
     sprt.py status [NAME...]                                          score / LLR / verdict
     sprt.py wait NAME                                                 block until finished (also across a pause)
     sprt.py pause NAME                                                stop a bawn match and free the lock, keeping its games
@@ -217,24 +223,27 @@ def ship(binary):
     return remote
 
 
-def cutechess_cmd(cand_path, base_path, book, pgn, concurrency, rounds, elo0, elo1, tc=None):
+def cutechess_cmd(cand_path, base_path, book, pgn, concurrency, rounds, elo0, elo1, tc=None, alpha=None, beta=None):
     m, s = RESEARCH["match"], RESEARCH["sprt"]
+    alpha, beta = alpha or s["alpha"], beta or s["beta"]
     return (
         f"cutechess-cli "
         f"-engine name=new cmd={cand_path} proto=uci -engine name=old cmd={base_path} proto=uci "
         f"-each tc={tc or m['tc']} -games 2 -repeat -rounds {rounds} -concurrency {concurrency} "
         f"-openings file={book} format=epd order=random "
         f"-resign movecount=3 score=400 -draw movenumber=40 movecount=8 score=10 "
-        f"-sprt elo0={elo0} elo1={elo1} alpha={s['alpha']} beta={s['beta']} -pgnout {pgn}"
+        f"-sprt elo0={elo0} elo1={elo1} alpha={alpha} beta={beta} -pgnout {pgn}"
     )
 
 
-def fastchess_cmd(fastchess, cand_path, base_path, book, pgn, rounds, elo0, elo1, tc=None, threads=1):
+def fastchess_cmd(fastchess, cand_path, base_path, book, pgn, rounds, elo0, elo1, tc=None, threads=1,
+                  alpha=None, beta=None):
     """The bawn match: same openings, adjudication and bounds as the cutechess one. Games are played in
     pairs on one opening with colours swapped (-games 2 -repeat), so fastchess scores pairs (pentanomial).
     With threads > 1 both engines get `Threads` and fewer games run at once, so the match still uses
     the same cores (16 threads: 4 games at Threads=4)."""
     m, s = RESEARCH["match"], RESEARCH["sprt"]
+    alpha, beta = alpha or s["alpha"], beta or s["beta"]
     each = ["-each", "proto=uci", f"tc={tc or m['tc']}"]
     if threads > 1:
         each.append(f"option.Threads={threads}")
@@ -245,7 +254,7 @@ def fastchess_cmd(fastchess, cand_path, base_path, book, pgn, rounds, elo0, elo1
         "-games", "2", "-repeat", "-rounds", str(rounds), "-concurrency", str(max(1, FC["concurrency"] // threads)),
         "-openings", f"file={book}", "format=epd", "order=random",
         "-resign", "movecount=3", "score=400", "-draw", "movenumber=40", "movecount=8", "score=10",
-        "-sprt", f"elo0={elo0}", f"elo1={elo1}", f"alpha={s['alpha']}", f"beta={s['beta']}", f"model={FC['model']}",
+        "-sprt", f"elo0={elo0}", f"elo1={elo1}", f"alpha={alpha}", f"beta={beta}", f"model={FC['model']}",
         "-report", "penta=true", "-ratinginterval", "10", "-pgnout", f"file={pgn}",
     ]
 
@@ -328,11 +337,11 @@ def launch_local(rdir, cmd, fresh=True):
                      start_new_session=True)
 
 
-def start_local(name, b_bin, c_bin, elo0, elo1, rounds, tc, threads=1):
+def start_local(name, b_bin, c_bin, elo0, elo1, rounds, tc, threads=1, alpha=None, beta=None):
     fastchess, book = ensure_fastchess(), ensure_book()
     rdir = WORK / name
     cmd = fastchess_cmd(str(fastchess), str(c_bin), str(b_bin), str(book), str(rdir / "games.pgn"),
-                        rounds, elo0, elo1, tc, threads)
+                        rounds, elo0, elo1, tc, threads, alpha, beta)
     launch_local(rdir, cmd)
     return {"dir": str(rdir), "fastchess": str(fastchess), "cmd": cmd}
 
@@ -340,7 +349,6 @@ def start_local(name, b_bin, c_bin, elo0, elo1, rounds, tc, threads=1):
 def start_batch(name, meta, base, cand, elo0, elo1, rounds, tc):
     """Play on the lab's batch host (bench/batch.py): static builds, pushed, started at once. The local match
     directory mirrors the remote job (`batch.sync`), so status, wait, queue and record work as for bawn."""
-    s = RESEARCH["sprt"]
     b_bin = batch.build_static(base, rust_env, checkout, WORK, RUSTFLAGS)
     c_bin = batch.build_static(cand, rust_env, checkout, WORK, RUSTFLAGS)
     fastchess = batch.ensure_static_fastchess(BENCH, RUNNER)
@@ -348,7 +356,7 @@ def start_batch(name, meta, base, cand, elo0, elo1, rounds, tc):
     b_name = batch.push(b_bin, batch.content_name(b_bin, f"lemonate-{base[:12]}", "-musl"))
     c_name = batch.push(c_bin, batch.content_name(c_bin, f"lemonate-{cand[:12]}", "-musl"))
     book = batch.push_book(ensure_book(), RUNNER)
-    cmd = batch.remote_cmd(c_name, b_name, book, rounds, elo0, elo1, s["alpha"], s["beta"], FC["model"], tc)
+    cmd = batch.remote_cmd(c_name, b_name, book, rounds, elo0, elo1, meta["alpha"], meta["beta"], FC["model"], tc)
     rdir = WORK / name
     shutil.rmtree(rdir, ignore_errors=True)
     rdir.mkdir(parents=True)
@@ -360,6 +368,84 @@ def start_batch(name, meta, base, cand, elo0, elo1, rounds, tc):
     batch.start_job(job, cmd)
     (rdir / "started").write_text(f"started={int(time.time())}\n")
     return info
+
+
+def sprt_settings(elo0=None, elo1=None, alpha=None, beta=None, guard=False):
+    """(elo0, elo1, alpha, beta) of a new match. Bounds default to [sprt] (a gain test) and beta with them;
+    elo0 < 0 makes it a non-regression guard, which takes [sprt.guard]'s elo1 and beta (--guard: its bounds
+    too). --alpha and --beta always win."""
+    s = RESEARCH["sprt"]
+    g = s["guard"]
+    if guard:
+        if elo0 is not None or elo1 is not None:
+            sys.exit("--guard sets the bounds: drop --elo0 and --elo1")
+        elo0, elo1 = g["elo0"], g["elo1"]
+    elo0 = s["elo0"] if elo0 is None else elo0
+    base = g if elo0 < 0 else s
+    elo1 = base["elo1"] if elo1 is None else elo1
+    alpha = s["alpha"] if alpha is None else alpha
+    beta = base["beta"] if beta is None else beta
+    if not elo0 < elo1:
+        sys.exit(f"elo0 ({elo0}) must be below elo1 ({elo1})")
+    if not (0 < alpha < 1 and 0 < beta < 1 and alpha + beta < 1):
+        sys.exit(f"alpha ({alpha}) and beta ({beta}) must be in (0, 1) and sum to less than 1")
+    return elo0, elo1, alpha, beta
+
+
+def elo_score(elo):
+    return 1 / (1 + 10 ** (-elo / 400))
+
+
+def exit_up(k, lo, hi):
+    """P(a Brownian motion with k = 2 drift / variance > 0, started at 0, leaves (lo, hi) at hi)."""
+    return (1 - math.exp(k * lo)) / (1 - math.exp(-k * (hi - lo)))
+
+
+def power_row(elo, elo0, elo1, alpha, beta, pair_var):
+    """(P(H1), expected games) of an SPRT [elo0, elo1] when the true Elo is `elo`. The LLR of a pair of games
+    is a random walk with mean d (x - m) / v and variance d^2 / v (x: the pair's score, v: its variance,
+    d = s1 - s0, m = (s0 + s1) / 2); the bounds' exit probability and mean exit time are those of the
+    Brownian motion with that drift, which is close for the dozens of pairs a test takes."""
+    s0, s1 = elo_score(elo0), elo_score(elo1)
+    d = s1 - s0
+    mu = d * (elo_score(elo) - (s0 + s1) / 2) / pair_var
+    var = d * d / pair_var
+    lo, hi = exact_bounds(alpha, beta)
+    if abs(mu) < 1e-9:
+        return -lo / (hi - lo), -lo * hi / var * 2
+    k = 2 * mu / var
+    p = exit_up(k, lo, hi) if k > 0 else 1 - exit_up(-k, -hi, -lo)
+    return p, 2 * (hi * p + lo * (1 - p)) / mu
+
+
+def power_card(elo0, elo1, alpha, beta, cap, pair_var=None):
+    """(text, warning) for an SPRT: its bounds and, at the true Elos elo0, the middle, elo1 and elo1 + (elo1 - elo0),
+    the chance of H1 and the expected games. `warning` is None unless the expected games at elo1 exceed the
+    cap: then a test of a real elo1 gain usually ends at the cap with no verdict."""
+    pair_var = pair_var or FC["pair_var"]
+    lo, hi = exact_bounds(alpha, beta)
+    lines = [f"power card: SPRT [{elo0:g}, {elo1:g}] alpha {alpha:g} beta {beta:g}, LLR bounds {lo:.2f} .. {hi:.2f}, "
+             f"cap {cap} games (pair score variance {pair_var:g})",
+             "  true Elo   P(H1)   expected games"]
+    rows = {}
+    for e in (elo0, (elo0 + elo1) / 2, elo1, elo1 + (elo1 - elo0)):
+        p, n = power_row(e, elo0, elo1, alpha, beta, pair_var)
+        rows[e] = n
+        lines.append(f"  {e:>+8.1f}  {p:>6.1%}   {n:>8.0f}" + ("   (over the cap)" if n > cap else ""))
+    warning = None
+    if rows[elo1] > cap:
+        warning = (f"the cap of {cap} games is below the {rows[elo1]:.0f} games a test of a true +{elo1:g} Elo gain "
+                   f"needs on average: it will often end at the cap with no verdict. Raise --games, widen the bounds "
+                   f"or raise beta")
+    return "\n".join(lines), warning
+
+
+def power(args):
+    elo0, elo1, alpha, beta = sprt_settings(args.elo0, args.elo1, args.alpha, args.beta, args.guard)
+    text, warning = power_card(elo0, elo1, alpha, beta, (args.games or FC["game_cap"]) // 2 * 2)
+    print(text)
+    if warning:
+        print(f"warning: {warning}", file=sys.stderr)
 
 
 def start(args):
@@ -374,8 +460,7 @@ def start(args):
     runner = pick_runner(args.runner)
     print(f"building base {base[:12]} and candidate {cand[:12]} ... (runner: {runner})", flush=True)
     m, s = RESEARCH["match"], RESEARCH["sprt"]
-    elo0 = args.elo0 if args.elo0 is not None else s["elo0"]
-    elo1 = args.elo1 if args.elo1 is not None else s["elo1"]
+    elo0, elo1, alpha, beta = sprt_settings(args.elo0, args.elo1, args.alpha, args.beta, args.guard)
     cap = (args.games or (FC["game_cap"] if runner in ("bawn", "batch") else m["game_cap"])) // 2 * 2
     # A budget is not the SPRT's cap: a match that reaches it reads "stopped at budget" and can be resumed
     # with a larger one. Pairs only, so it is even.
@@ -398,10 +483,10 @@ def start(args):
     # change what its LLR bounds mean.
     meta = {"name": args.name, "base": base, "cand": cand, "elo0": elo0, "elo1": elo1, "rounds": rounds,
             "game_cap": cap, "budget": budget, "tc": tc, "runner": runner, "threads": threads,
-            "alpha": s["alpha"], "beta": s["beta"]}
+            "alpha": alpha, "beta": beta}
     if runner == "bawn":
         b_bin, c_bin = build_native(base), build_native(cand)
-        meta.update(start_local(args.name, b_bin, c_bin, elo0, elo1, rounds, tc, threads), tool="fastchess",
+        meta.update(start_local(args.name, b_bin, c_bin, elo0, elo1, rounds, tc, threads, alpha, beta), tool="fastchess",
                     model=FC["model"], queued=int(time.time()))
     elif runner == "batch":
         meta.update(start_batch(args.name, meta, base, cand, elo0, elo1, rounds, tc), tool="fastchess",
@@ -411,7 +496,7 @@ def start(args):
         b_remote, c_remote = ship(b_bin), ship(c_bin)
         rdir = f"/root/sprt/{args.name}"
         inner = cutechess_cmd(c_remote, b_remote, m["book"], f"{rdir}/games.pgn", m["concurrency"], rounds,
-                              elo0, elo1, tc)
+                              elo0, elo1, tc, alpha, beta)
         # Start from an empty directory: a stale `started`/`finished` from an earlier run of the same
         # name would make a queued match look like it is running or done.
         q = shlex.quote(rdir)
@@ -422,18 +507,27 @@ def start(args):
         subprocess.run(["ssh", HOST, f"setsid nohup bash -c {shlex.quote(script)} >/dev/null 2>&1 < /dev/null &"], check=True)
         meta.update(dir=rdir, tool="cutechess", queued=int(time.time()))
     meta_path.write_text(json.dumps(meta, indent=2))
-    print(f"queued '{args.name}' on {runner}: {base[:7]} -> {cand[:7]}  tc {tc}  bounds [{elo0}, {elo1}]  "
-          f"up to {rounds * 2} games" + (f" (budget; SPRT cap {cap})" if budget else ""))
+    print(f"queued '{args.name}' on {runner}: {base[:7]} -> {cand[:7]}  tc {tc}  bounds [{elo0:g}, {elo1:g}]  "
+          f"alpha {alpha:g} beta {beta:g}  up to {rounds * 2} games" + (f" (budget; SPRT cap {cap})" if budget else ""))
+    if runner in ("bawn", "batch"):  # the card models pentanomial pairs; chess-test scores single games
+        text, warning = power_card(elo0, elo1, alpha, beta, cap)
+        print(text)
+        if warning:
+            print(f"warning: {warning}", file=sys.stderr)
 
 
 FC_BLOCK = re.compile(r"^Results of new vs old .*?(?=^-{10,}$|\Z)", re.M | re.S)
 PRINT_ROUND = 0.005  # fastchess prints the LLR and its bounds to two decimals
 
 
+LEGACY_ALPHA = LEGACY_BETA = 0.05  # what every match was launched with before config.toml's beta became 0.2
+
+
 def sprt_params(meta=None):
-    """alpha, beta and model of a match: the ones it was launched with (kept in its meta), else research/config.toml's."""
-    s, meta = RESEARCH["sprt"], meta or {}
-    return (meta.get("alpha", s["alpha"]), meta.get("beta", s["beta"]), meta.get("model") or FC["model"])
+    """alpha, beta and model of a match: the ones it was launched with (kept in its meta). A meta without them
+    is an old match, which ran at 0.05 / 0.05 whatever research/config.toml says now."""
+    meta = meta or {}
+    return (meta.get("alpha", LEGACY_ALPHA), meta.get("beta", LEGACY_BETA), meta.get("model") or FC["model"])
 
 
 def exact_bounds(alpha, beta):
@@ -525,8 +619,7 @@ def penta_stats(penta, elo0, elo1, alpha=None, beta=None):
     fastchess computes them. fastchess prints no result block when it is interrupted, so a paused match's
     last numbers come from its config.json through this. Checked against every block in the fastchess
     logs on bawn (1296 of them): LLR within 0.01, Elo and error within 0.06."""
-    s = RESEARCH["sprt"]
-    alpha, beta = alpha or s["alpha"], beta or s["beta"]
+    alpha, beta = alpha or LEGACY_ALPHA, beta or LEGACY_BETA
     bounds = exact_bounds(alpha, beta)
     out = {"llr_bounds": [round(b, 2) for b in bounds], "llr_bounds_exact": list(bounds)}
     a = [0, 0.25, 0.5, 0.75, 1]
@@ -812,8 +905,9 @@ def record_match(name, exp_id, reason=None, stopped=False, overwrite=True):
             sprt[key] = res[key]
     sprt["machine"] = {"batch": batch.HOST}.get(meta.get("runner"), "bawn" if meta.get("tool") == "fastchess" else "chess-test")
     if meta.get("tool") == "fastchess":
+        alpha, beta, _ = sprt_params(meta)
         sprt.update(tool="fastchess", model=meta.get("model"), tc=meta.get("tc"),
-                    bounds=[meta["elo0"], meta["elo1"]], game_cap=game_cap(meta))
+                    bounds=[meta["elo0"], meta["elo1"]], alpha=alpha, beta=beta, game_cap=game_cap(meta))
         if meta.get("budget"):
             sprt["budget"] = meta["budget"]
     out.mkdir(parents=True, exist_ok=True)
@@ -836,7 +930,61 @@ def record_match(name, exp_id, reason=None, stopped=False, overwrite=True):
     diff = sh("git", "-C", str(ROOT), "diff", meta["base"], meta["cand"])
     (out / "patch.diff").write_text(diff.stdout)
     (out / "baseline_commit").write_text(meta["base"] + "\n")
+    if meta.get("tool") == "fastchess":
+        write_pairs(out, meta, res)
     print(f"wrote {out.relative_to(ROOT)}: {status}  {fmt(res)}")
+
+
+PGN_TAG = re.compile(r'^\[(\w+) "(.*)"\]\s*$')
+PAIR_SCORE = {"1-0": 1.0, "0-1": 0.0, "1/2-1/2": 0.5}
+
+
+def pgn_games(text):
+    """The tag sections of a PGN as dicts, in file order (movetext is skipped)."""
+    games, cur = [], {}
+    for line in text.splitlines():
+        m = PGN_TAG.match(line)
+        if not m:
+            continue
+        if cur and (m.group(1) == "Event" or m.group(1) in cur):  # the next game's first tag
+            games.append(cur)
+            cur = {}
+        cur[m.group(1)] = m.group(2)
+    return games + [cur] if cur else games
+
+
+def pair_digits(pgn):
+    """One digit per game pair of a fastchess games.pgn, in the order the pairs were completed: the candidate's
+    score over the pair as the pentanomial bucket, 0 = LL, 1 = LD, 2 = WL or DD, 3 = WD, 4 = WW. The two games of
+    a pair share a Round tag and swap colours. A game without a result, or one whose partner never came (an
+    interrupted pair that was played again), is no pair."""
+    out, waiting = [], {}
+    for g in pgn_games(pgn):
+        if g.get("Result") not in PAIR_SCORE or (g.get("White") == "new") == (g.get("Black") == "new"):
+            continue
+        white = g.get("White") == "new"
+        score = PAIR_SCORE[g["Result"]] if white else 1 - PAIR_SCORE[g["Result"]]
+        first = waiting.pop(g.get("Round"), None)
+        if first is None or first[0] == white:  # a first game, or one that replaces an interrupted pair's
+            waiting[g.get("Round")] = (white, score)
+        else:
+            out.append(str(int(2 * (first[1] + score))))
+    return "".join(out)
+
+
+def write_pairs(out, meta, res):
+    """research/experiments/ID/pairs.txt: pair_digits of the match's games.pgn, one line, so a test can be
+    replayed under other bounds. Written only when its counts are the ones the match scored."""
+    pgn = Path(meta["dir"]) / "games.pgn"
+    if not pgn.exists():
+        print(f"no {pgn}: pairs.txt not written")
+        return
+    digits = pair_digits(pgn.read_text(errors="replace"))
+    have = [digits.count(str(i)) for i in range(5)]
+    if res.get("penta") and have != res["penta"]:
+        print(f"warning: pairs.txt not written: games.pgn holds pairs {have}, the match scored {res['penta']}")
+        return
+    (out / "pairs.txt").write_text(digits + "\n")
 
 
 def ancestors():
@@ -995,7 +1143,7 @@ def resume(args):
         cmd = meta.get("cmd") or fastchess_cmd(
             str(ensure_fastchess()), str(build_native(meta["cand"])), str(build_native(meta["base"])),
             str(ensure_book()), str(rdir / "games.pgn"), rounds, meta["elo0"], meta["elo1"], meta.get("tc"),
-            meta.get("threads", 1))
+            meta.get("threads", 1), meta.get("alpha", LEGACY_ALPHA), meta.get("beta", LEGACY_BETA))
         cmd = list(cmd)
         cmd[cmd.index("-rounds") + 1] = str(rounds)
         fresh = True
@@ -1337,6 +1485,9 @@ def main():
     s = sub.add_parser("start")
     s.add_argument("name"), s.add_argument("base"), s.add_argument("cand")
     s.add_argument("--elo0", type=float), s.add_argument("--elo1", type=float)
+    s.add_argument("--alpha", type=float, help="default: [sprt] alpha")
+    s.add_argument("--beta", type=float, help="default: [sprt] beta (gain test), [sprt.guard] beta (elo0 < 0)")
+    s.add_argument("--guard", action="store_true", help="the non-regression guard: bounds [sprt.guard] (-3, 1), beta 0.05")
     s.add_argument("--games", type=int, help="game cap (default: [fastchess] game_cap on bawn, [match] game_cap on chess-test)")
     s.add_argument("--max-games", type=int,
                    help="budget (bawn): stop at N games as 'stopped at budget', resumable with a larger one")
@@ -1348,6 +1499,12 @@ def main():
                    help="which machine plays the match (default bawn; auto: the one with the shorter queue; "
                         "batch: the lab's Proxmox batch slot, a second match at once, see bench/batch.py)")
     s.set_defaults(fn=start)
+    s = sub.add_parser("power", help="the power card of an SPRT (nothing is queued)")
+    s.add_argument("--elo0", type=float), s.add_argument("--elo1", type=float)
+    s.add_argument("--alpha", type=float), s.add_argument("--beta", type=float)
+    s.add_argument("--guard", action="store_true")
+    s.add_argument("--games", type=int, help="game cap (default: [fastchess] game_cap)")
+    s.set_defaults(fn=power)
     s = sub.add_parser("status")
     s.add_argument("names", nargs="*")
     s.set_defaults(fn=status)

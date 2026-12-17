@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import io
 import json
+import math
 import os
 import signal
 import subprocess
@@ -342,7 +343,8 @@ class RemoteNames(unittest.TestCase):
 
 class FastchessCommand(unittest.TestCase):
     def setUp(self):
-        self.cmd = sprt.fastchess_cmd("/fc", "/cand", "/base", "/book.epd", "/out/games.pgn", 8000, 0, 5, "4+0.04")
+        self.cmd = sprt.fastchess_cmd("/fc", "/cand", "/base", "/book.epd", "/out/games.pgn", 8000, 0, 5, "4+0.04",
+                                      alpha=0.05, beta=0.05)
 
     def test_pairs_and_pentanomial_logistic_sprt(self):
         c = self.cmd
@@ -353,6 +355,17 @@ class FastchessCommand(unittest.TestCase):
         self.assertEqual(c[c.index("-report") + 1], "penta=true")
         i = c.index("-sprt")
         self.assertEqual(c[i + 1:i + 6], ["elo0=0", "elo1=5", "alpha=0.05", "beta=0.05", "model=logistic"])
+
+    def test_alpha_and_beta_are_the_matchs_own(self):
+        c = sprt.fastchess_cmd("/fc", "/cand", "/base", "/book.epd", "/out/games.pgn", 8000, 0, 10, "4+0.04",
+                               alpha=0.01, beta=0.2)
+        i = c.index("-sprt")
+        self.assertEqual(c[i + 1:i + 6], ["elo0=0", "elo1=10", "alpha=0.01", "beta=0.2", "model=logistic"])
+
+    def test_without_them_the_config_decides(self):
+        c = sprt.fastchess_cmd("/fc", "/cand", "/base", "/book.epd", "/out/games.pgn", 8000, 0, 10)
+        i = c.index("-sprt")
+        self.assertEqual(c[i + 3:i + 5], [f"alpha={sprt.RESEARCH['sprt']['alpha']}", f"beta={sprt.RESEARCH['sprt']['beta']}"])
 
     def test_candidate_is_new_and_base_is_old(self):
         c = self.cmd
@@ -371,6 +384,204 @@ class FastchessCommand(unittest.TestCase):
         each = c.index("-each")
         self.assertIn("option.Threads=4", c[each:c.index("-games")])
         self.assertEqual(int(c[c.index("-concurrency") + 1]) * 4, sprt.FC["concurrency"])
+
+
+class SprtSettings(unittest.TestCase):
+    def test_a_gain_test_defaults_to_0_10_with_beta_0_2(self):
+        self.assertEqual(sprt.sprt_settings(), (0, 10, 0.05, 0.2))
+
+    def test_the_shipped_config_says_so(self):
+        s = sprt.RESEARCH["sprt"]
+        self.assertEqual((s["elo0"], s["elo1"], s["alpha"], s["beta"]), (0, 10, 0.05, 0.2))
+        self.assertEqual(s["guard"], {"elo0": -3, "elo1": 1, "beta": 0.05})
+
+    def test_a_non_regression_guard_keeps_beta_0_05(self):
+        self.assertEqual(sprt.sprt_settings(-3, 1), (-3, 1, 0.05, 0.05))
+        self.assertEqual(sprt.sprt_settings(-4, 1), (-4, 1, 0.05, 0.05))
+        self.assertEqual(sprt.sprt_settings(guard=True), (-3, 1, 0.05, 0.05))
+
+    def test_a_negative_elo0_alone_takes_the_guards_elo1(self):
+        self.assertEqual(sprt.sprt_settings(-3), (-3, 1, 0.05, 0.05))
+
+    def test_explicit_gain_bounds_still_use_the_gain_beta(self):
+        self.assertEqual(sprt.sprt_settings(0, 5), (0, 5, 0.05, 0.2))
+        self.assertEqual(sprt.sprt_settings(None, 3), (0, 3, 0.05, 0.2))
+
+    def test_alpha_and_beta_override_either_kind(self):
+        self.assertEqual(sprt.sprt_settings(0, 5, 0.1, 0.05), (0, 5, 0.1, 0.05))
+        self.assertEqual(sprt.sprt_settings(-3, 1, None, 0.1), (-3, 1, 0.05, 0.1))
+
+    def test_bad_values_are_refused(self):
+        for kw in ({"elo0": 5, "elo1": 5}, {"beta": 0}, {"alpha": 0.6, "beta": 0.5}, {"guard": True, "elo1": 3}):
+            with self.assertRaises(SystemExit, msg=str(kw)):
+                sprt.sprt_settings(**kw)
+
+    def test_a_match_without_its_own_alpha_and_beta_is_an_old_0_05_one(self):
+        self.assertEqual(sprt.sprt_params({"elo0": 0, "elo1": 5})[:2], (0.05, 0.05))
+        self.assertEqual(sprt.sprt_params({"alpha": 0.01, "beta": 0.2})[:2], (0.01, 0.2))
+        self.assertEqual(sprt.penta_stats([1, 2, 3, 2, 1], 0, 5)["llr_bounds"], [-2.94, 2.94])
+
+
+class PowerCard(unittest.TestCase):
+    def test_the_bounds_are_the_winning_and_losing_probabilities_at_the_ends(self):
+        for beta in (0.05, 0.2):
+            p0, _ = sprt.power_row(0, 0, 10, 0.05, beta, 0.05)
+            p1, _ = sprt.power_row(10, 0, 10, 0.05, beta, 0.05)
+            self.assertAlmostEqual(p0, 0.05, places=3)
+            self.assertAlmostEqual(p1, 1 - beta, places=3)
+
+    def test_expected_games_at_the_middle_is_the_most_and_at_elo0_and_elo1_are_like_wald(self):
+        n = {e: sprt.power_row(e, 0, 5, 0.05, 0.05, 0.05)[1] for e in (0, 2.5, 5, 10)}
+        self.assertGreater(n[2.5], n[0])
+        self.assertGreater(n[0], n[10])
+        self.assertAlmostEqual(n[0], n[5], delta=1)  # symmetric bounds: the same at both ends
+        hi = math.log(0.95 / 0.05)
+        mu = (sprt.elo_score(5) - sprt.elo_score(0)) ** 2 / (2 * 0.05)  # LLR per pair at elo1
+        self.assertAlmostEqual(n[5], 2 * (0.95 * hi - 0.05 * hi) / mu, delta=n[5] * 0.01)
+
+    def test_zero_drift_is_the_limit_of_small_drift(self):
+        s0, s1 = sprt.elo_score(0), sprt.elo_score(5)
+        mid = 400 * math.log10((s0 + s1) / 2 / (1 - (s0 + s1) / 2))  # the true Elo whose score is the midpoint
+        p, n = sprt.power_row(mid, 0, 5, 0.05, 0.05, 0.05)
+        p2, n2 = sprt.power_row(mid + 0.01, 0, 5, 0.05, 0.05, 0.05)
+        self.assertAlmostEqual(p, 0.5, places=3)
+        self.assertAlmostEqual(n, n2, delta=n * 0.001)
+
+    def test_a_gain_test_at_0_10_beta_0_2_needs_far_fewer_games_than_0_5(self):
+        old = sprt.power_row(5, 0, 5, 0.05, 0.05, 0.05)[1]
+        new = sprt.power_row(5, 0, 10, 0.05, 0.2, 0.05)[1]  # a +5 gain, the one the old bounds were sized for
+        self.assertLess(new, old * 0.3)
+
+    def test_no_warning_when_the_cap_is_enough(self):
+        text, warning = sprt.power_card(0, 10, 0.05, 0.2, 16000, 0.05)
+        self.assertIsNone(warning)
+        self.assertIn("SPRT [0, 10] alpha 0.05 beta 0.2", text)
+        self.assertIn("-1.56 .. 2.77", text)
+        self.assertNotIn("over the cap", text)
+
+    def test_warns_when_the_cap_cannot_reach_elo1(self):
+        text, warning = sprt.power_card(0, 3, 0.05, 0.2, 4000, 0.05)
+        self.assertIn("cap of 4000 games", warning)
+        self.assertIn("+3 Elo", warning)
+        self.assertIn("(over the cap)", text)
+
+    def test_the_default_guard_fits_its_cap_only_barely_at_the_ends(self):
+        text, warning = sprt.power_card(-3, 1, 0.05, 0.05, 16000, 0.05)
+        self.assertIsNone(warning)  # about 16k games at +1: the guard is the test that needs the whole cap
+
+    def test_the_power_command_prints_the_card_and_the_warning_apart(self):
+        out, err = io.StringIO(), io.StringIO()
+        args = argparse.Namespace(elo0=None, elo1=3.0, alpha=None, beta=None, guard=False, games=4000)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            sprt.power(args)
+        self.assertIn("power card: SPRT [0, 3]", out.getvalue())
+        self.assertTrue(err.getvalue().startswith("warning: the cap of 4000 games"))
+
+
+def pgn_game(rnd, white, black, result):
+    return (f'[Event "x"]\n[Site "y"]\n[Round "{rnd}"]\n[White "{white}"]\n[Black "{black}"]\n'
+            f'[Result "{result}"]\n\n1. e4 e5 {{+0.1/10 0.5s}} {result}\n\n')
+
+
+def pgn_pair(rnd, first, second):
+    """A pair of the candidate ('new'): its results in game 1 (white) and game 2 (black), as W / D / L."""
+    res = {"W": ("1-0", "0-1"), "D": ("1/2-1/2", "1/2-1/2"), "L": ("0-1", "1-0")}
+    return pgn_game(rnd, "new", "old", res[first][0]) + pgn_game(rnd, "old", "new", res[second][1])
+
+
+class PairDigits(unittest.TestCase):
+    def test_each_pair_is_its_pentanomial_bucket_in_completion_order(self):
+        pgn = "".join(pgn_pair(i + 1, *rr) for i, rr in enumerate(["LL", "LD", "DL", "WL", "LW", "DD", "WD", "DW", "WW"]))
+        self.assertEqual(sprt.pair_digits(pgn), "011222334")
+
+    def test_the_candidate_playing_black_first_is_the_same_pair(self):
+        pgn = pgn_game(1, "old", "new", "0-1") + pgn_game(1, "new", "old", "1/2-1/2")
+        self.assertEqual(sprt.pair_digits(pgn), "3")
+
+    def test_pairs_arrive_interleaved_and_count_when_their_second_game_does(self):
+        pgn = (pgn_game(1, "new", "old", "1-0") + pgn_game(2, "new", "old", "0-1")
+               + pgn_game(2, "old", "new", "1-0") + pgn_game(1, "old", "new", "0-1"))
+        self.assertEqual(sprt.pair_digits(pgn), "04")
+
+    def test_an_unfinished_game_and_a_lone_game_make_no_pair(self):
+        pgn = pgn_pair(1, "W", "W") + pgn_game(2, "new", "old", "*") + pgn_game(3, "new", "old", "1-0")
+        self.assertEqual(sprt.pair_digits(pgn), "4")
+
+    def test_an_interrupted_pair_that_was_played_again_counts_once(self):
+        pgn = pgn_game(7, "new", "old", "1-0") + pgn_pair(7, "L", "L")  # the lost game, then the pair as replayed
+        self.assertEqual(sprt.pair_digits(pgn), "0")
+
+    def test_empty_and_movetext_only_input(self):
+        self.assertEqual(sprt.pair_digits(""), "")
+        self.assertEqual(sprt.pair_digits("1. e4 e5 *\n"), "")
+
+
+class WritePairs(unittest.TestCase):
+    def run_write(self, pgn, penta):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            if pgn is not None:
+                (d / "games.pgn").write_text(pgn)
+            out = d / "exp"
+            out.mkdir()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                sprt.write_pairs(out, {"dir": t}, {"penta": penta})
+            f = out / "pairs.txt"
+            return (f.read_text() if f.exists() else None), buf.getvalue()
+
+    def test_written_when_the_counts_are_the_matchs(self):
+        pgn = pgn_pair(1, "W", "W") + pgn_pair(2, "D", "D") + pgn_pair(3, "L", "L")
+        text, said = self.run_write(pgn, [1, 0, 1, 0, 1])
+        self.assertEqual(text, "420\n")
+        self.assertEqual(said, "")
+
+    def test_not_written_when_the_pgn_disagrees_with_the_score(self):
+        text, said = self.run_write(pgn_pair(1, "W", "W"), [0, 0, 1, 0, 1])
+        self.assertIsNone(text)
+        self.assertIn("pairs.txt not written", said)
+
+    def test_not_written_without_a_pgn(self):
+        text, said = self.run_write(None, [0, 0, 0, 0, 1])
+        self.assertIsNone(text)
+        self.assertIn("pairs.txt not written", said)
+
+
+class StartMatch(unittest.TestCase):
+    """`start` with the builds and the match mocked out: what it records and prints."""
+
+    def start(self, **kw):
+        args = dict(name="m", base="a" * 40, cand="b" * 40, elo0=None, elo1=None, alpha=None, beta=None, guard=False,
+                    games=None, max_games=None, tc=None, threads=None, force=False, runner="bawn")
+        args.update(kw)
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(sprt, "WORK", Path(t)), \
+                mock.patch.object(sprt, "resolve", lambda r: r), mock.patch.object(sprt, "build_native", lambda c: Path("/b")), \
+                mock.patch.object(sprt, "start_local", return_value={"dir": t, "fastchess": "/fc", "cmd": []}) as sl, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            sprt.start(argparse.Namespace(**args))
+            meta = json.loads((Path(t) / "m.json").read_text())
+        return meta, sl, out.getvalue(), err.getvalue()
+
+    def test_default_is_a_gain_test_with_its_card(self):
+        meta, sl, out, err = self.start()
+        self.assertEqual((meta["elo0"], meta["elo1"], meta["alpha"], meta["beta"]), (0, 10, 0.05, 0.2))
+        self.assertEqual(sl.call_args.args[-2:], (0.05, 0.2))  # fastchess is given the match's own alpha and beta
+        self.assertIn("bounds [0, 10]  alpha 0.05 beta 0.2  up to 16000 games", out)
+        self.assertIn("power card: SPRT [0, 10] alpha 0.05 beta 0.2", out)
+        self.assertEqual(err, "")
+
+    def test_a_guard_keeps_beta_0_05(self):
+        meta, sl, out, err = self.start(elo0=-3.0, elo1=1.0)
+        self.assertEqual((meta["elo0"], meta["elo1"], meta["alpha"], meta["beta"]), (-3, 1, 0.05, 0.05))
+        self.assertEqual(sl.call_args.args[-2:], (0.05, 0.05))
+        self.assertIn("power card: SPRT [-3, 1] alpha 0.05 beta 0.05", out)
+
+    def test_a_cap_that_cannot_reach_elo1_warns_but_still_queues(self):
+        meta, sl, out, err = self.start(elo1=3.0, games=4000)
+        self.assertEqual(meta["game_cap"], 4000)
+        self.assertIn("queued 'm'", out)
+        self.assertIn("warning: the cap of 4000 games", err)
 
 
 class LocalScript(unittest.TestCase):
