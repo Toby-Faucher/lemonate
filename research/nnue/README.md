@@ -594,6 +594,100 @@ Buckets 0-7 (2-5 ... 30+ pieces): 2.1, 6.9, 9.6, 11.9, 14.6, 18.9, 21.2, 14.8%. 
 `raw/`). The conversion took about 55 minutes on one core; most of the wall time went to sharing the CPUs with datagen.
 A 10% share of a 200M-position mix is about 5 shards.
 
+## Stockfish binpack data (2026-12-17)
+
+Stockfish's NNUE training data is public: the `.binpack` files of
+<https://huggingface.co/datasets/official-stockfish/master-binpacks> (12 files, 287 GB, Stockfish self-play at 5000 nodes
+and Leela-derived sets) and of `master-smallnet-binpacks`. `src/bin/import-binpack.rs` converts them to the same 32-byte
+records as the other importers; the decoder is `src/nnue/binpack.rs` (std only, MIT, no code of Stockfish or of the GPL-3
+`sfbinpack` crate):
+
+```bash
+cargo build --release --bin import-binpack
+target/release/import-binpack --fit-scale FILE.binpack                       # the score factor and the size of the file, no output
+nice -n 19 target/release/import-binpack --out DIR [--shards 64] [--cp-scale auto|F] [--target-k 255] \
+    [--max-score 4000] [--sample-rate R | --target-positions N] [--seed 1] [--limit N] [--dedupe] [--score-only] \
+    [--fit-blocks 64] [--progress-secs 30] FILE.binpack...
+```
+
+- **Format.** A binpack is a list of 1 MB blocks of chains, a chain being one run of a game (a stem position, then the
+  moves after it, each with a score; a game result per chain). The decoder was written from Stockfish's `docs/binpack.md`
+  (<https://github.com/official-stockfish/Stockfish/blob/tools/docs/binpack.md>) and chess_pos_db's
+  `docs/bcgn/variable_length.md` (how a move is packed into the fewest bits: the index of the piece among its side's pieces,
+  then of its destination). The 24-byte packed position, the 2-byte move and the score code are only linked from the first
+  document, so they were worked out from the data and are checked on it: on `test77-jan2022-2tb7p.high-simple-eval-1k.min-v2.binpack`
+  (62,742,754 bytes, sha256 `71401e20bac4113353c7ee983b74ae30877af529cdc48dd59669912f9530ecdd`) all 18,271,788 entries decode,
+  every one of their moves is legal in `Board::generate_legal_moves` (including 10,854 castlings, 3,711 en passant captures and
+  173,249 promotions), and every chain ends on the byte where the next one starts, 1 MB block after block. Two points differ
+  from `docs/binpack.md`: the score code holds `current + previous` (the document says `-previous - current`, which gives scores
+  that stop agreeing with Stockfish within a few plies), in 16-bit arithmetic (the marker `VALUE_NONE`, 32002, is a sum that
+  wraps). Moves are the same pseudo-legal piece and destination indices in check as anywhere else.
+- **Filters** (the Lichess importer's): `VALUE_NONE` (the generators write it for positions they do not want trained on,
+  among them most of those in check), the side to move in check, dead drawn material, a best move that captures
+  (en passant included) or promotes, and mate scores (`|score| >= 31000`). Records keep the **game result** (loss 0, draw 1,
+  win 2, side to move relative; `--score-only` writes result 3 instead), so the trainer's WDL share works. `--dedupe` drops a
+  board already written (16 bytes of memory per kept board, off by default: the trainer has `--dedupe` too).
+- **Score scale.** Lemonate's scores follow `result ~ sigmoid(score / K)` with K = 255 (see "Lichess evaluation data"; the
+  Stockfish centipawns of the Lichess database and of `relabel-stockfish` are multiplied by 0.94 for that). The units of a
+  binpack differ by file, so the factor is fitted: `--cp-scale auto` (the default) reads 64 blocks spread evenly over the file,
+  keeps what passes the filters, fits K of `result ~ sigmoid(score / K)` by least squares and uses `255 / K`; the fit is in
+  the manifest. A factor outside 0.1 to 5 is refused (pass `--cp-scale` to use it anyway). On the smallnet file above:
+  K = 229.4 on 14.5M positions of 60 blocks (mean squared error 0.0028; 20 blocks give 229.1), factor **1.112**. Its scores
+  are about twice Stockfish 15.1's centipawns (for example -739 against -368, +469 against +234, +301 against +162),
+  and most of them are large (this set is the "high simple eval" one: 90% clamp at +-4000). The 5000-node file will have its own K: run
+  `--fit-scale` on it before converting, and read the fit line.
+- **Sampling.** `--sample-rate R` keeps an entry with probability R, decided by a hash of (`--seed`, input number, entry
+  number): repeatable, and a uniform sample of the whole file rather than its start. `--target-positions N` chooses R for
+  about N written positions from the size of the file and the share that passes the filters (measured on the blocks of
+  the fit; 3,000,000 asked of the smallnet file gave 2,998,726). `--limit N` stops after N written positions and says
+  in the manifest how much of the input it had read, because a sample cut short covers only the start. The records
+  go to `shard-NNNN.bin` by board hash as in the Lichess import, in pseudo-games of 128 records (the output of that run: 64 shards, 464,523,168 bytes, 14,516,349 records).
+- **Check on real data** (2026-12-17, the smallnet file, one E-core at nice 19): 18,271,788 entries in 5.8 s, **3.1M
+  entries/s, 2.5M positions/s** (8.4 s on a busier minute; the decoder alone does 8.1M entries/s, and with
+  `--target-positions` taking a fifth of the entries the importer did 4.4M entries/s); 14,516,349
+  written (79.4%); dropped: 2,417,115 `VALUE_NONE`, 1,107,830 in check, 230,494 capture or promotion as the best move, 0 mate
+  scores, 0 dead draws, 13,006,177 scores clamped to +-4000; results (loss draw win) 6.81M / 0.40M / 7.31M. 1,603 positions spread evenly over the file
+  (not in check, quiet best move) went through Stockfish 15.1 at depth 12: it accepted all of them, and the stored score has
+  the sign of its score in 1,544 of 1,544 cases where it is at least 150 centipawns away from zero (the first, the
+  second to twelfth and the later entries of a chain alike, which is how the sign of the score code was found), and
+  the sign of the game result in 1,552 of 1,556 decisive games. The stored move is Stockfish's own choice in 29%: the
+  moves are those of the games, not a search.
+- **Taking a share of a large file.** The 5000-node set is `data_pv-2_diff-100_nodes-5000.binpack` (31,580,023,731 bytes;
+  not downloaded yet). About 600M positions of it:
+
+  ```bash
+  target/release/import-binpack --fit-scale ~/data/lemonate-nnue/sf-binpack/raw/data_pv-2_diff-100_nodes-5000.binpack
+  nice -n 19 taskset -c 16-19 target/release/import-binpack --out ~/data/lemonate-nnue/sf-binpack/data-pv2-5000 \
+      --target-positions 600000000 --seed 1 --progress-secs 60 \
+      ~/data/lemonate-nnue/sf-binpack/raw/data_pv-2_diff-100_nodes-5000.binpack
+  ```
+
+  The conversion reads the whole file once, at 2 to 3M entries per second per core (a file of 10 billion entries takes
+  an hour or so; the number of entries of the 5000-node file is in the `--fit-scale` output). Skip `dfrc_n5000.binpack` (Chess960 starts; lemonate plays standard chess; the decoder has not been
+  run on it).
+- **Tests.** `src/nnue/binpack.rs` (a writer in the tests: random legal games from five starts, with castling, en passant
+  and promotions favoured, round-trip through the format and compared with the board's own records; corrupted bytes give
+  an error, never a panic), `tests/binpack_fixture.rs` (93 whole chains of the smallnet file, `tests/data/binpack-slice`:
+  every move legal, ends on its last byte, the known first chain), `tests/import_binpack.rs` (the importer on that
+  slice: the shards equal an independent reading by the board's FEN parser and `ChessBoard::from_board`, with
+  sampling, limit, target, dedupe, score-only, standard input, the fit and its refusals), and unit tests in the binary.
+
+**Licence and notice.** The binpack files of `official-stockfish/master-binpacks` are licensed under the Open Database
+License 1.0 (ODbL, <https://opendatacommons.org/licenses/odbl/1-0/>). Training privately needs nothing. A net trained on
+them is a Produced Work (ODbL 4.3) and may be published under any licence (Stockfish's nets are CC0), with this notice
+(4.3 b) in the release notes and next to the net:
+
+> This net was trained on positions from the Stockfish project's training data
+> (<https://huggingface.co/datasets/official-stockfish/master-binpacks>), made available under the Open Database License
+> (ODbL) 1.0, <https://opendatacommons.org/licenses/odbl/1-0/>. Converter and recipe: `src/bin/import-binpack.rs` and the
+> "Stockfish binpack data" section of `research/nnue/README.md` in <https://github.com/Toby-Faucher/lemonate>.
+
+The converted shards are a Derivative Database (4.4); publishing the converter and the recipe (which files, `--seed`,
+`--target-positions`, the filters above, all in `manifest.txt`) offers "the method of making the alterations" (4.6 b), so
+the shards need not be hosted. This is a reading of the licence text, not legal advice. The small-net Leela-derived sets
+are untagged on Hugging Face and derive from Leela data (ODbL); treat them the same way. The slice in
+`tests/data/binpack-slice` is 10 KB of that data, under the same notice.
+
 ## Lichess multi-PV audit and matched mixes (2026-12-15)
 
 **Alternative-move labels.** `audit_lichess_multipv.py` reads the first N JSON lines of the Lichess evaluation database

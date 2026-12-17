@@ -14,6 +14,7 @@
 //! The net is trained by `src/bin/nnue-trainer` from `src/bin/datagen` data and embedded from
 //! `nets/`; see `research/nnue/README.md`.
 
+pub mod binpack;
 pub mod data;
 pub mod simd;
 
