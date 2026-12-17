@@ -82,6 +82,10 @@ tunables! {
     REVERSE_FUTILITY_MAX_DEPTH = 6, 3, 10, 0.5;
     /// Futility: margin per ply of depth.
     FUTILITY_MARGIN_BASE = 149, 50, 300, 10.0;
+    /// Reverse futility and futility: the margin grows by this many 64ths of itself for every
+    /// unit of game phase (0..=24, 24 = all pieces) below the middlegame (`PHASE_MARGIN_MID`),
+    /// and shrinks the same way above it. 0 turns the scaling off.
+    PHASE_MARGIN_SLOPE = 3, 0, 8, 0.5;
     /// Futility: deepest node where quiet moves are pruned.
     FUTILITY_MAX_DEPTH = 3, 1, 6, 0.5;
     /// Late move pruning: quiet moves tried before the rest are skipped is `LMP_BASE + depth^2`.

@@ -1050,6 +1050,15 @@ impl SearchEngine {
             && self.eval_stack[ply as usize - 2] != NO_EVAL
             && static_eval > self.eval_stack[ply as usize - 2];
 
+        // The pruning margins widen as pieces come off: the eval is further from the search
+        // score in the endgame. 64ths; `MARGIN_ONE` in a PV node or in check, which prune
+        // nothing with them.
+        let margin_factor = if is_pv || in_check {
+            eval_scale::MARGIN_ONE
+        } else {
+            eval_scale::margin_factor(board)
+        };
+
         // Reverse futility pruning: static eval far above beta at shallow depth.
         if !is_pv
             && !in_check
@@ -1057,12 +1066,15 @@ impl SearchEngine {
             && beta.abs() < MATE_SCORE - MAX_DEPTH as i32
             && self.can_null_move(board, ply)
         {
-            let margin = tp!(REVERSE_FUTILITY_MARGIN) * depth
-                - if improving {
-                    tp!(RFP_IMPROVING_MARGIN)
-                } else {
-                    0
-                };
+            let margin = eval_scale::scale_margin(
+                tp!(REVERSE_FUTILITY_MARGIN) * depth
+                    - if improving {
+                        tp!(RFP_IMPROVING_MARGIN)
+                    } else {
+                        0
+                    },
+                margin_factor,
+            );
             if static_eval - margin >= beta {
                 return static_eval - margin;
             }
@@ -1303,7 +1315,7 @@ impl SearchEngine {
                 && move_count > 1
                 && !is_tactical
                 && lmr_depth <= tp!(FUTILITY_MAX_DEPTH)
-                && static_eval + self.futility_margin(lmr_depth) <= alpha;
+                && static_eval + self.futility_margin(lmr_depth, margin_factor) <= alpha;
             let lmp_prunable = !is_pv
                 && !in_check
                 && depth <= tp!(LMP_MAX_DEPTH)
@@ -1319,7 +1331,8 @@ impl SearchEngine {
                 // fail-soft score keeps ignoring it, so the parent sees what it saw before.
                 // The bound is <= alpha, so the node still fails low. LMP and SEE pruning
                 // assume no score bound, so they fold nothing.
-                pruned_bound = pruned_bound.max(static_eval + self.futility_margin(lmr_depth));
+                pruned_bound =
+                    pruned_bound.max(static_eval + self.futility_margin(lmr_depth, margin_factor));
                 continue;
             }
 
@@ -1854,12 +1867,13 @@ impl SearchEngine {
         stat
     }
 
-    /// Futility pruning margin.
+    /// Futility pruning margin, widened or narrowed by `margin_factor` (64ths, see
+    /// `eval_scale::margin_factor`).
     ///
     /// If the static eval plus a margin can't beat alpha,
     /// we can skip searching this move.
-    fn futility_margin(&self, depth: i32) -> i32 {
-        tp!(FUTILITY_MARGIN_BASE) * depth
+    fn futility_margin(&self, depth: i32, margin_factor: i32) -> i32 {
+        eval_scale::scale_margin(tp!(FUTILITY_MARGIN_BASE) * depth, margin_factor)
     }
 
     /// Check if a move is tactical (capture, promotion, check).
@@ -2501,7 +2515,7 @@ mod tests {
     /// reverse futility needs the eval above beta), the first move is searched and every later
     /// move, all quiet, is futility-pruned. The first move's reply node fails high by reverse
     /// futility and returns its fail-soft score, about the eval plus that margin: well below
-    /// `static_eval + futility_margin(2)`, the most the pruning vouches each pruned move scores
+    /// `static_eval + futility_margin(2, ..)`, the most the pruning vouches each pruned move scores
     /// (the second move is not reduced). Returns the engine after the search, the node's
     /// returned score, that pruning bound and the null window's alpha.
     fn search_futility_pruned_node() -> (SearchEngine, Board, i32, i32, i32) {
@@ -2512,7 +2526,7 @@ mod tests {
         engine.nnue.reset(&board);
         let raw = engine.static_eval(&board);
         let eval = engine.corrected_eval(&board, raw);
-        let bound = eval + engine.futility_margin(2);
+        let bound = eval + engine.futility_margin(2, eval_scale::margin_factor(&board));
         let alpha = bound + 50;
 
         let mut b = board.clone();
@@ -2553,7 +2567,11 @@ mod tests {
         fresh.nnue.reset(&child);
         let child_raw = fresh.static_eval(&child);
         let child_eval = fresh.corrected_eval(&child, child_raw);
-        let expected = -(child_eval - tp!(REVERSE_FUTILITY_MARGIN));
+        let expected = -(child_eval
+            - eval_scale::scale_margin(
+                tp!(REVERSE_FUTILITY_MARGIN),
+                eval_scale::margin_factor(&child),
+            ));
 
         assert_eq!(
             score, expected,

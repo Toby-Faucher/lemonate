@@ -49,6 +49,50 @@ pub(super) fn scale_material(board: &Board, score: i32) -> i32 {
     scale_score(score, npm, pawns)
 }
 
+/// A margin is in 64ths of itself: 64 leaves it alone.
+pub(super) const MARGIN_ONE: i32 = 64;
+
+/// The game phase (`eval::phase`: knight and bishop 1, rook 2, queen 4, at most 24) at which
+/// the pruning margins are the tuned ones.
+const PHASE_MARGIN_MID: i32 = 16;
+
+/// The phase of the start position, as in `eval::phase`.
+const MAX_GAME_PHASE: i32 = 24;
+
+/// Game phase of `board`, 0 (bare kings and pawns) to 24 (all pieces).
+#[inline]
+fn game_phase(board: &Board) -> i32 {
+    let count = |pt: PieceType| {
+        (board.piece_bitboard(Color::White, pt).count_pieces()
+            + board.piece_bitboard(Color::Black, pt).count_pieces()) as i32
+    };
+    let phase = count(PieceType::Knight)
+        + count(PieceType::Bishop)
+        + 2 * count(PieceType::Rook)
+        + 4 * count(PieceType::Queen);
+    phase.min(MAX_GAME_PHASE)
+}
+
+/// Factor, in 64ths, for the reverse futility and futility margins at `phase`: exactly
+/// `MARGIN_ONE` at `PHASE_MARGIN_MID`, wider in the endgame (the eval is further from the
+/// search score there) and narrower with all the pieces on. Never below half.
+#[inline]
+pub(super) fn margin_factor_at(phase: i32) -> i32 {
+    (MARGIN_ONE + tp!(PHASE_MARGIN_SLOPE) * (PHASE_MARGIN_MID - phase)).max(MARGIN_ONE / 2)
+}
+
+/// `margin_factor_at` for the phase of `board`.
+#[inline]
+pub(super) fn margin_factor(board: &Board) -> i32 {
+    margin_factor_at(game_phase(board))
+}
+
+/// `margin` scaled by `factor` (in 64ths).
+#[inline]
+pub(super) fn scale_margin(margin: i32, factor: i32) -> i32 {
+    margin * factor / MARGIN_ONE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +175,36 @@ mod tests {
                 assert_eq!(scale_material(&ba, raw), scale_material(&bb, raw));
                 assert_eq!(scale_material(&ba, -raw), -scale_material(&bb, raw));
             }
+        }
+    }
+
+    #[test]
+    fn game_phase_counts_pieces_like_the_eval() {
+        assert_eq!(game_phase(&board(START)), 24);
+        assert_eq!(game_phase(&board("8/8/4k3/8/8/4K3/4R3/4r3 w - - 0 1")), 4);
+        assert_eq!(
+            game_phase(&board("4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 w - - 0 1")),
+            0
+        );
+    }
+
+    #[test]
+    fn margins_are_the_tuned_ones_in_the_middlegame() {
+        assert_eq!(margin_factor_at(PHASE_MARGIN_MID), MARGIN_ONE);
+        assert_eq!(scale_margin(149 * 3, MARGIN_ONE), 149 * 3);
+    }
+
+    #[test]
+    fn margins_widen_as_the_pieces_come_off() {
+        let opening = margin_factor(&board(START));
+        let endgame = margin_factor(&board("8/8/4k3/8/8/4K3/4R3/4r3 w - - 0 1"));
+        assert!(
+            opening < MARGIN_ONE && MARGIN_ONE < endgame,
+            "{opening} {endgame}"
+        );
+        assert!(opening >= MARGIN_ONE / 2);
+        for phase in 0..24 {
+            assert!(margin_factor_at(phase) >= margin_factor_at(phase + 1));
         }
     }
 }
