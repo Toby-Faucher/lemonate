@@ -33,14 +33,17 @@ use std::sync::LazyLock;
 pub const INPUTS: usize = 768;
 /// Most king buckets a v3 net may have; the king bucket counts a v3 net may have are 1, 2 and 4.
 pub const MAX_KING_BUCKETS: usize = 4;
-/// Hidden neurons per side: 512, or 640 with the `hidden-640` feature. The SIMD kernels need a
-/// multiple of 128 (16 AVX2 lanes x 8-register tiles), the trainer's of 64.
-#[cfg(not(feature = "hidden-640"))]
-pub const HIDDEN: usize = 512;
-/// Hidden neurons per side: 512, or 640 with the `hidden-640` feature. The SIMD kernels need a
-/// multiple of 128 (16 AVX2 lanes x 8-register tiles), the trainer's of 64.
-#[cfg(feature = "hidden-640")]
+/// Hidden neurons per side: 768 (net 14v), or 512 with the `hidden-512` feature (nets 10e to 14h) or 640 with the
+/// `hidden-640` feature. The SIMD kernels need a multiple of 128 (16 AVX2 lanes x 8-register tiles), the trainer's
+/// of 64. A v3 net narrower than `HIDDEN` loads zero-padded; a v4 net must match exactly.
+#[cfg(not(any(feature = "hidden-512", feature = "hidden-640")))]
+pub const HIDDEN: usize = 768;
+/// See the 768 default above.
+#[cfg(all(feature = "hidden-640", not(feature = "hidden-512")))]
 pub const HIDDEN: usize = 640;
+/// See the 768 default above.
+#[cfg(feature = "hidden-512")]
+pub const HIDDEN: usize = 512;
 /// Output layers; the one used for a position depends on its piece count, see [`bucket`].
 pub const BUCKETS: usize = 8;
 /// Quantisation of the feature weights and accumulators: 1.0 is stored as QA.
