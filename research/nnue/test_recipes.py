@@ -195,6 +195,20 @@ class Recipes(unittest.TestCase):
         self.assertEqual((p.returncode, p.stderr), (0, ""))
         self.assertEqual(p.stdout.splitlines().count("--data"), len(n["data"]["dirs"]))
 
+    def test_net14h_is_net13_with_the_v4_architecture(self):
+        h = load("net14h")
+        n = load("net13")
+        self.assertEqual(h["data"], n["data"])
+        self.assertEqual(h["data"]["total_records"], 468630325)
+        self.assertEqual(h["trainer"]["args"], ["--epochs", "10", "--arch", "v4"])
+        self.assertIn("v4", h["architecture"])
+        self.assertEqual(h["sprt"]["id"], "0314-external-ab-net13-net14h")
+        p = run(os.path.join(HERE, "nets", "net14h.json"), "--args", "--out", "/o/n.nnue")
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        lines = p.stdout.splitlines()
+        self.assertEqual(lines.count("--data"), len(h["data"]["dirs"]))
+        self.assertEqual(lines[lines.index("--arch") + 1], "v4")
+
     def test_fixed_val_scores(self):
         want = {"net8": (0.008493, 0.074509), "net9": (0.008220, 0.074301)}
         for name, (val, val_result) in want.items():

@@ -1866,8 +1866,9 @@ mod tests {
             plain.evaluate(&Board::from_fen(f).unwrap())
                 != plain.evaluate(&Board::from_fen(&mirror_files(f)).unwrap())
         });
-        // Only a shipped v2 net (net 9) is unmirrored; a shipped v3 net (net 10) is mirrored too.
-        if NetHeader::parse(NET_BYTES).unwrap().0.version != VERSION_MIRRORED {
+        // Only a shipped v2 net (net 9) is unmirrored; a shipped v3 net (net 10) or v4 net (net 14h) is mirrored too.
+        let shipped = NetHeader::parse(NET_BYTES).unwrap().0.version;
+        if shipped != VERSION_MIRRORED && shipped != VERSION_DENSE {
             assert!(
                 differs,
                 "net 9 is not mirrored, so some position should differ"
@@ -2060,6 +2061,10 @@ mod tests {
             assert_eq!(NET_BYTES.len(), HEADER_SIZE + payload.len());
         } else if header.version == VERSION_MIRRORED {
             // A shipped v3 net (net 10): the header carries the input layout, 8 output buckets.
+            assert_eq!(usize::from(header.buckets), 8);
+        } else if header.version == VERSION_DENSE {
+            // A shipped v4 net (net 14h): the same layout with the dense head, 8 output buckets.
+            assert!(header.has_head());
             assert_eq!(usize::from(header.buckets), 8);
         } else {
             assert_eq!((header.version, header.buckets), (1, 1));
@@ -2450,7 +2455,11 @@ mod tests {
             assert!(net.has_head());
             assert_eq!(net.arch(), InputArch::Mirrored { king_buckets: kb });
         }
-        assert!(!Network::embedded().has_head());
+        // The embedded net has a head exactly when the shipped file is a v4 net.
+        assert_eq!(
+            Network::embedded().has_head(),
+            NetHeader::parse(NET_BYTES).unwrap().0.version == VERSION_DENSE
+        );
         assert!(!NetHeader::for_arch(InputArch::Mirrored { king_buckets: 1 }).has_head());
         let good = random_v4_bytes(1, 3);
         assert_eq!(err(&patched(&good, 20, &[8])), NetError::BadParameters);

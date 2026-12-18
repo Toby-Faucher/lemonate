@@ -1,0 +1,334 @@
+{
+  "schema": 1,
+  "net": "net14h",
+  "architecture": "v4: v3 inputs (768 -> 512 per perspective, king-mirrored, 1 king bucket) -> pairwise product (neuron i x neuron i+256) -> per-output-bucket dense head 16 -> 32 -> 1 in int8/int32 (8 output buckets by piece count). Trained from scratch (random init), not grown from net 13.",
+  "note": "Net 13's data and recipe (net 13's mix: older 120.9M, v2 rows with the relabelled boards' originals removed, 72.2M Lichess, 79.9M Stockfish-relabelled; 468,630,325 positions, 10 epochs) with the v4 architecture of PR #312 (`--arch v4`) instead of v3, from random init (a warm start from net 13, `--init-ft`, was not tried: the pairwise product multiplies neurons that net 13 trained one at a time).",
+  "sprt": {
+    "id": "0314-external-ab-net13-net14h",
+    "result": "external A/B vs Stockfish 2700 (the gate for nets): see research/experiments/0314-external-ab-net13-net14h. No self-play SPRT."
+  },
+  "data": {
+    "total_records": 468630325,
+    "dirs": [
+      {
+        "path": "batch7",
+        "files": 1711,
+        "records": 15957012,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "note": "bin/datagen-net6 on bawn was built 2026-11-29 09:27, after net 6; it is probably this binary, but that was not recorded",
+          "flags": "--nodes 5000 --seed 7 --threads 4 --chunk 100 --games 2000000 (batch7.log header; other flags at the defaults of that build)"
+        }
+      },
+      {
+        "path": "pool7/node1/data",
+        "files": 401,
+        "records": 3735460,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "flags": "batch-pool job nnue7, seeds 7001/7003/7004 across node1, node3 and proxmox (0068 hypothesis); which host used which seed was not recorded"
+        }
+      },
+      {
+        "path": "pool7/node3/data",
+        "files": 574,
+        "records": 5350870,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "flags": "batch-pool job nnue7, seeds 7001/7003/7004 across node1, node3 and proxmox (0068 hypothesis); which host used which seed was not recorded"
+        }
+      },
+      {
+        "path": "pool7/proxmox/data",
+        "files": 3831,
+        "records": 35766099,
+        "datagen": {
+          "commit": "unknown",
+          "binary": "unknown",
+          "scored_by": "net 6 (0068 hypothesis)",
+          "flags": "batch-pool job nnue7, seeds 7001/7003/7004 across node1, node3 and proxmox (0068 hypothesis); which host used which seed was not recorded"
+        }
+      },
+      {
+        "path": "net8-set/e",
+        "files": 1055,
+        "records": 19878216,
+        "datagen": {
+          "commit": "bb2fd09",
+          "binary": "bin/datagen-net8-native (bawn) and bin/datagen-net8-musl (Proxmox), both from main bb2fd09 incl. #179; native and musl bytes verified equal on 251 positions",
+          "scored_by": "net 7",
+          "note": "The 0099 text says main at 5800e2e; the binaries were built 2026-12-13 11:36 from bb2fd09 (ledger), before 5800e2e existed (16:00), so bb2fd09 is the datagen commit.",
+          "flags": "--out batch8 --games 600000 --chunk 200 --nodes 5000 --threads 4 --seed 8001 (batch8.log header); run as taskset -c 16-19 nice -n 19 ionice -c3",
+          "chunks_note": "Still growing after the net 8 run started; net 8 read the first 1055 chunks (manifest)."
+        }
+      },
+      {
+        "path": "net8-set/p",
+        "files": 1736,
+        "records": 32701892,
+        "datagen": {
+          "commit": "bb2fd09",
+          "binary": "bin/datagen-net8-native (bawn) and bin/datagen-net8-musl (Proxmox), both from main bb2fd09 incl. #179; native and musl bytes verified equal on 251 positions",
+          "scored_by": "net 7",
+          "note": "The 0099 text says main at 5800e2e; the binaries were built 2026-12-13 11:36 from bb2fd09 (ledger), before 5800e2e existed (16:00), so bb2fd09 is the datagen commit.",
+          "flags": "--out batch8p --games 600000 --chunk 200 --nodes 5000 --threads 16 --seed 8201 (batch8p.log header); run as taskset -c 0-15 nice -n 19",
+          "chunks_note": "Stopped at 20:00 on 2026-12-13 with 1736 chunks; all of them went into net 8."
+        }
+      },
+      {
+        "path": "net8-set/x",
+        "files": 400,
+        "records": 7554518,
+        "datagen": {
+          "commit": "bb2fd09",
+          "binary": "bin/datagen-net8-native (bawn) and bin/datagen-net8-musl (Proxmox), both from main bb2fd09 incl. #179; native and musl bytes verified equal on 251 positions",
+          "scored_by": "net 7",
+          "note": "The 0099 text says main at 5800e2e; the binaries were built 2026-12-13 11:36 from bb2fd09 (ledger), before 5800e2e existed (16:00), so bb2fd09 is the datagen commit.",
+          "flags": "job nnue8 on the Proxmox batch slot: --games 600000 --nodes 5000 --threads 8 --seed 8101; chunk size not recorded; chunks pulled to bawn with sha256 checks by bin/pool8-sync.sh"
+        }
+      },
+      {
+        "path": "mixr13-v2/mixb-v2e",
+        "files": 2838,
+        "records": 34923022,
+        "datagen": {
+          "commit": "fb60ab4",
+          "scored_by": "net 9",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9201, the E-core run v2-e (final 2838 chunks); a directory of symlinks to the chunks of that run; net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), same files as net 11d's"
+        }
+      },
+      {
+        "path": "mixr13-v2/mixb-v2e2",
+        "files": 1512,
+        "records": 18508557,
+        "datagen": {
+          "commit": "0ae0124",
+          "scored_by": "net 10e",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9501, the E-core run v2-e2 up to 15:34; a directory of symlinks to the chunks of that run; net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), same files as net 11d's"
+        }
+      },
+      {
+        "path": "mixr13-v2/mixb-v2p",
+        "files": 4041,
+        "records": 49698104,
+        "datagen": {
+          "commit": "0ae0124",
+          "scored_by": "net 10e",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9401, the P-core run v2-p up to 15:34; a directory of symlinks to the chunks of that run; net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), same files as net 11d's"
+        }
+      },
+      {
+        "path": "mixr13-v2/mixb-n1",
+        "files": 236,
+        "records": 2904360,
+        "datagen": {
+          "commit": "fb60ab4",
+          "scored_by": "net 9",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9301, node1 job dg-v2b (generic x86-64-v2 static build); a directory of symlinks to the chunks of that run; net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), same files as net 11d's"
+        }
+      },
+      {
+        "path": "mixr13-v2/mixb-n3",
+        "files": 671,
+        "records": 8166460,
+        "datagen": {
+          "commit": "fb60ab4",
+          "scored_by": "net 9",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9302, node3 job dg-v2; a directory of symlinks to the chunks of that run; net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), same files as net 11d's"
+        }
+      },
+      {
+        "path": "mixr13-v2/mixb-n1b",
+        "files": 302,
+        "records": 3613546,
+        "datagen": {
+          "commit": "0ae0124",
+          "scored_by": "net 10e",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9601, node1 job dg-n10e (generic build); a directory of symlinks to the chunks of that run; net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), same files as net 11d's"
+        }
+      },
+      {
+        "path": "mixr13-v2/mixb-n3b",
+        "files": 544,
+        "records": 6649639,
+        "datagen": {
+          "commit": "0ae0124",
+          "scored_by": "net 10e",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "seed 9602, node3 job dg-n10e; a directory of symlinks to the chunks of that run; net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), same files as net 11d's"
+        }
+      },
+      {
+        "path": "mixr13-v2/mixe-e3",
+        "files": 2789,
+        "records": 34828987,
+        "datagen": {
+          "commit": "e511b62",
+          "scored_by": "net 11b (the engine of main e511b62)",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "v2-e3, seed 9901, E-cores; a directory of symlinks to the chunks of that run at 23:00; net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), symlinks"
+        }
+      },
+      {
+        "path": "mixr13-v2/mixe-p2",
+        "files": 971,
+        "records": 12206425,
+        "datagen": {
+          "commit": "e511b62",
+          "scored_by": "net 11b (the engine of main e511b62)",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "v2-p2, seed 9801, P-cores; a directory of symlinks to the chunks of that run at 23:00; net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), symlinks"
+        }
+      },
+      {
+        "path": "mixr13-v2/mixe-px",
+        "files": 313,
+        "records": 3976283,
+        "datagen": {
+          "commit": "e511b62",
+          "scored_by": "net 11b (the engine of main e511b62)",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "Proxmox job dg-n11b, seed 9701; a directory of symlinks to the chunks of that run at 23:00; net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), symlinks"
+        }
+      },
+      {
+        "path": "mixr13-v2/mixe-n1c",
+        "files": 203,
+        "records": 2521534,
+        "datagen": {
+          "commit": "e511b62",
+          "scored_by": "net 11b (the engine of main e511b62)",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "node1 job dg-n11b, seed 9702 (generic x86-64-v2 build); a directory of symlinks to the chunks of that run at 23:00; net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), symlinks"
+        }
+      },
+      {
+        "path": "mixr13-v2/mixe-n3c",
+        "files": 348,
+        "records": 4337209,
+        "datagen": {
+          "commit": "e511b62",
+          "scored_by": "net 11b (the engine of main e511b62)",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000 (the other flags at their defaults of that build)",
+          "note": "node3 job dg-n11b, seed 9703; a directory of symlinks to the chunks of that run at 23:00; net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), symlinks"
+        }
+      },
+      {
+        "path": "mixr13-v2/mixe-n1d",
+        "datagen": {
+          "commit": "e511b62",
+          "scored_by": "net 11b (the engine of main e511b62)",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000",
+          "note": "node1 / node3 job dg-n11b2 (seeds 9712 / 9713, 1 thread each, collected 11:55 2026-12-16); net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), symlinks"
+        },
+        "files": 374,
+        "records": 4696817
+      },
+      {
+        "path": "mixr13-v2/mixe-n3d",
+        "datagen": {
+          "commit": "e511b62",
+          "scored_by": "net 11b (the engine of main e511b62)",
+          "flags": "--nodes 20000 --soft-nodes 1700 --resign-score 1000",
+          "note": "node1 / node3 job dg-n11b2 (seeds 9712 / 9713, 1 thread each, collected 11:55 2026-12-16); net 13: a copy of the chunk files (or a link where no board of the file was relabelled) without the rows whose board is in the Stockfish-relabelled set mixr-relabel (research/nnue/build_mixr.py); snapshot of 2026-12-16 11:56 (net 11e's), symlinks"
+        },
+        "files": 690,
+        "records": 8570028
+      },
+      {
+        "path": "mixe-lichess",
+        "files": 18,
+        "records": 72167778,
+        "datagen": {
+          "commit": "15deb0e",
+          "scored_by": "Stockfish (Lichess evaluation database, CC0, https://database.lichess.org/lichess_db_eval.jsonl.zst, downloaded 2026-12-15, sha256 55d6c50ce86a6a45bb65e1938763fbb0270bd9b099c46872f6522a521078233a)",
+          "flags": "import-lichess-evals --shards 64 (cp_scale 0.94, max_score 4000, mate positions skipped)",
+          "note": "symlinks to lichess-evals/data/shard-0000.bin .. shard-0017.bin; every record has result 3 (no game result)"
+        }
+      },
+      {
+        "path": "mixr13-relabel",
+        "files": 13538,
+        "records": 79917509,
+        "datagen": {
+          "commit": "fd81aab (relabel-stockfish, #279)",
+          "scored_by": "Stockfish 15.1 (bench/stockfish.nix, nn-ad9b42354671), go nodes 5000, one search thread per process",
+          "flags": "relabel-stockfish --nodes 5000 --rate 0.35 --seed 20261216 --shuffle (cp_scale 0.94, max_score 4000; dropped: in check, dead draw, best move a capture or promotion, mate)",
+          "note": "outputs of the E-core, local all-CPU and Proxmox runs, one PARENT__NAME.bin per v2 chunk file (a 35% sample of its positions, side-to-move relative, castling and en passant unknown), result 3 (no game result); symlinks to relabel-sf5k/ (E-core, local all-CPU and Proxmox runs; relabel and relabel2 jobs) at 01:05 2026-12-17"
+        }
+      }
+    ],
+    "manifests": [
+      {
+        "file": "net7-data.sha256",
+        "sha256": "9190c783bb918fe1d907613f39b3a079e10b15f35ef8fcd6d764d2c7882ce566",
+        "lines": 10380,
+        "kind": "sha256 per chunk",
+        "covers": "batch6, batch7, pool6/*, pool7/* (net 7's 97.6M); net 8 reuses the batch7 and pool7 part"
+      },
+      {
+        "file": "net8-new-data.manifest",
+        "sha256": "c209839e975246b84a1c9057ef9e561fea39816bcda9f5ea68adf9aa75c07e11",
+        "lines": 3191,
+        "kind": "path and size in bytes per chunk (no hashes)",
+        "covers": "the 3191 chunks of batch8 (first 1055), batch8p (1736) and pool8/proxmox/data (400) that net 8 trained on"
+      },
+      {
+        "file": "net11b-data.manifest",
+        "sha256": "51577be465ad75e37aadea22deac42f62952ba92dadb5e854b7fffb2f9982b00",
+        "lines": 10144,
+        "kind": "directory/chunk and size in bytes per v2 chunk (no hashes)",
+        "covers": "the 10,144 v2 chunks of the seven mixb-* directories of net 11b"
+      },
+      {
+        "file": "net11d-data.manifest",
+        "sha256": "601104371220f7338ec4bb259d9813299e7f2472bfb7b02402b6dcdfc0be2b2e",
+        "lines": 2632,
+        "kind": "directory/chunk and size in bytes per newer v2 chunk and per Lichess shard (the shards' sha256 are in lichess-evals/data/SHA256SUMS)",
+        "covers": "the 2,615 newer v2 chunks of the five mixd-* directories and the 17 Lichess shards of net 11d"
+      }
+    ]
+  },
+  "trainer": {
+    "commit": "029be1f (the head of PR #312, nnue/dense-head, merged as 53b2f3e)",
+    "binary": "bin/nnue-trainer-v4-029be1f on bawn, built from that commit (native)",
+    "args": [
+      "--epochs",
+      "10",
+      "--arch",
+      "v4"
+    ],
+    "defaults": "lr 0.001 (x0.3 at 50%, 75%, 90%), wdl 0.25, batch 16384, random init",
+    "script": "bin/netexp-train2.sh net14h --arch v4 (net 13's data dirs: mixr13-v2/*, mixr13-relabel, ...)"
+  },
+  "run": {
+    "threads": 16,
+    "cpus": "0-15",
+    "nice": 5,
+    "comment": "taskset -c 0-15 nice -n 5 TRAINER ARGS on bawn, 2026-12-18 01:14-02:15 MST (3678 s)."
+  },
+  "result": {
+    "wall_s": 3678,
+    "epochs": 10,
+    "final": {
+      "train": 0.008176,
+      "val": 0.008812,
+      "note": "the trainer's own held-out split of that run; not comparable between nets"
+    },
+    "fixed_val": {
+      "note": "not used as a signal: across 9 nets the fixed 1M val file is anti-correlated with Elo (#313), and the scoring of a v4 net was not run"
+    }
+  }
+}
