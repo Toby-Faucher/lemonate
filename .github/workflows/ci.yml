@@ -29,7 +29,7 @@ jobs:
       - name: Test (unit, perft, end-to-end UCI)
         # The runner has AVX2: the NNUE tests must run the AVX2 kernels beside the portable ones.
         env:
-          LEMONATE_REQUIRE_KERNELS: avx2
+          LEMONATE_REQUIRE_KERNELS: sse41,avx2
         run: cargo test --release
       - name: Build both binaries
         run: cargo build --release --bins
@@ -48,7 +48,7 @@ jobs:
       - name: NNUE tests with AVX2 enabled at build time
         env:
           RUSTFLAGS: -C target-feature=+avx2,+bmi2,+popcnt
-          LEMONATE_REQUIRE_KERNELS: avx2
+          LEMONATE_REQUIRE_KERNELS: sse41,avx2
         run: cargo test --release --lib nnue
 
   deep-perft:
