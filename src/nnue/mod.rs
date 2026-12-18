@@ -11,6 +11,12 @@
 //! rows instead of recomputing ([`NnueStack`]). The output combines the side to move's
 //! accumulator with the other side's.
 //!
+//! A v4 net ([`VERSION_DENSE`]) has the v3 inputs and replaces the one output layer per bucket
+//! with a small dense head per bucket ([`Head`]): each perspective's accumulator is clamped to
+//! [0, 1] and its two halves multiplied pairwise (`HIDDEN / 2` products per side, the side to
+//! move's first), then `HIDDEN -> L1 -> L2 -> 1` with clipped-ReLU between the layers, int8
+//! weights and int32 sums. v1-v3 nets load and evaluate exactly as before.
+//!
 //! The net is trained by `src/bin/nnue-trainer` from `src/bin/datagen` data and embedded from
 //! `nets/`; see `research/nnue/README.md`.
 
@@ -43,6 +49,28 @@ pub const QA: i32 = 255;
 pub const QB: i32 = 64;
 /// Net output 1.0 is this many centipawns (the trainer's sigmoid scale).
 pub const SCALE: i32 = 400;
+/// Outputs of the dense head's first layer (v4 nets), per output bucket.
+pub const L1: usize = 16;
+/// Outputs of the dense head's second layer (v4 nets), per output bucket.
+pub const L2: usize = 32;
+/// Quantisation of the dense head's activations: 1.0 is stored as `Q_ACT` (u8). The pairwise
+/// product of two clamped accumulators `a * b` (each at most `QA` = 255) is stored as
+/// `(a * b + 256) >> 9`, which is at most 127: `255 * 255 / 512 = 127.0`.
+pub const Q_ACT: i32 = 127;
+/// Quantisation of the dense head's weights: 1.0 is stored as `Q_HEAD` (i8, so at most
+/// `127 / 64 = 1.98`, the trainer's clip). A layer's sum is at `Q_ACT * Q_HEAD`; shifting it
+/// right by [`HEAD_SHIFT`] brings it back to `Q_ACT`. Biases are i32 at `Q_ACT * Q_HEAD`.
+pub const Q_HEAD: i32 = 64;
+/// `log2(Q_HEAD)`.
+pub const HEAD_SHIFT: u32 = 6;
+/// Shift that turns the product of two clamped accumulators into a [`Q_ACT`] activation
+/// (rounded to nearest).
+pub const PAIR_SHIFT: u32 = 9;
+/// Largest dense-head bias magnitude a net may hold (2^24, about 1,000 times the trainer's largest,
+/// 1.98 x 8,128): with the at most `HIDDEN * 127 * 128` of a layer's products every sum, and
+/// the rounding offset added to it, stays far inside i32.
+pub const MAX_HEAD_BIAS: i32 = 1 << 24;
+const _: () = assert!(1 << HEAD_SHIFT == Q_HEAD && (QA * QA) >> PAIR_SHIFT == Q_ACT);
 
 /// File name of the embedded net, under `nets/`.
 pub const NET_NAME: &str = "lemonate-1.nnue";
@@ -167,6 +195,8 @@ const MAGIC: [u8; 4] = *b"LMNN";
 pub const VERSION: u16 = 2;
 /// The format with horizontally mirrored inputs and optional king buckets, see [`InputArch`].
 pub const VERSION_MIRRORED: u16 = 3;
+/// The v3 inputs with a dense head per output bucket instead of one output layer, see [`Head`].
+pub const VERSION_DENSE: u16 = 4;
 /// `bucket_scheme` value: one output layer for every position.
 pub const SCHEME_NONE: u8 = 0;
 /// `bucket_scheme` value: `(piece count - 2) / 4`, see [`bucket`].
@@ -186,17 +216,23 @@ pub const MAX_OUTPUT_WEIGHT: i16 = 127;
 /// ```text
 ///  0  magic "LMNN"        4  version u16 = 2 or 3 6  inputs u16 = 768 * king_buckets
 ///  8  hidden u16         10  buckets u16         12  qa i16, qb i16, scale i16
-/// 18  bucket_scheme u8   19  king_buckets u8 (v3: 1, 2 or 4; v2: 0)
-/// 20  reserved [u8; 12] = 0
+/// 18  bucket_scheme u8   19  king_buckets u8 (v3, v4: 1, 2 or 4; v2: 0)
+/// 20  reserved [u8; 12] = 0 (v4: l1 u16 = L1, l2 u16 = L2, then [u8; 8] = 0)
 /// ```
 ///
 /// Version 2 has the plain inputs, version 3 the mirrored ones with `king_buckets` input blocks
-/// (see [`InputArch`]); the feature weights are then `[king bucket][768][hidden]`.
+/// (see [`InputArch`]); the feature weights are then `[king bucket][768][hidden]`. Version 4
+/// has the v3 inputs and a dense head ([`Head`]).
 ///
 /// The payload follows as i16 words: feature weights `[inputs][hidden]`, feature bias
 /// `[hidden]`, output weights `[buckets][2 * hidden]` (side to move first), output bias
 /// `[buckets]`. A file without the magic is a v1 net: no header, one bucket, and a size that
 /// is 256 hidden (394,754 bytes); other widths need v2.
+///
+/// A v4 payload has the same feature weights and bias (i16), and then, instead of the output
+/// layer, per bucket (`buckets` = 8, `hidden` = `HIDDEN`): L1 weights `[L1][hidden]` i8, L1 bias
+/// `[L1]` i32, L2 weights `[L2][L1]` i8, L2 bias `[L2]` i32, output weights `[L2]` i8, output
+/// bias i32 (all little-endian).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetHeader {
     pub version: u16,
@@ -224,6 +260,11 @@ pub enum NetError {
     BadParameters,
     /// More hidden neurons than this build has.
     HiddenTooLarge(usize),
+    /// A dense-head (v4) net whose hidden width is not this build's: its pairwise products
+    /// pair neuron `i` with `i + HIDDEN / 2`, so it cannot be zero-padded.
+    HeadHidden(usize),
+    /// A dense-head bias outside +-MAX_HEAD_BIAS: its layer's sum could leave i32.
+    HeadBiasRange(i32),
     /// A bucket count or scheme this build cannot use.
     BadBuckets,
     /// An output weight outside +-MAX_OUTPUT_WEIGHT: its product with an accumulator would wrap i16.
@@ -251,6 +292,13 @@ impl std::fmt::Display for NetError {
             }
             NetError::HiddenTooLarge(h) => {
                 write!(f, "net has {h} hidden neurons, this build has {HIDDEN}")
+            }
+            NetError::HeadHidden(h) => write!(
+                f,
+                "dense-head net has {h} hidden neurons, this build needs exactly {HIDDEN}"
+            ),
+            NetError::HeadBiasRange(b) => {
+                write!(f, "dense-head bias {b} is outside +-{MAX_HEAD_BIAS}")
             }
             NetError::BadBuckets => write!(f, "unsupported output bucket count or scheme"),
             NetError::OutputWeightRange(w) => {
@@ -305,9 +353,23 @@ impl NetHeader {
         }
     }
 
+    /// The header of a v4 net (dense head) in this build's architecture with the v3 inputs of
+    /// `king_buckets` king buckets.
+    pub const fn dense(king_buckets: u8) -> NetHeader {
+        NetHeader {
+            version: VERSION_DENSE,
+            ..NetHeader::for_arch(InputArch::Mirrored { king_buckets })
+        }
+    }
+
+    /// The net has a dense head ([`Head`]) instead of one output layer per bucket.
+    pub const fn has_head(&self) -> bool {
+        self.version == VERSION_DENSE
+    }
+
     /// The input feature set this header describes (valid after [`parse`](Self::parse)).
     pub const fn arch(&self) -> InputArch {
-        if self.version == VERSION_MIRRORED {
+        if self.version == VERSION_MIRRORED || self.version == VERSION_DENSE {
             InputArch::Mirrored {
                 king_buckets: self.king_buckets,
             }
@@ -328,11 +390,15 @@ impl NetHeader {
         b[16..18].copy_from_slice(&self.scale.to_le_bytes());
         b[18] = self.bucket_scheme;
         b[19] = self.king_buckets;
+        if self.has_head() {
+            b[20..22].copy_from_slice(&(L1 as u16).to_le_bytes());
+            b[22..24].copy_from_slice(&(L2 as u16).to_le_bytes());
+        }
         b
     }
 
-    /// Number of i16 words in the payload of a net with this header (u64: no overflow on 32-bit
-    /// targets, whatever the header claims).
+    /// Number of i16 words in the payload of a v1-v3 net with this header (u64: no overflow on
+    /// 32-bit targets, whatever the header claims).
     pub fn payload_words(&self) -> u64 {
         let (i, h, b) = (
             u64::from(self.inputs),
@@ -340,6 +406,20 @@ impl NetHeader {
             u64::from(self.buckets),
         );
         i * h + h + b * 2 * h + b
+    }
+
+    /// Number of bytes in the payload of a net with this header (v4: the i16 feature weights
+    /// and bias, then the dense head, see [`NetHeader`]).
+    pub fn payload_bytes(&self) -> u64 {
+        if !self.has_head() {
+            return 2 * self.payload_words();
+        }
+        let (i, h, b) = (
+            u64::from(self.inputs),
+            u64::from(self.hidden),
+            u64::from(self.buckets),
+        );
+        2 * (i * h + h) + b * head_bucket_bytes(h)
     }
 
     /// Split `bytes` into its header and payload. A file without the magic is read as v1:
@@ -377,8 +457,17 @@ impl NetHeader {
         };
         let kb_ok = match header.version {
             VERSION => header.king_buckets == 0,
-            VERSION_MIRRORED => matches!(header.king_buckets, 1 | 2 | 4),
+            VERSION_MIRRORED | VERSION_DENSE => matches!(header.king_buckets, 1 | 2 | 4),
             v => return Err(NetError::BadVersion(v)),
+        };
+        // v4 stores its head sizes in the first reserved bytes; they must be this build's.
+        let reserved = if header.has_head() {
+            if u16_at(20) != L1 as u16 || u16_at(22) != L2 as u16 {
+                return Err(NetError::BadParameters);
+            }
+            24
+        } else {
+            20
         };
         let current = NetHeader::current();
         if !kb_ok
@@ -386,19 +475,125 @@ impl NetHeader {
             || header.qa != current.qa
             || header.qb != current.qb
             || header.scale != current.scale
-            || bytes[20..HEADER_SIZE].iter().any(|&b| b != 0)
+            || bytes[reserved..HEADER_SIZE].iter().any(|&b| b != 0)
         {
             return Err(NetError::BadParameters);
         }
         let payload = &bytes[HEADER_SIZE..];
         if header.hidden == 0
             || header.buckets == 0
-            || payload.len() as u64 != 2 * header.payload_words()
+            || payload.len() as u64 != header.payload_bytes()
         {
             return Err(NetError::BadSize);
         }
         Ok((header, payload))
     }
+}
+
+/// Bytes of one output bucket's dense head in a v4 file of hidden width `h`.
+const fn head_bucket_bytes(h: u64) -> u64 {
+    let (l1, l2) = (L1 as u64, L2 as u64);
+    l1 * h + 4 * l1 + l2 * l1 + 4 * l2 + l2 + 4
+}
+
+/// The dense head of a v4 net, one per output bucket: the pairwise products of both
+/// perspectives' clamped accumulators (`HIDDEN` u8 at [`Q_ACT`], the side to move's half first)
+/// go through `L1` neurons, clipped ReLU, `L2` neurons, clipped ReLU and one output. Weights are
+/// i8 at [`Q_HEAD`] and biases i32 at `Q_ACT * Q_HEAD`; every sum is exact in i32 (at most
+/// `HIDDEN * 127 * 128` plus a bias of at most [`MAX_HEAD_BIAS`], which the loader checks).
+#[derive(Clone)]
+#[repr(C, align(64))]
+pub struct Head {
+    l1_weights: [[[i8; HIDDEN]; L1]; BUCKETS],
+    l1_bias: [[i32; L1]; BUCKETS],
+    l2_weights: [[[i8; L1]; L2]; BUCKETS],
+    /// `l2_weights` rearranged for [`simd::l2`] (see [`simd::L2Pairs`]).
+    l2_pairs: [simd::L2Pairs; BUCKETS],
+    l2_bias: [[i32; L2]; BUCKETS],
+    out_weights: [[i8; L2]; BUCKETS],
+    out_bias: [i32; BUCKETS],
+}
+
+impl Head {
+    /// The head output of bucket `bucket`, at `Q_ACT * Q_HEAD`, from the side to move's
+    /// accumulator `us` and the other one, `them`.
+    #[inline]
+    fn forward(&self, simd: Simd, us: &Row, them: &Row, bucket: usize) -> i32 {
+        let mut x = simd::Bytes([0; HIDDEN]);
+        simd::pairwise(simd, us, them, &mut x);
+        let z1 = simd::l1(simd, &x, &self.l1_weights[bucket], &self.l1_bias[bucket]);
+        let h1 = z1.map(crelu);
+        let z2 = simd::l2(simd, &h1, &self.l2_pairs[bucket], &self.l2_bias[bucket]);
+        let h2 = z2.map(crelu);
+        self.out_bias[bucket] + dot_u8_i8(&h2, &self.out_weights[bucket])
+    }
+
+    /// Every bias of every bucket.
+    fn biases(&self) -> impl Iterator<Item = &i32> {
+        self.l1_bias
+            .iter()
+            .flatten()
+            .chain(self.l2_bias.iter().flatten())
+            .chain(&self.out_bias)
+    }
+
+    /// Reads a v4 head (`BUCKETS` buckets at `HIDDEN`; the caller checked the size).
+    fn from_bytes(bytes: &[u8]) -> Box<Head> {
+        debug_assert_eq!(
+            bytes.len() as u64,
+            BUCKETS as u64 * head_bucket_bytes(HIDDEN as u64)
+        );
+        // SAFETY: Head is plain integer arrays, for which all-zero bits are a valid value.
+        let mut head: Box<Head> = unsafe { Box::new_zeroed().assume_init() };
+        let mut rest = bytes;
+        for b in 0..BUCKETS {
+            for row in head.l1_weights[b].iter_mut() {
+                read_i8s(&mut rest, row);
+            }
+            read_i32s(&mut rest, &mut head.l1_bias[b]);
+            for row in head.l2_weights[b].iter_mut() {
+                read_i8s(&mut rest, row);
+            }
+            head.l2_pairs[b] = simd::l2_pairs(&head.l2_weights[b]);
+            read_i32s(&mut rest, &mut head.l2_bias[b]);
+            read_i8s(&mut rest, &mut head.out_weights[b]);
+            read_i32s(&mut rest, std::slice::from_mut(&mut head.out_bias[b]));
+        }
+        head
+    }
+}
+
+/// Fills `dst` from the front of `src` and advances `src` past what was read.
+fn read_i8s(src: &mut &[u8], dst: &mut [i8]) {
+    let (now, rest) = src.split_at(dst.len());
+    for (d, &b) in dst.iter_mut().zip(now) {
+        *d = b as i8;
+    }
+    *src = rest;
+}
+
+/// Fills `dst` with little-endian i32 from the front of `src` and advances `src`.
+fn read_i32s(src: &mut &[u8], dst: &mut [i32]) {
+    let (now, rest) = src.split_at(4 * dst.len());
+    for (d, b) in dst.iter_mut().zip(now.as_chunks::<4>().0) {
+        *d = i32::from_le_bytes(*b);
+    }
+    *src = rest;
+}
+
+/// Clipped ReLU of a layer sum at `Q_ACT * Q_HEAD`: the activation at `Q_ACT`, the sum / 64
+/// rounded to nearest and clamped to `[0, 127]`.
+#[inline(always)]
+fn crelu(z: i32) -> u8 {
+    ((z + (1 << (HEAD_SHIFT - 1))) >> HEAD_SHIFT).clamp(0, Q_ACT) as u8
+}
+
+#[inline(always)]
+fn dot_u8_i8(x: &[u8], w: &[i8]) -> i32 {
+    x.iter()
+        .zip(w)
+        .map(|(&x, &w)| i32::from(x) * i32::from(w))
+        .sum()
 }
 
 /// The quantised network. File layout: see [`NetHeader`]. Smaller or older nets are widened on
@@ -414,6 +609,8 @@ pub struct Network {
     arch: InputArch,
     /// The kernels this net runs (the CPU's best, [`Simd::detect`]).
     simd: Simd,
+    /// A v4 net's dense head, used instead of the output layer (all zero then).
+    head: Option<Box<Head>>,
 }
 
 impl Network {
@@ -431,15 +628,27 @@ impl Network {
             (SCHEME_MATERIAL, BUCKETS) => false,
             _ => return Err(NetError::BadBuckets),
         };
-        let mut words = payload
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| i16::from_le_bytes(*b));
-        let mut next = move || words.next().expect("payload size checked");
+        if header.has_head() && hidden != HIDDEN {
+            // The pairwise products pair neuron i with i + HIDDEN / 2: no zero padding.
+            return Err(NetError::HeadHidden(hidden));
+        }
+        if header.has_head() && replicate {
+            return Err(NetError::BadBuckets);
+        }
+        let ft_bytes = 2 * (arch.inputs() * hidden + hidden);
+        let (ft, rest) = payload.split_at(ft_bytes);
+        let words = |b: &[u8]| -> Vec<i16> {
+            b.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b))
+                .collect()
+        };
+        let mut ft_words = words(ft).into_iter();
+        let mut next = move || ft_words.next().expect("payload size checked");
         // SAFETY: Network is plain i16 arrays, for which all-zero bits are a valid value, an
-        // `InputArch`, for which they are `Plain`, and a `Simd`, for which they are `Scalar`
-        // (both set below).
+        // `InputArch`, for which they are `Plain`, a `Simd`, for which they are `Scalar` (both
+        // set below), and an `Option<Box<Head>>`, for which they are `None`.
         let mut net: Box<Network> = unsafe { Box::new_zeroed().assume_init() };
         net.arch = arch;
         net.simd = Simd::detect();
@@ -449,6 +658,20 @@ impl Network {
         net.feature_bias[..hidden]
             .iter_mut()
             .for_each(|w| *w = next());
+        if header.has_head() {
+            let head = Head::from_bytes(rest);
+            if let Some(&b) = head
+                .biases()
+                .find(|b| b.unsigned_abs() > MAX_HEAD_BIAS as u32)
+            {
+                return Err(NetError::HeadBiasRange(b));
+            }
+            net.head = Some(head);
+            net.check_accumulator_range(hidden)?;
+            return Ok(net);
+        }
+        let mut out_words = words(rest).into_iter();
+        let mut next = move || out_words.next().expect("payload size checked");
         for row in net.output_weights[..buckets].iter_mut() {
             row[..hidden].iter_mut().for_each(|w| *w = next());
             row[HIDDEN..HIDDEN + hidden]
@@ -586,8 +809,17 @@ impl Network {
 
     /// Output in centipawns for the side whose accumulator is `us`, from output layer `bucket`.
     pub fn output(&self, us: &[i16; HIDDEN], them: &[i16; HIDDEN], bucket: usize) -> i32 {
+        if let Some(head) = &self.head {
+            let out = head.forward(self.simd, us, them, bucket);
+            return (i64::from(out) * i64::from(SCALE) / i64::from(Q_ACT * Q_HEAD)) as i32;
+        }
         let (a, b) = simd::screlu_pair(self.simd, us, them, &self.output_weights[bucket]);
         self.scale_output(a, b, bucket)
+    }
+
+    /// The net has a dense head (a v4 net).
+    pub fn has_head(&self) -> bool {
+        self.head.is_some()
     }
 
     /// Centipawns from the two halves of the output layer (see [`simd::screlu_pair`]).
@@ -865,6 +1097,11 @@ impl NnueStack {
         if e.fresh != [false; 2] || e.king_moved != [false; 2] || prev.fresh != [true; 2] {
             return None;
         }
+        if self.net.head.is_some() {
+            // The dense head reads the whole accumulators: update them, then run it.
+            update(self.net, &prev.acc, e, [true; 2], None);
+            return Some(e.acc.evaluate(self.net, stm, bucket));
+        }
         update(self.net, &prev.acc, e, [true; 2], Some((stm, bucket)))
     }
 
@@ -1120,6 +1357,7 @@ mod tests {
         copy.output_bias = net.output_bias;
         copy.arch = net.arch;
         copy.simd = simd;
+        copy.head = net.head.clone();
         Box::leak(copy)
     }
 
@@ -1852,7 +2090,7 @@ mod tests {
         assert_eq!(err(&good[..10]), NetError::BadSize);
         assert_eq!(err(&[1, 2, 3]), NetError::UnknownFormat);
         assert_eq!(err(&LEGACY[..LEGACY.len() - 2]), NetError::UnknownFormat);
-        assert_eq!(err(&patched(&good, 4, &[4, 0])), NetError::BadVersion(4));
+        assert_eq!(err(&patched(&good, 4, &[5, 0])), NetError::BadVersion(5));
         // A v2 header with a king bucket count, or a v3 header with 768 inputs and none.
         assert_eq!(err(&patched(&good, 19, &[1])), NetError::BadParameters);
         assert_eq!(err(&patched(&good, 4, &[3, 0])), NetError::BadParameters);
@@ -2130,5 +2368,234 @@ mod tests {
         let start = Board::from_fen(fens[7]).unwrap();
         let legacy = Network::from_bytes(LEGACY).unwrap();
         assert_ne!(net.evaluate(&start), legacy.evaluate(&start));
+    }
+
+    /// A v4 net (dense head) with `king_buckets` king buckets and random weights from `seed`:
+    /// the feature transformer as in [`random_v3_bytes`], head weights anywhere in i8 and biases
+    /// that put the clipped ReLUs on both sides of their range.
+    fn random_v4_bytes(king_buckets: u8, seed: u64) -> Vec<u8> {
+        let header = NetHeader::dense(king_buckets);
+        let mut rng = Rng(seed | 1);
+        let mut v = header.to_bytes().to_vec();
+        let i32s = |v: &mut Vec<u8>, rng: &mut Rng, n: usize, r: i32| {
+            for _ in 0..n {
+                let x = rng.below(2 * r as usize + 1) as i32 - r;
+                v.extend_from_slice(&x.to_le_bytes());
+            }
+        };
+        for _ in 0..usize::from(header.inputs) * HIDDEN {
+            v.extend_from_slice(&(rng.below(81) as i16 - 40).to_le_bytes());
+        }
+        for _ in 0..HIDDEN {
+            v.extend_from_slice(&(rng.below(301) as i16).to_le_bytes());
+        }
+        for _ in 0..BUCKETS {
+            // Small L1 weights, so the sums do not all saturate the clipped ReLU.
+            v.extend((0..L1 * HIDDEN).map(|_| (rng.below(13) as i8 - 6) as u8));
+            i32s(&mut v, &mut rng, L1, 20_000);
+            v.extend((0..L2 * L1).map(|_| rng.next() as u8));
+            i32s(&mut v, &mut rng, L2, 200_000);
+            v.extend((0..L2).map(|_| rng.next() as u8));
+            i32s(&mut v, &mut rng, 1, 50_000);
+        }
+        assert_eq!(v.len() as u64, HEADER_SIZE as u64 + header.payload_bytes());
+        v
+    }
+
+    /// The dense head of bucket `b` from the accumulators, straight from the documented
+    /// arithmetic in i64: the reference the kernels are checked against.
+    fn reference_head(net: &Network, acc: &Accumulator, stm: Color, b: usize) -> i32 {
+        let head = net.head.as_ref().unwrap();
+        let half = HIDDEN / 2;
+        let mut x = Vec::with_capacity(HIDDEN);
+        for side in [stm, stm.opposite()] {
+            let a = &acc.v[side as usize];
+            for i in 0..half {
+                let p = i64::from(a[i]).clamp(0, 255) * i64::from(a[i + half]).clamp(0, 255);
+                x.push((p + 256) / 512);
+            }
+        }
+        let layer = |input: &[i64], w: &[i8], bias: i32| {
+            i64::from(bias)
+                + input
+                    .iter()
+                    .zip(w)
+                    .map(|(x, &w)| x * i64::from(w))
+                    .sum::<i64>()
+        };
+        let act = |z: i64| (z + 32).div_euclid(64).clamp(0, 127);
+        let h1: Vec<i64> = (0..L1)
+            .map(|j| act(layer(&x, &head.l1_weights[b][j], head.l1_bias[b][j])))
+            .collect();
+        let h2: Vec<i64> = (0..L2)
+            .map(|j| act(layer(&h1, &head.l2_weights[b][j], head.l2_bias[b][j])))
+            .collect();
+        let out = layer(&h2, &head.out_weights[b], head.out_bias[b]);
+        (out * 400 / (127 * 64)) as i32
+    }
+
+    /// The v4 header: version 4, the head sizes in bytes 20-23, the v3 inputs; files with
+    /// other head sizes, non-zero reserved bytes, another size or another hidden width are
+    /// rejected.
+    #[test]
+    fn v4_headers_round_trip_and_bad_ones_are_rejected() {
+        for kb in [1u8, 2, 4] {
+            let bytes = random_v4_bytes(kb, 3);
+            let (h, _) = NetHeader::parse(&bytes).unwrap();
+            assert_eq!(h, NetHeader::dense(kb));
+            assert_eq!((h.version, h.has_head()), (VERSION_DENSE, true));
+            assert_eq!(h.arch(), InputArch::Mirrored { king_buckets: kb });
+            assert_eq!(&bytes[20..24], &[L1 as u8, 0, L2 as u8, 0]);
+            let net = Network::from_bytes(&bytes).unwrap();
+            assert!(net.has_head());
+            assert_eq!(net.arch(), InputArch::Mirrored { king_buckets: kb });
+        }
+        assert!(!Network::embedded().has_head());
+        assert!(!NetHeader::for_arch(InputArch::Mirrored { king_buckets: 1 }).has_head());
+        let good = random_v4_bytes(1, 3);
+        assert_eq!(err(&patched(&good, 20, &[8])), NetError::BadParameters);
+        assert_eq!(err(&patched(&good, 22, &[16])), NetError::BadParameters);
+        assert_eq!(err(&patched(&good, 24, &[1])), NetError::BadParameters);
+        assert_eq!(err(&patched(&good, 19, &[0])), NetError::BadParameters);
+        assert_eq!(err(&good[..good.len() - 1]), NetError::BadSize);
+        // The last 4 bytes are the last bucket's output bias.
+        let at = good.len() - 4;
+        let big = MAX_HEAD_BIAS + 1;
+        assert_eq!(
+            err(&patched(&good, at, &big.to_le_bytes())),
+            NetError::HeadBiasRange(big)
+        );
+        let edge = patched(&good, at, &(-MAX_HEAD_BIAS).to_le_bytes());
+        Network::from_bytes(&edge).unwrap();
+        let mut long = good.clone();
+        long.push(0);
+        assert_eq!(err(&long), NetError::BadSize);
+        // A narrower dense-head net of the right size for its header is still refused.
+        let narrow = NetHeader {
+            hidden: (HIDDEN - 64) as u16,
+            ..NetHeader::dense(1)
+        };
+        let mut bytes = narrow.to_bytes().to_vec();
+        bytes.resize(HEADER_SIZE + narrow.payload_bytes() as usize, 0);
+        assert_eq!(err(&bytes), NetError::HeadHidden(HIDDEN - 64));
+    }
+
+    /// The pairwise products and the first head layer give the portable kernels' results on
+    /// random inputs, on accumulators far outside [0, QA] and at the extremes of u8 and i8.
+    #[test]
+    fn dense_head_kernels_match_scalar() {
+        let mut rng = Rng(0x5eed);
+        for round in 0..200 {
+            let (us, them) = (rng.row(), rng.row());
+            let mut x = simd::Bytes([0; HIDDEN]);
+            simd::pairwise(Simd::Scalar, &us, &them, &mut x);
+            assert!(x.0.iter().all(|&v| i32::from(v) <= Q_ACT));
+            let mut w = [[0i8; HIDDEN]; L1];
+            for (j, row) in w.iter_mut().enumerate() {
+                for v in row.iter_mut() {
+                    *v = match round % 3 {
+                        0 => rng.next() as i8,
+                        1 => -128,
+                        _ => {
+                            if j % 2 == 0 {
+                                127
+                            } else {
+                                -128
+                            }
+                        }
+                    };
+                }
+            }
+            if round % 3 != 0 {
+                x.0 = [Q_ACT as u8; HIDDEN];
+            }
+            let bias: [i32; L1] = std::array::from_fn(|_| rng.next() as i32 >> 8);
+            let want = simd::l1(Simd::Scalar, &x, &w, &bias);
+            for simd in kernels() {
+                let mut y = simd::Bytes([0; HIDDEN]);
+                simd::pairwise(simd, &us, &them, &mut y);
+                if round % 3 == 0 {
+                    assert!(x.0 == y.0, "{simd:?}: pairwise products differ");
+                }
+                assert_eq!(simd::l1(simd, &x, &w, &bias), want, "{simd:?}: L1 differs");
+                let h: [u8; L1] = std::array::from_fn(|i| x.0[i * 7 % HIDDEN]);
+                let w2: [[i8; L1]; L2] =
+                    std::array::from_fn(|j| w[j % L1][..L1].try_into().unwrap());
+                let b2: [i32; L2] = std::array::from_fn(|j| bias[j % L1]);
+                let pairs = simd::l2_pairs(&w2);
+                let plain: [i32; L2] = std::array::from_fn(|j| {
+                    b2[j]
+                        + (0..L1)
+                            .map(|i| i32::from(h[i]) * i32::from(w2[j][i]))
+                            .sum::<i32>()
+                });
+                assert_eq!(
+                    simd::l2(simd, &h, &pairs, &b2),
+                    plain,
+                    "{simd:?}: L2 differs"
+                );
+            }
+        }
+    }
+
+    /// A v4 net evaluates every position as the i64 reference of the documented arithmetic
+    /// does, with every kernel set; its incremental evaluation (the search's path) agrees with
+    /// a refresh through king moves, castling, captures and take-backs.
+    #[test]
+    fn v4_evaluation_matches_the_reference_and_is_incremental() {
+        let fens: Vec<&str> = INCREMENTAL_FENS
+            .iter()
+            .chain(&KING_WALK_FENS)
+            .copied()
+            .collect();
+        for kb in [1u8, 4] {
+            let net = leaked(&random_v4_bytes(kb, 0xabc + u64::from(kb)));
+            let mut distinct = std::collections::HashSet::new();
+            for fen in &fens {
+                let board = Board::from_fen(fen).unwrap();
+                let acc = net.refresh(&board);
+                let want = reference_head(net, &acc, board.side_to_move(), board_bucket(&board));
+                for simd in kernels() {
+                    assert_eq!(
+                        with_simd(net, simd).evaluate(&board),
+                        want,
+                        "{simd:?} {fen}"
+                    );
+                }
+                distinct.insert(want);
+            }
+            assert!(
+                distinct.len() > 3,
+                "the random head is too flat to test: {distinct:?}"
+            );
+            check_incremental(net, &fens, 4);
+        }
+    }
+
+    /// Swapping the colours and flipping the board, or mirroring the files, gives the same
+    /// evaluation with a dense head too.
+    #[test]
+    fn v4_evaluation_is_colour_and_mirror_symmetric() {
+        let net = leaked(&random_v4_bytes(2, 5));
+        let pairs = [
+            (
+                "r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R w KQkq - 0 1",
+                "r1bqk2r/ppp1bppp/2n1pn2/3p4/3P4/2P2N2/PP1NBPPP/R1BQK2R b KQkq - 0 1",
+            ),
+            (
+                "8/5k2/8/3Pp3/8/8/2K5/8 w - - 0 1",
+                "8/2k5/8/8/3pP3/8/5K2/8 b - - 0 1",
+            ),
+        ];
+        for (a, b) in pairs {
+            let ea = net.evaluate(&Board::from_fen(a).unwrap());
+            assert_eq!(ea, net.evaluate(&Board::from_fen(b).unwrap()), "{a} vs {b}");
+            let m = mirror_files(a);
+            assert_eq!(
+                ea,
+                net.evaluate(&Board::from_fen(&m).unwrap()),
+                "{a} vs {m}"
+            );
+        }
     }
 }

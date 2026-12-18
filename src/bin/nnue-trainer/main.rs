@@ -31,6 +31,14 @@
 //!   each perspective's board mirrored so its king is on files a-d, and N king buckets (1, 2 or
 //!   4, by that king's rank; default 1) of 768 inputs each. The net is written as a v3 file.
 //!   `--arch v2` (the default) is the plain 768 inputs.
+//! - `--arch v4 [--king-buckets N]`: the v3 inputs with a dense head per output bucket instead
+//!   of one output layer (`lemonate::nnue::Head`): pairwise products of each perspective's
+//!   clamped accumulator halves, then `H -> L1 -> L2 -> 1` with clipped ReLU (see
+//!   [`head_forward`]). The net is written as a v4 file (int8 head weights, int32 biases).
+//! - `--init-ft FILE.f32` (with `--arch v4`): start the feature transformer (first-layer weights
+//!   and bias) from a v3 net's `.f32` with the same king buckets and draw the head at random.
+//! - `--init FILE.f32 --epochs 0 --quant-report FILE.epd`: also print how far the written
+//!   (quantised) net's evaluations are from the float net's on the positions of an EPD file.
 //! - `--init FILE.f32 --grow`: start from a narrower net (any hidden width below this build's
 //!   `H`, read from the file's size) widened so the quantised net computes exactly the same
 //!   function, see [`grow`]. Build with `--features hidden-640` for `H` = 640.
@@ -48,7 +56,8 @@ mod stream;
 
 use lemonate::nnue::data::{ChessBoard, RECORD_SIZE};
 use lemonate::nnue::{
-    BUCKETS, HIDDEN, INPUTS, InputArch, MAX_OUTPUT_WEIGHT, NetHeader, QA, QB, SCALE, bucket,
+    BUCKETS, HIDDEN, INPUTS, InputArch, L1, L2, MAX_OUTPUT_WEIGHT, NetHeader, Q_ACT, Q_HEAD, QA,
+    QB, SCALE, bucket,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -106,6 +115,12 @@ struct Config {
     arch: InputArch,
     /// How the learning rate falls over the run (`--lr-schedule`).
     lr_schedule: LrSchedule,
+    /// A dense head instead of one output layer per bucket (`--arch v4`).
+    head: bool,
+    /// `--init-ft`: a v3 net's `.f32` whose feature transformer a v4 run starts from.
+    init_ft: Option<PathBuf>,
+    /// `--quant-report`: an EPD file to compare the float and the quantised net on.
+    quant_report: Option<PathBuf>,
 }
 
 /// The learning-rate schedule: `Step` is the long-standing default (per epoch), the others are
@@ -156,6 +171,9 @@ impl Default for Config {
             stream_chunk: stream::DEFAULT_CHUNK,
             arch: InputArch::Plain,
             lr_schedule: LrSchedule::Step,
+            head: false,
+            init_ft: None,
+            quant_report: None,
         }
     }
 }
@@ -163,7 +181,8 @@ impl Default for Config {
 const USAGE: &str = "usage: nnue-trainer --data DIR [--data DIR ...] --out FILE [--epochs 40] \
 [--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N] \
 [--init FILE.f32 [--replicate-output | --grow]] [--avg-last N] [--init-sparse] [--loss-power 2.0] \
-[--val FILE.bin] [--dedupe] [--sam-rho 0] [--arch v2|v3] [--king-buckets 1|2|4] \
+[--val FILE.bin] [--dedupe] [--sam-rho 0] [--arch v2|v3|v4] [--king-buckets 1|2|4] \
+[--init-ft FILE.f32] [--quant-report FILE.epd (with --epochs 0)] \
 [--lr-schedule step|cosine|linear] \
 [--stream [--shuffle-buffer 50000000] [--stream-chunk 65536]]
        nnue-trainer --data DIR [--data DIR ...] --stats [--limit N]";
@@ -229,6 +248,8 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             "--val" => cfg.val_file = Some(PathBuf::from(v)),
             "--limit" => cfg.limit = v.parse().map_err(|_| bad.clone())?,
             "--init" => cfg.init = Some(PathBuf::from(v)),
+            "--init-ft" => cfg.init_ft = Some(PathBuf::from(v)),
+            "--quant-report" => cfg.quant_report = Some(PathBuf::from(v)),
             "--avg-last" => cfg.avg_last = v.parse().map_err(|_| bad.clone())?,
             "--loss-power" => cfg.loss_power = v.parse().map_err(|_| bad.clone())?,
             "--sam-rho" => cfg.sam_rho = v.parse().map_err(|_| bad.clone())?,
@@ -250,18 +271,31 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
         }
     }
     // `--epochs 0 --init FILE` only writes the starting net: it reads no data.
-    let export_only = !cfg.stats && cfg.epochs == 0 && cfg.init.is_some();
+    let export_only =
+        !cfg.stats && cfg.epochs == 0 && (cfg.init.is_some() || cfg.init_ft.is_some());
     if cfg.data.is_empty() && !export_only {
         return Err("--data is required".into());
     }
+    cfg.head = arch_name == "v4";
     cfg.arch = match (arch_name.as_str(), king_buckets) {
         ("v2", None) => InputArch::Plain,
-        ("v2", Some(_)) => return Err("--king-buckets needs --arch v3".into()),
-        ("v3", None) => InputArch::Mirrored { king_buckets: 1 },
-        ("v3", Some(n @ (1 | 2 | 4))) => InputArch::Mirrored { king_buckets: n },
-        ("v3", Some(n)) => return Err(format!("--king-buckets {n} must be 1, 2 or 4")),
-        (a, _) => return Err(format!("--arch {a} must be v2 or v3")),
+        ("v2", Some(_)) => return Err("--king-buckets needs --arch v3 or v4".into()),
+        ("v3" | "v4", None) => InputArch::Mirrored { king_buckets: 1 },
+        ("v3" | "v4", Some(n @ (1 | 2 | 4))) => InputArch::Mirrored { king_buckets: n },
+        ("v3" | "v4", Some(n)) => return Err(format!("--king-buckets {n} must be 1, 2 or 4")),
+        (a, _) => return Err(format!("--arch {a} must be v2, v3 or v4")),
     };
+    if cfg.head && cfg.grow {
+        return Err("--grow widens a v2 or v3 net; a v4 head needs this build's width".into());
+    }
+    if cfg.init_ft.is_some() && !cfg.head {
+        return Err(
+            "--init-ft starts a v4 net's feature transformer, so it needs --arch v4".into(),
+        );
+    }
+    if cfg.init_ft.is_some() && cfg.init.is_some() {
+        return Err("--init-ft and --init cannot be combined (--init takes a whole v4 net)".into());
+    }
     if cfg.replicate_output && cfg.arch != InputArch::Plain {
         return Err("--replicate-output widens a one-bucket v1 net, so it needs --arch v2".into());
     }
@@ -275,8 +309,8 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
         return Err("--limit must be at least 1".into());
     }
     if !cfg.stats {
-        if cfg.epochs == 0 && cfg.init.is_none() {
-            return Err("--epochs must be at least 1 (0 only with --init)".into());
+        if cfg.epochs == 0 && !export_only {
+            return Err("--epochs must be at least 1 (0 only with --init or --init-ft)".into());
         }
         if !(cfg.lr.is_finite() && cfg.lr > 0.0) {
             return Err(format!("--lr {} must be a finite number above 0", cfg.lr));
@@ -309,6 +343,11 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
     if cfg.grow && cfg.replicate_output {
         return Err("--grow and --replicate-output cannot be combined".into());
     }
+    if cfg.quant_report.is_some() && !export_only {
+        return Err(
+            "--quant-report checks a written net: use it with --epochs 0 and --init".into(),
+        );
+    }
     if export_only && cfg.stream {
         return Err("--epochs 0 writes the starting net and reads no data; drop --stream".into());
     }
@@ -317,6 +356,12 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             "--avg-last {} is more than --epochs {}",
             cfg.avg_last, cfg.epochs
         ));
+    }
+    if cfg.init_sparse && cfg.init_ft.is_some() {
+        return Err(
+            "--init-sparse has no effect with --init-ft (the first layer comes from the file)"
+                .into(),
+        );
     }
     if cfg.init_sparse && cfg.init.is_some() {
         return Err("--init-sparse has no effect with --init (weights come from the file)".into());
@@ -766,39 +811,92 @@ const PARAMS: usize = OB + BUCKETS;
 /// Parameters of the one-bucket (v1) layout, the `.f32` files of nets 1-8.
 const V1_PARAMS: usize = OW + 2 * H + 1;
 
+/// Parameters of one output bucket's dense head (v4), in the engine file's order: L1 weights
+/// `[L1][H]`, L1 bias `[L1]`, L2 weights `[L2][L1]`, L2 bias `[L2]`, output weights `[L2]`,
+/// output bias.
+const HEAD: usize = L1 * H + L1 + L2 * L1 + L2 + L2 + 1;
+/// Offsets inside a bucket's head block.
+const HW1: usize = 0;
+const HB1: usize = HW1 + L1 * H;
+const HW2: usize = HB1 + L1;
+const HB2: usize = HW2 + L2 * L1;
+const HW3: usize = HB2 + L2;
+const HB3: usize = HW3 + L2;
+const _: () = assert!(HB3 + 1 == HEAD);
+/// Parameters after the feature weights: flat (bias, output layer) and dense head (bias, heads).
+const FLAT_TAIL: usize = H + BUCKETS * 2 * H + BUCKETS;
+const HEAD_TAIL: usize = H + BUCKETS * HEAD;
+// `Layout::of` tells the two apart by the remainder modulo H.
+const _: () = assert!(FLAT_TAIL % H != HEAD_TAIL % H);
+
 /// Offsets of the parameter blocks for any input count; the constants above are those of the
 /// plain 768 inputs. The order is the same for every feature set, so the `.f32` file is the
 /// engine file's order in f32: feature weights `[inputs][H]`, feature bias, output weights,
-/// output bias.
+/// output bias. With a dense head (`head`, v4) the output layer is replaced by `BUCKETS` head
+/// blocks of [`HEAD`] parameters starting at `ow`; `ob` is then `params` (no output bias block).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Layout {
     fb: usize,
     ow: usize,
     ob: usize,
     params: usize,
+    head: bool,
 }
 
 impl Layout {
     const fn new(arch: InputArch) -> Layout {
-        Layout::with_inputs(arch.inputs())
+        Layout::with_inputs(arch.inputs(), false)
     }
 
-    const fn with_inputs(inputs: usize) -> Layout {
+    /// The layout of a v4 net (dense head) with inputs `arch`.
+    const fn dense(arch: InputArch) -> Layout {
+        Layout::with_inputs(arch.inputs(), true)
+    }
+
+    /// [`new`](Self::new) or [`dense`](Self::dense).
+    const fn for_net(arch: InputArch, head: bool) -> Layout {
+        Layout::with_inputs(arch.inputs(), head)
+    }
+
+    const fn with_inputs(inputs: usize, head: bool) -> Layout {
         let fb = FW + inputs * H;
         let ow = fb + H;
+        if head {
+            let params = ow + BUCKETS * HEAD;
+            return Layout {
+                fb,
+                ow,
+                ob: params,
+                params,
+                head,
+            };
+        }
         let ob = ow + BUCKETS * 2 * H;
         Layout {
             fb,
             ow,
             ob,
             params: ob + BUCKETS,
+            head,
         }
     }
 
-    /// The layout of a parameter vector of `len` weights (one made by [`init_for`]).
+    /// The layout of a parameter vector of `len` weights (one made by [`init_for`] or
+    /// [`init_dense`]): the tail after the feature weights tells flat from dense.
     #[inline]
     const fn of(len: usize) -> Layout {
-        Layout::with_inputs((len - BUCKETS - BUCKETS * 2 * H - H) / H)
+        if len >= FLAT_TAIL && (len - FLAT_TAIL).is_multiple_of(H) {
+            Layout::with_inputs((len - FLAT_TAIL) / H, false)
+        } else {
+            Layout::with_inputs((len - HEAD_TAIL) / H, true)
+        }
+    }
+
+    /// Bucket `b`'s head block (dense layouts).
+    #[inline]
+    fn head_block(self, b: usize) -> std::ops::Range<usize> {
+        let start = self.ow + b * HEAD;
+        start..start + HEAD
     }
 }
 
@@ -839,6 +937,53 @@ fn init_for(arch: InputArch, rng: &mut Rng, sparse: bool) -> Vec<f32> {
     p
 }
 
+/// Random starting weights of a v4 net (dense head) with inputs `arch`: the feature
+/// transformer as in [`init_for`] (or `ft`, the first `fb + H` weights of a v3 net, with
+/// `--init-ft`), and one head drawn uniform in `+-1/sqrt(fan_in)` per layer with zero biases,
+/// copied into every bucket (as [`init_for`] copies its output layer).
+fn init_dense(arch: InputArch, rng: &mut Rng, sparse: bool, ft: Option<&[f32]>) -> Vec<f32> {
+    let l = Layout::dense(arch);
+    let mut p = vec![0f32; l.params];
+    match ft {
+        Some(ft) => p[..l.ow].copy_from_slice(&ft[..l.ow]),
+        None => {
+            let fan_in = if sparse { MAX_ACTIVE } else { INPUTS };
+            let a = 1.0 / (fan_in as f32).sqrt();
+            for w in &mut p[FW..l.fb] {
+                *w = (rng.uniform() * 2.0 - 1.0) * a;
+            }
+        }
+    }
+    let head = &mut p[l.head_block(0)];
+    for (range, fan_in) in [(HW1..HB1, H), (HW2..HB2, L1), (HW3..HB3, L2)] {
+        let a = 1.0 / (fan_in as f32).sqrt();
+        for w in &mut head[range] {
+            *w = (rng.uniform() * 2.0 - 1.0) * a;
+        }
+    }
+    for b in 1..BUCKETS {
+        p.copy_within(l.head_block(0), l.head_block(b).start);
+    }
+    p
+}
+
+/// `--init-ft`: the feature transformer (weights and bias) of the v3 net in `path` (inputs
+/// `arch`, this build's width), for [`init_dense`].
+fn load_ft(arch: InputArch, path: &std::path::Path) -> Result<Vec<f32>, String> {
+    let w = read_f32(path)?;
+    let flat = Layout::new(arch);
+    if w.len() != flat.params {
+        return Err(format!(
+            "{}: {} weights, expected {} (a v3 net with {} inputs at hidden {H})",
+            path.display(),
+            w.len(),
+            flat.params,
+            arch.inputs()
+        ));
+    }
+    Ok(w[..flat.ow].to_vec())
+}
+
 /// Copy bucket 0's output row and bias into every other bucket.
 fn replicate_output(p: &mut [f32]) {
     let l = Layout::of(p.len());
@@ -867,13 +1012,36 @@ fn load_init(path: &std::path::Path, replicate: bool) -> Result<Vec<f32>, String
 /// a bucketed run never starts from a different layout by accident. The file only gives the
 /// weight count, so a v2 file also loads as a v3 net with one king bucket (same count): a warm
 /// start whose features on the e-h king side then start from the mirrored squares' weights.
+#[cfg(test)]
 fn load_init_for(
     arch: InputArch,
     path: &std::path::Path,
     replicate: bool,
 ) -> Result<Vec<f32>, String> {
-    let params = Layout::new(arch).params;
+    load_init_net(arch, false, path, replicate)
+}
+
+/// [`load_init_for`] for a flat or (`head`) a dense-head net.
+fn load_init_net(
+    arch: InputArch,
+    head: bool,
+    path: &std::path::Path,
+    replicate: bool,
+) -> Result<Vec<f32>, String> {
+    let params = Layout::for_net(arch, head).params;
     let mut w = read_f32(path)?;
+    if head {
+        return match (w.len(), replicate) {
+            (_, true) => Err("--replicate-output widens a one-bucket v1 net, not a v4 one".into()),
+            (n, false) if n == params => Ok(w),
+            (n, false) => Err(format!(
+                "{}: {n} weights, expected {params} for a v4 net (dense head) with {} inputs at \
+                 hidden {H}; to start from a v3 net use --init-ft",
+                path.display(),
+                arch.inputs()
+            )),
+        };
+    }
     match (w.len(), replicate) {
         (n, false) if n == params => Ok(w),
         (V1_PARAMS, true) if arch == InputArch::Plain => {
@@ -1010,10 +1178,158 @@ fn screlu(x: f32) -> f32 {
     c * c
 }
 
-/// Forward pass; fills the two accumulators and returns the raw output.
+/// Forward pass; fills the two accumulators and returns the raw output (of the dense head
+/// for a v4 layout).
 fn forward(p: &[f32], s: &Sample, acc: &mut [f32; 2 * H]) -> f32 {
     accumulate(p, s, acc);
+    if Layout::of(p.len()).head {
+        return head_forward(p, s.bucket, acc, &mut Acts::default());
+    }
     output(p, s, acc)
+}
+
+/// Clipped ReLU, the dense head's activation (`lemonate::nnue::Head`).
+fn crelu(x: f32) -> f32 {
+    x.clamp(0.0, 1.0)
+}
+
+/// The dense head's activations of one sample, for the backward pass.
+struct Acts {
+    /// Pairwise products: the side to move's `H / 2`, then the other side's.
+    x: [f32; H],
+    z1: [f32; L1],
+    h1: [f32; L1],
+    z2: [f32; L2],
+    h2: [f32; L2],
+}
+
+impl Default for Acts {
+    fn default() -> Acts {
+        Acts {
+            x: [0.0; H],
+            z1: [0.0; L1],
+            h1: [0.0; L1],
+            z2: [0.0; L2],
+            h2: [0.0; L2],
+        }
+    }
+}
+
+/// The dense head of bucket `bucket` (v4) on filled accumulators: for each perspective
+/// `x[i] = crelu(acc[i]) * crelu(acc[i + H / 2])`, then `h1 = crelu(W1 x + b1)`,
+/// `h2 = crelu(W2 h1 + b2)` and the output `w3 . h2 + b3`. The engine computes the same with
+/// `x` at 127, int8 weights at 64 and int32 sums. Fills `a` for [`head_backward`].
+fn head_forward(p: &[f32], bucket: usize, acc: &[f32; 2 * H], a: &mut Acts) -> f32 {
+    const HALF: usize = H / 2;
+    let hp = &p[Layout::of(p.len()).head_block(bucket)];
+    for side in 0..2 {
+        let v = &acc[side * H..][..H];
+        for i in 0..HALF {
+            a.x[side * HALF + i] = crelu(v[i]) * crelu(v[i + HALF]);
+        }
+    }
+    for j in 0..L1 {
+        let z = hp[HB1 + j] + dot(&a.x, &hp[HW1 + j * H..][..H]);
+        a.z1[j] = z;
+        a.h1[j] = crelu(z);
+    }
+    for j in 0..L2 {
+        let z = hp[HB2 + j] + dot(&a.h1, &hp[HW2 + j * L1..][..L1]);
+        a.z2[j] = z;
+        a.h2[j] = crelu(z);
+    }
+    hp[HB3] + dot(&a.h2, &hp[HW3..HB3])
+}
+
+/// Partial sums [`dot`] keeps: independent chains the compiler turns into vector registers.
+const DOT_LANES: usize = 16;
+const _: () = assert!(H.is_multiple_of(DOT_LANES) && L1.is_multiple_of(DOT_LANES));
+const _: () = assert!(L2.is_multiple_of(DOT_LANES));
+
+/// `sum(a[i] * b[i])` for slices of a multiple of `DOT_LANES` floats, as `DOT_LANES` partial
+/// sums (lane `i % DOT_LANES`) added in lane order at the end: a fixed order, so the same bits
+/// on every run, and one a single running sum could not vectorise.
+#[inline]
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert!(a.len() == b.len() && a.len().is_multiple_of(DOT_LANES));
+    let mut acc = [0f32; DOT_LANES];
+    for (x, y) in a
+        .as_chunks::<DOT_LANES>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<DOT_LANES>().0)
+    {
+        for k in 0..DOT_LANES {
+            acc[k] += x[k] * y[k];
+        }
+    }
+    acc.iter().sum()
+}
+
+/// The backward pass of [`head_forward`] for `d_out` (the loss's derivative by the output):
+/// adds the head's gradients into `g` and returns the accumulators' gradient.
+fn head_backward(
+    p: &[f32],
+    bucket: usize,
+    acc: &[f32; 2 * H],
+    a: &Acts,
+    d_out: f32,
+    g: &mut [f32],
+) -> [f32; 2 * H] {
+    const HALF: usize = H / 2;
+    let block = Layout::of(p.len()).head_block(bucket);
+    let hp = &p[block.clone()];
+    let gh = &mut g[block];
+    let inside = |z: f32| z > 0.0 && z < 1.0;
+    gh[HB3] += d_out;
+    let mut d_z2 = [0f32; L2];
+    for j in 0..L2 {
+        gh[HW3 + j] += d_out * a.h2[j];
+        d_z2[j] = if inside(a.z2[j]) {
+            d_out * hp[HW3 + j]
+        } else {
+            0.0
+        };
+    }
+    let mut d_h1 = [0f32; L1];
+    for (j, &d) in d_z2.iter().enumerate() {
+        if d == 0.0 {
+            continue;
+        }
+        gh[HB2 + j] += d;
+        for i in 0..L1 {
+            gh[HW2 + j * L1 + i] += d * a.h1[i];
+            d_h1[i] += d * hp[HW2 + j * L1 + i];
+        }
+    }
+    let mut d_x = [0f32; H];
+    for j in 0..L1 {
+        if !inside(a.z1[j]) || d_h1[j] == 0.0 {
+            continue;
+        }
+        let d = d_h1[j];
+        gh[HB1 + j] += d;
+        let (gw, w) = (&mut gh[HW1 + j * H..][..H], &hp[HW1 + j * H..][..H]);
+        for i in 0..H {
+            gw[i] += d * a.x[i];
+            d_x[i] += d * w[i];
+        }
+    }
+    let mut d_acc = [0f32; 2 * H];
+    for side in 0..2 {
+        let (v, d) = (&acc[side * H..][..H], &mut d_acc[side * H..][..H]);
+        for i in 0..HALF {
+            let dx = d_x[side * HALF + i];
+            let (lo, hi) = (v[i], v[i + HALF]);
+            if inside(lo) {
+                d[i] = dx * crelu(hi);
+            }
+            if inside(hi) {
+                d[i + HALF] = dx * crelu(lo);
+            }
+        }
+    }
+    d_acc
 }
 
 /// Fills the two accumulators of `s`: the feature bias plus each active feature's row.
@@ -1083,6 +1399,11 @@ fn backward_from(
     power: f32,
 ) -> f32 {
     let l = Layout::of(p.len());
+    if l.head {
+        let mut a = Acts::default();
+        head_forward(p, s.bucket, acc, &mut a);
+        return dense_backward_from(p, s, acc, &a, out, g, power);
+    }
     let pred = sigmoid(out);
     let err = pred - s.target;
     let (loss, d_err) = power_loss(err, power);
@@ -1100,6 +1421,32 @@ fn backward_from(
             0.0
         };
     }
+    feature_backward(p, s, &d_acc, g);
+    loss
+}
+
+/// [`backward_from`] for a dense head: `acc`, `a` and `out` are what [`accumulate`] and
+/// [`head_forward`] gave for `s`.
+fn dense_backward_from(
+    p: &[f32],
+    s: &Sample,
+    acc: &[f32; 2 * H],
+    a: &Acts,
+    out: f32,
+    g: &mut [f32],
+    power: f32,
+) -> f32 {
+    let pred = sigmoid(out);
+    let (loss, d_err) = power_loss(pred - s.target, power);
+    let d_out = d_err * pred * (1.0 - pred);
+    let d_acc = head_backward(p, s.bucket, acc, a, d_out, g);
+    feature_backward(p, s, &d_acc, g);
+    loss
+}
+
+/// Adds the feature transformer's gradients for the accumulators' gradient `d_acc` into `g`.
+fn feature_backward(p: &[f32], s: &Sample, d_acc: &[f32; 2 * H], g: &mut [f32]) {
+    let l = Layout::of(p.len());
     let (d_us, d_them) = d_acc.split_at(H);
     for (gb, (a, b)) in g[l.fb..l.ow].iter_mut().zip(d_us.iter().zip(d_them)) {
         *gb += a + b;
@@ -1108,7 +1455,6 @@ fn backward_from(
     let g_w = &mut g[FW..l.fb];
     kernels::scatter_rows(k, g_w, &s.stm[..s.len], d_us);
     kernels::scatter_rows(k, g_w, &s.ntm[..s.len], d_them);
-    loss
 }
 
 #[cfg(test)]
@@ -1283,6 +1629,17 @@ fn part_gradient(
     power: f32,
     g: &mut [f32],
 ) -> f64 {
+    if Layout::of(params.len()).head {
+        // The dense head: one sample at a time, the forward activations kept for the backward.
+        let (mut acc, mut a, mut l) = ([0f32; 2 * H], Acts::default(), 0f64);
+        for k in part {
+            let s = decode_for(arch, batch.get(k), wdl);
+            accumulate(params, &s, &mut acc);
+            let out = head_forward(params, s.bucket, &acc, &mut a);
+            l += f64::from(dense_backward_from(params, &s, &acc, &a, out, g, power));
+        }
+        return l;
+    }
     let mut acc = [[0f32; 2 * H]; GROUP];
     let mut l = 0f64;
     let mut k = part.start;
@@ -1601,8 +1958,12 @@ fn quantise(p: &[f32]) -> Result<Vec<u8>, String> {
     quantise_for(InputArch::Plain, p)
 }
 
-/// [`quantise`] for input feature set `arch`: a v2 file for the plain inputs, v3 otherwise.
+/// [`quantise`] for input feature set `arch`: a v2 file for the plain inputs, v3 otherwise, and
+/// v4 for the weights of a dense-head net (by their count).
 fn quantise_for(arch: InputArch, p: &[f32]) -> Result<Vec<u8>, String> {
+    if p.len() == Layout::dense(arch).params {
+        return quantise_dense(arch, p);
+    }
     let l = Layout::new(arch);
     if p.len() != l.params {
         return Err(format!("{} weights, expected {}", p.len(), l.params));
@@ -1631,6 +1992,124 @@ fn quantise_for(arch: InputArch, p: &[f32]) -> Result<Vec<u8>, String> {
     lemonate::nnue::Network::from_bytes(&out)
         .map_err(|e| format!("the engine would not load this net: {e}"))?;
     Ok(out)
+}
+
+/// The engine's v4 file (see `lemonate::nnue::NetHeader`): the header, the feature weights and
+/// bias as in v3 (i16 x QA), then per bucket the head: weights as i8 x `Q_HEAD` (64), biases as
+/// i32 x `Q_ACT * Q_HEAD` (127 x 64; the activations are stored x 127). Out-of-range weights
+/// are an error, as in [`quantise_for`].
+fn quantise_dense(arch: InputArch, p: &[f32]) -> Result<Vec<u8>, String> {
+    let InputArch::Mirrored { king_buckets } = arch else {
+        return Err("a dense head (v4) needs the v3 inputs".into());
+    };
+    let l = Layout::dense(arch);
+    if p.len() != l.params {
+        return Err(format!("{} weights, expected {}", p.len(), l.params));
+    }
+    check_finite(p)?;
+    let mut out = Vec::with_capacity(lemonate::nnue::HEADER_SIZE + 2 * l.ow + BUCKETS * HEAD * 2);
+    out.extend_from_slice(&NetHeader::dense(king_buckets).to_bytes());
+    let quantised = |name: &str, i: usize, x: f32, scale: i32, max: f64| {
+        let v = (f64::from(x) * f64::from(scale)).round();
+        if v.abs() > max {
+            return Err(format!(
+                "{name} {i} is {x}: x {scale} = {v} is outside the quantised range +-{max}"
+            ));
+        }
+        Ok(v as i64)
+    };
+    for (i, &x) in p[FW..l.fb].iter().enumerate() {
+        let v = quantised("feature weight", i, x, QA, f64::from(i16::MAX))?;
+        out.extend_from_slice(&(v as i16).to_le_bytes());
+    }
+    for (i, &x) in p[l.fb..l.ow].iter().enumerate() {
+        let v = quantised("feature bias", i, x, QA, f64::from(i16::MAX))?;
+        out.extend_from_slice(&(v as i16).to_le_bytes());
+    }
+    let bias_scale = Q_ACT * Q_HEAD;
+    for b in 0..BUCKETS {
+        let hp = &p[l.head_block(b)];
+        let blocks: [(&str, std::ops::Range<usize>, bool); 6] = [
+            ("L1 weight", HW1..HB1, false),
+            ("L1 bias", HB1..HW2, true),
+            ("L2 weight", HW2..HB2, false),
+            ("L2 bias", HB2..HW3, true),
+            ("output weight", HW3..HB3, false),
+            ("output bias", HB3..HEAD, true),
+        ];
+        for (name, range, bias) in blocks {
+            for (i, &x) in hp[range].iter().enumerate() {
+                let name = format!("bucket {b} {name}");
+                if bias {
+                    let max = f64::from(lemonate::nnue::MAX_HEAD_BIAS);
+                    let v = quantised(&name, i, x, bias_scale, max)?;
+                    out.extend_from_slice(&(v as i32).to_le_bytes());
+                } else {
+                    let v = quantised(&name, i, x, Q_HEAD, 127.0)?;
+                    out.push(v as i8 as u8);
+                }
+            }
+        }
+    }
+    lemonate::nnue::Network::from_bytes(&out)
+        .map_err(|e| format!("the engine would not load this net: {e}"))?;
+    Ok(out)
+}
+
+/// The boards of an EPD (or FEN-per-line) file: the first four fields of each line that is
+/// not empty or a `#` comment.
+fn read_epd(path: &std::path::Path) -> Result<Vec<lemonate::Board>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut boards = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
+        if fields.len() < 4 {
+            return Err(format!("{}: not a position: {line}", path.display()));
+        }
+        let fen = format!("{} 0 1", fields[..4].join(" "));
+        boards.push(
+            lemonate::Board::from_fen(&fen)
+                .map_err(|e| format!("{}: {fen}: {e:?}", path.display()))?,
+        );
+    }
+    Ok(boards)
+}
+
+/// `--quant-report`: the float net `p` against the engine reading its quantised file, on the
+/// positions of `epd`: mean |eval|, mean and largest |difference|, in centipawns.
+fn quant_report(arch: InputArch, p: &[f32], epd: &std::path::Path) -> Result<String, String> {
+    let boards = read_epd(epd)?;
+    if boards.is_empty() {
+        return Err(format!("{}: no positions", epd.display()));
+    }
+    let net = lemonate::nnue::Network::from_bytes(&quantise_for(arch, p)?)
+        .map_err(|e| format!("the engine would not load this net: {e}"))?;
+    let (mut size, mut sum, mut max) = (0f64, 0f64, 0f32);
+    let mut acc = [0f32; 2 * H];
+    for board in &boards {
+        let s = decode_for(arch, &ChessBoard::from_board(board, 0, 1), 0.25);
+        let float = forward(p, &s, &mut acc) * SCALE as f32;
+        let d = (float - net.evaluate(board) as f32).abs();
+        size += f64::from(float.abs());
+        sum += f64::from(d);
+        max = max.max(d);
+    }
+    let n = boards.len() as f64;
+    Ok(format!(
+        "quant-report {}: {} positions, mean |eval| {:.1} cp, engine vs float mean |diff| {:.2} cp, max {max:.1} cp",
+        epd.display(),
+        boards.len(),
+        size / n,
+        sum / n
+    ))
 }
 
 fn save(cfg: &Config, p: &[f32], suffix: &str) {
@@ -1702,10 +2181,21 @@ fn starting_weights(cfg: &Config, rng: &mut Rng) -> Vec<f32> {
             );
             p
         }
-        Some(path) => load_init_for(cfg.arch, path, cfg.replicate_output).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }),
+        Some(path) => {
+            load_init_net(cfg.arch, cfg.head, path, cfg.replicate_output).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2);
+            })
+        }
+        None if cfg.head => {
+            let ft = cfg.init_ft.as_ref().map(|path| {
+                load_ft(cfg.arch, path).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                })
+            });
+            init_dense(cfg.arch, rng, cfg.init_sparse, ft.as_deref())
+        }
         None => init_for(cfg.arch, rng, cfg.init_sparse),
     }
 }
@@ -1716,6 +2206,15 @@ fn log_recipe(cfg: &Config) {
         eprintln!(
             "inputs v3: mirrored to the king's side, {king_buckets} king bucket(s), {} inputs",
             cfg.arch.inputs()
+        );
+    }
+    if cfg.head {
+        eprintln!(
+            "dense head (v4): pairwise products -> {L1} -> {L2} -> 1 per output bucket{}",
+            match &cfg.init_ft {
+                Some(path) => format!(", feature transformer from {}", path.display()),
+                None => String::new(),
+            }
         );
     }
     if cfg.loss_power != 2.0 {
@@ -1755,6 +2254,15 @@ fn main() {
             "wrote the starting net to {} (and its .f32), hidden {H}, no training",
             cfg.out.display()
         );
+        if let Some(epd) = &cfg.quant_report {
+            match quant_report(cfg.arch, &p, epd) {
+                Ok(line) => println!("{line}"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+            }
+        }
         return;
     }
     if cfg.stream {
@@ -2035,7 +2543,7 @@ fn run_epochs(
     let wdl = cfg.wdl;
     let power = cfg.loss_power;
     let arch = cfg.arch;
-    let params = Layout::new(arch).params;
+    let params = Layout::for_net(arch, cfg.head).params;
     assert_eq!(p.len(), params, "weights for another input feature set");
     let mut p = Floats::from_slice(&p);
     let mut adam = Adam {
@@ -3143,8 +3651,11 @@ mod tests {
             assert_eq!(cfg.arch, InputArch::Mirrored { king_buckets: n });
         }
         for (flags, want) in [
-            (&["--arch", "v4"][..], "--arch v4 must be v2 or v3"),
-            (&["--king-buckets", "2"], "--king-buckets needs --arch v3"),
+            (&["--arch", "v5"][..], "--arch v5 must be v2, v3 or v4"),
+            (
+                &["--king-buckets", "2"],
+                "--king-buckets needs --arch v3 or v4",
+            ),
             (
                 &["--arch", "v3", "--king-buckets", "3"],
                 "--king-buckets 3 must be 1, 2 or 4",
@@ -3188,7 +3699,8 @@ mod tests {
                 fb: FB,
                 ow: OW,
                 ob: OB,
-                params: PARAMS
+                params: PARAMS,
+                head: false,
             }
         );
     }
@@ -3434,7 +3946,7 @@ mod tests {
         for (flags, want) in [
             (
                 &["--epochs", "0"][..],
-                "--epochs must be at least 1 (0 only with --init)",
+                "--epochs must be at least 1 (0 only with --init or --init-ft)",
             ),
             (&["--threads", "0"], "--threads must be 1 to"),
             (&["--threads", "100000"], "--threads must be 1 to"),
@@ -3816,5 +4328,307 @@ mod tests {
         // Nothing wanted, nothing taken; never the whole data.
         assert_eq!(pick(0.0, 1).1, 0);
         assert!(pick(0.999, 1).1 < total);
+    }
+
+    /// A dense-head (v4) net whose clipped ReLUs sit inside their range for real positions:
+    /// feature bias 0.3-0.7 (accumulators mostly in (0, 1)), L1 and L2 biases 0.3-0.7 and
+    /// weights a few times the init's, output weights `+-out`, a different output bias per
+    /// bucket. A stand-in for a trained net.
+    fn active_dense(arch: InputArch, seed: u64, out: f32) -> Vec<f32> {
+        let mut rng = Rng(seed);
+        let l = Layout::dense(arch);
+        let mut p = init_dense(arch, &mut rng, false, None);
+        for b in &mut p[l.fb..l.ow] {
+            *b = 0.3 + 0.4 * rng.uniform();
+        }
+        for b in 0..BUCKETS {
+            let hp = &mut p[l.head_block(b)];
+            let spans = [
+                (HW1..HB1, 0.15, 0.0),
+                (HB1..HW2, 0.2, 0.5),
+                (HW2..HB2, 0.5, 0.0),
+                (HB2..HW3, 0.2, 0.5),
+                (HW3..HB3, out, 0.0),
+            ];
+            for (range, half_width, centre) in spans {
+                for w in &mut hp[range] {
+                    *w = centre + (rng.uniform() * 2.0 - 1.0) * half_width;
+                }
+            }
+            hp[HB3] = 0.25 * (b as f32 - 3.5);
+        }
+        p
+    }
+
+    /// The analytic gradient of a dense-head net matches a central finite difference in every
+    /// block: feature weights and bias, and each head layer's weights and bias (at the entry of
+    /// largest gradient in the block, so none is a trivial zero).
+    #[test]
+    fn dense_gradient_matches_finite_difference() {
+        let board =
+            Board::from_fen("r1bqk2r/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQK2R b KQkq - 0 1")
+                .unwrap();
+        for king_buckets in [1u8, 4] {
+            let arch = InputArch::Mirrored { king_buckets };
+            let l = Layout::dense(arch);
+            let p = active_dense(arch, 42, 0.3);
+            let s = decode_for(arch, &ChessBoard::from_board(&board, 85, 2), 0.25);
+            let mut g = vec![0f32; l.params];
+            let mut acc = [0f32; 2 * H];
+            let loss = backward(&p, &s, &mut g, &mut acc, 2.0);
+            assert_eq!(loss, loss_only(&p, &s, 2.0));
+            let miss = sigmoid(forward(&p, &s, &mut acc)) - s.target;
+            assert!(miss.abs() > 0.05, "miss {miss}");
+            let hb = l.head_block(s.bucket).start;
+            // Other buckets' heads get nothing.
+            for b in (0..BUCKETS).filter(|&b| b != s.bucket) {
+                assert!(g[l.head_block(b)].iter().all(|&x| x == 0.0), "bucket {b}");
+            }
+            let blocks = [
+                FW..l.fb,
+                l.fb..l.ow,
+                hb + HW1..hb + HB1,
+                hb + HB1..hb + HW2,
+                hb + HW2..hb + HB2,
+                hb + HB2..hb + HW3,
+                hb + HW3..hb + HB3,
+                hb + HB3..hb + HEAD,
+            ];
+            for block in blocks {
+                let i = block
+                    .clone()
+                    .max_by(|&a, &b| g[a].abs().total_cmp(&g[b].abs()))
+                    .unwrap();
+                assert!(g[i] != 0.0, "block {block:?} has no gradient");
+                let eps = 1e-3f32;
+                let mut q = p.clone();
+                q[i] += eps;
+                let up = loss_only(&q, &s, 2.0);
+                q[i] -= 2.0 * eps;
+                let down = loss_only(&q, &s, 2.0);
+                let numeric = (up - down) / (2.0 * eps);
+                let tol = 1e-4 + 0.05 * numeric.abs().max(g[i].abs());
+                assert!(
+                    (numeric - g[i]).abs() <= tol,
+                    "{king_buckets} kb, param {i} of {block:?}: analytic {} numeric {numeric}",
+                    g[i]
+                );
+            }
+        }
+    }
+
+    /// The positions of `bench/sts/sts.epd` (1,500, all phases) and `bench/suite.epd`.
+    fn epd_boards() -> Vec<Board> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        ["bench/sts/sts.epd", "bench/suite.epd"]
+            .iter()
+            .flat_map(|f| read_epd(&root.join(f)).unwrap())
+            .collect()
+    }
+
+    /// `p` (a dense-head net) with every weight moved to its quantisation grid: the float
+    /// function of the integers the engine reads.
+    fn snap_dense(arch: InputArch, p: &[f32]) -> Vec<f32> {
+        let l = Layout::dense(arch);
+        let snap = |x: f32, scale: i32| (x * scale as f32).round() / scale as f32;
+        let mut q: Vec<f32> = p[..l.ow].iter().map(|&x| snap(x, QA)).collect();
+        for b in 0..BUCKETS {
+            let hp = &p[l.head_block(b)];
+            for (i, &x) in hp.iter().enumerate() {
+                let bias = matches!(i, HB1..HW2 | HB2..HW3 | HB3);
+                q.push(snap(x, if bias { Q_ACT * Q_HEAD } else { Q_HEAD }));
+            }
+        }
+        q
+    }
+
+    /// The engine reading the quantised v4 file agrees with the trainer's float forward pass on
+    /// 1,515 positions, within the quantisation error, for 1 and 4 king buckets: the head's int8
+    /// weights (steps of 1/64) and the floors of the pairwise products and of the activations
+    /// (steps of 1/127) cost a few centipawns on evaluations of several hundred. Run with
+    /// `--nocapture` to see the figures.
+    #[test]
+    fn engine_matches_trainer_with_a_dense_head() {
+        let boards = epd_boards();
+        assert!(boards.len() > 1500);
+        for king_buckets in [1u8, 4] {
+            let arch = InputArch::Mirrored { king_buckets };
+            let p = active_dense(arch, 11, 1.0);
+            let bytes = quantise_for(arch, &p).unwrap();
+            let (header, _) = NetHeader::parse(&bytes).unwrap();
+            assert_eq!(header, NetHeader::dense(king_buckets));
+            assert_eq!(
+                bytes.len() as u64,
+                lemonate::nnue::HEADER_SIZE as u64 + header.payload_bytes()
+            );
+            let net = lemonate::nnue::Network::from_bytes(&bytes).unwrap();
+            assert!(net.has_head());
+            // The float net on the quantisation grid: what is left is the activations' rounding.
+            let snapped = snap_dense(arch, &p);
+            let (mut max, mut sum, mut size, mut max_s, mut sum_s) = (0f32, 0f64, 0f64, 0f32, 0f64);
+            let mut acc = [0f32; 2 * H];
+            for board in &boards {
+                let s = decode_for(arch, &ChessBoard::from_board(board, 0, 1), 0.25);
+                let float = forward(&p, &s, &mut acc) * SCALE as f32;
+                let grid = forward(&snapped, &s, &mut acc) * SCALE as f32;
+                let int = net.evaluate(board) as f32;
+                let (d, ds) = ((float - int).abs(), (grid - int).abs());
+                (max, max_s) = (max.max(d), max_s.max(ds));
+                sum += f64::from(d);
+                sum_s += f64::from(ds);
+                size += f64::from(float.abs());
+            }
+            let n = boards.len() as f64;
+            println!(
+                "dense head, {king_buckets} king bucket(s), {} positions, mean |eval| {:.1} cp: \
+                 engine vs trainer float mean |diff| {:.2} cp, max {max:.1}; vs float on the \
+                 quantised weights mean {:.2}, max {max_s:.1}",
+                boards.len(),
+                size / n,
+                sum / n,
+                sum_s / n
+            );
+            // Measured: against the float net mean 17.6 cp, max 84.5 (1 king bucket, mean |eval|
+            // 593) and mean 32.5, max 80.3 (4, mean |eval| 418): the int8 weights' steps of 1/64
+            // against L1 weights of +-0.15 move each L1 sum by a fixed amount, so most of it is
+            // one offset per net. On the grid mean 3.2 and 3.5, max 18.3: the activations'
+            // steps of 1/127.
+            assert!(
+                size / n > 100.0,
+                "evaluations too small to test: {}",
+                size / n
+            );
+            assert!(
+                sum / n < 45.0 && max < 120.0,
+                "mean |diff| {} max {max}",
+                sum / n
+            );
+            assert!(
+                sum_s / n < 5.0 && max_s < 30.0,
+                "on the grid: mean {} max {max_s}",
+                sum_s / n
+            );
+        }
+    }
+
+    /// `--arch v4` is the v3 inputs with a dense head; `--init-ft` needs it and excludes
+    /// `--init`; `--grow` cannot make one.
+    #[test]
+    fn dense_head_flags_are_parsed_and_checked() {
+        let cfg = parse(&["--arch", "v4"]).unwrap();
+        assert_eq!(
+            (cfg.head, cfg.arch),
+            (true, InputArch::Mirrored { king_buckets: 1 })
+        );
+        let cfg = parse(&["--arch", "v4", "--king-buckets", "4", "--init-ft", "a.f32"]).unwrap();
+        assert_eq!(
+            (cfg.head, cfg.arch, cfg.init_ft),
+            (
+                true,
+                InputArch::Mirrored { king_buckets: 4 },
+                Some(PathBuf::from("a.f32"))
+            )
+        );
+        assert!(!parse(&["--arch", "v3"]).unwrap().head);
+        assert!(!parse(&[]).unwrap().head);
+        let e = parse(&["--init-ft", "a.f32"]).unwrap_err();
+        assert!(e.contains("needs --arch v4"), "{e}");
+        let e = parse(&["--arch", "v4", "--init-ft", "a.f32", "--init", "b.f32"]).unwrap_err();
+        assert!(e.contains("cannot be combined"), "{e}");
+        let e = parse(&["--arch", "v4", "--init", "b.f32", "--grow"]).unwrap_err();
+        assert!(e.contains("--grow"), "{e}");
+        let e = parse(&["--arch", "v5"]).unwrap_err();
+        assert!(e.contains("v2, v3 or v4"), "{e}");
+        let e = parse(&["--quant-report", "x.epd"]).unwrap_err();
+        assert!(e.contains("--epochs 0"), "{e}");
+        let ok = [
+            "--out",
+            "o",
+            "--init",
+            "a.f32",
+            "--epochs",
+            "0",
+            "--quant-report",
+            "x.epd",
+        ];
+        let cfg = parse_from(&ok.map(String::from)).unwrap();
+        assert_eq!(cfg.quant_report, Some(PathBuf::from("x.epd")));
+    }
+
+    /// `--init-ft` copies a v3 net's feature weights and bias and draws one head for all
+    /// buckets; a file of another size is refused; a v4 `.f32` loads back with `--init`.
+    #[test]
+    fn init_ft_takes_the_feature_transformer_of_a_v3_net() {
+        let arch = InputArch::Mirrored { king_buckets: 2 };
+        let flat = Layout::new(arch);
+        let v3: Vec<f32> = (0..flat.params).map(|i| (i % 97) as f32 * 0.01).collect();
+        let path = write_f32("ft-v3.f32", &v3);
+        let ft = load_ft(arch, &path).unwrap();
+        let p = init_dense(arch, &mut Rng(3), false, Some(&ft));
+        std::fs::remove_file(&path).unwrap();
+        let l = Layout::dense(arch);
+        assert_eq!(p.len(), l.params);
+        assert_eq!(&p[..l.ow], &v3[..flat.ow]);
+        let head0 = &p[l.head_block(0)];
+        assert!(head0[HW1..HB1].iter().any(|&w| w != 0.0));
+        assert!(head0[HB1..HW2].iter().all(|&b| b == 0.0));
+        for b in 1..BUCKETS {
+            assert_eq!(&p[l.head_block(b)], head0);
+        }
+        let short = write_f32("ft-short.f32", &v3[..v3.len() - 1]);
+        let e = load_ft(arch, &short).unwrap_err();
+        std::fs::remove_file(&short).unwrap();
+        assert!(e.contains("expected"), "{e}");
+        assert_eq!(Layout::of(l.params), l);
+        let v4 = write_f32("v4.f32", &p);
+        assert_eq!(load_init_net(arch, true, &v4, false).unwrap(), p);
+        let v3_path = write_f32("v3-as-v4.f32", &v3);
+        let e = load_init_net(arch, true, &v3_path, false).unwrap_err();
+        assert!(e.contains("--init-ft"), "{e}");
+        std::fs::remove_file(&v4).unwrap();
+        std::fs::remove_file(&v3_path).unwrap();
+    }
+
+    /// A short dense-head run trains (the loss on its data falls), is deterministic, and its
+    /// export is a v4 net the engine loads.
+    #[test]
+    fn dense_head_trains_and_exports() {
+        let arch = InputArch::Mirrored { king_buckets: 1 };
+        let cfg = Config {
+            epochs: 20,
+            threads: 2,
+            batch: 20,
+            lr: 0.01,
+            arch,
+            head: true,
+            ..Config::default()
+        };
+        // One label per position (tiny_data gives each 16 different ones): something to learn.
+        let data: Vec<ChessBoard> = tiny_data()
+            .iter()
+            .enumerate()
+            .map(|(i, cb)| {
+                let mut cb = *cb;
+                cb.score = [-500, -150, 0, 200, 600][i % 5];
+                cb
+            })
+            .collect();
+        let (val, train) = data.split_at(8);
+        let run = || {
+            let mut rng = Rng(77);
+            let p = init_dense(arch, &mut rng, false, None);
+            let before = val_losses_for(arch, &p, train, 0.25, 2.0, 1).0;
+            let last = run_training(&cfg, train, val, p, &mut rng, |_| {});
+            (
+                before,
+                val_losses_for(arch, &last, train, 0.25, 2.0, 1).0,
+                last,
+            )
+        };
+        let (before, after, a) = run();
+        assert!(after < 0.9 * before, "training loss {before} -> {after}");
+        assert_eq!(run().2, a, "not deterministic");
+        let net = lemonate::nnue::Network::from_bytes(&quantise_for(arch, &a).unwrap()).unwrap();
+        assert!(net.has_head());
     }
 }

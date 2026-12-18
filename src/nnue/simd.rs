@@ -1,4 +1,5 @@
-//! The NNUE kernels: accumulator updates, refreshes and the SCReLU output layer.
+//! The NNUE kernels: accumulator updates, refreshes, the SCReLU output layer, and the pairwise
+//! products and first layer of a v4 net's dense head.
 //!
 //! Every kernel has a portable version ([`Simd::Scalar`], plain loops the compiler may
 //! vectorise) and explicit x86-64 versions chosen at run time ([`Simd::detect`]): AVX2, and
@@ -6,15 +7,21 @@
 //! same integer arithmetic: accumulators wrap in i16 (the net's range check keeps the true sums
 //! inside i16, so the order of additions does not matter) and each output half sums exactly in
 //! i32. So every kernel gives bit-identical results; the tests in `nnue` run each one available
-//! against the portable one.
+//! against the portable one. The dense-head kernels are exact too: u8 x i8 products of at most
+//! `127 * 128`, pairs of them summed in i16 (`vpmaddubsw`, no saturation below 32,767) or
+//! quadruples in i32 (`vpdpbusd`), and the rest in i32.
 
-use super::{HIDDEN, QA};
+use super::{HIDDEN, L1, L2, PAIR_SHIFT, QA};
 
 /// One accumulator, or one feature weight row.
 pub type Row = [i16; HIDDEN];
 
 /// Most rows one [`accumulate`] call adds or subtracts: every piece on the board.
 pub const MAX_ROWS: usize = 32;
+
+/// The dense head's input: `HIDDEN` activations (u8), aligned for the kernels.
+#[repr(C, align(64))]
+pub struct Bytes(pub [u8; HIDDEN]);
 
 /// Which kernels to run. Ordered: each level needs the CPU features of the ones before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -174,6 +181,96 @@ fn screlu_dot_scalar(x: &Row, w: &[i16]) -> i32 {
         .sum()
 }
 
+/// The dense head's input from the side to move's accumulator `us` and the other one, `them`:
+/// for each, `(a * b + 256) >> PAIR_SHIFT` with `a = clamp(x[i], 0, QA)` and
+/// `b = clamp(x[i + HIDDEN / 2], 0, QA)` for `i` in `0..HIDDEN / 2` (the product / 512, rounded
+/// to nearest, at most 127); `us`'s products first.
+#[inline]
+pub fn pairwise(simd: Simd, us: &Row, them: &Row, out: &mut Bytes) {
+    match simd {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `simd` is at least AVX2 only when the CPU has AVX2 (`Simd::detect`).
+        Simd::Avx2 | Simd::AvxVnni => unsafe { x86::pairwise(us, them, out) },
+        _ => pairwise_scalar(us, them, out),
+    }
+}
+
+fn pairwise_scalar(us: &Row, them: &Row, out: &mut Bytes) {
+    const HALF: usize = HIDDEN / 2;
+    for (p, acc) in [us, them].into_iter().enumerate() {
+        for i in 0..HALF {
+            let a = i32::from(acc[i]).clamp(0, QA);
+            let b = i32::from(acc[i + HALF]).clamp(0, QA);
+            out.0[p * HALF + i] = ((a * b + (1 << (PAIR_SHIFT - 1))) >> PAIR_SHIFT) as u8;
+        }
+    }
+}
+
+/// The dense head's first layer: `bias[j] + sum(x[i] * w[j][i])` for each of the `L1` neurons,
+/// exact in i32.
+#[inline]
+pub fn l1(simd: Simd, x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1] {
+    match simd {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the CPU has AVX2 and AVX-VNNI (`Simd::detect`).
+        Simd::AvxVnni => unsafe { x86::l1_vnni(x, w, bias) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the CPU has AVX2 (`Simd::detect`).
+        Simd::Avx2 => unsafe { x86::l1_avx2(x, w, bias) },
+        _ => l1_scalar(x, w, bias),
+    }
+}
+
+fn l1_scalar(x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1] {
+    std::array::from_fn(|j| {
+        bias[j]
+            + x.0
+                .iter()
+                .zip(&w[j])
+                .map(|(&x, &w)| i32::from(x) * i32::from(w))
+                .sum::<i32>()
+    })
+}
+
+/// The dense head's second-layer weights arranged for `vpmaddwd`: `[k][r]` holds, for the
+/// eight outputs `8r..8r + 8`, their weights from inputs `2k` and `2k + 1` side by side (i16).
+pub type L2Pairs = [[[i16; 16]; L2 / 8]; L1 / 2];
+const _: () = assert!(L1.is_multiple_of(2) && L2.is_multiple_of(8));
+
+/// `w` (`[L2][L1]`, the file's order) as [`L2Pairs`].
+pub fn l2_pairs(w: &[[i8; L1]; L2]) -> L2Pairs {
+    std::array::from_fn(|k| {
+        std::array::from_fn(|r| {
+            std::array::from_fn(|lane| i16::from(w[8 * r + lane / 2][2 * k + lane % 2]))
+        })
+    })
+}
+
+/// The dense head's second layer: `bias[j] + sum(h[i] * w[j][i])` for each of the `L2`
+/// neurons, exact in i32 (`w` as [`L2Pairs`]).
+#[inline]
+pub fn l2(simd: Simd, h: &[u8; L1], w: &L2Pairs, bias: &[i32; L2]) -> [i32; L2] {
+    match simd {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `simd` is at least AVX2 only when the CPU has AVX2 (`Simd::detect`).
+        Simd::Avx2 | Simd::AvxVnni => unsafe { x86::l2(h, w, bias) },
+        _ => l2_scalar(h, w, bias),
+    }
+}
+
+fn l2_scalar(h: &[u8; L1], w: &L2Pairs, bias: &[i32; L2]) -> [i32; L2] {
+    let mut z = *bias;
+    for (k, regs) in w.iter().enumerate() {
+        for (r, lanes) in regs.iter().enumerate() {
+            for m in 0..8 {
+                z[8 * r + m] += i32::from(h[2 * k]) * i32::from(lanes[2 * m])
+                    + i32::from(h[2 * k + 1]) * i32::from(lanes[2 * m + 1]);
+            }
+        }
+    }
+    z
+}
+
 /// The x86-64 kernels. Each is an `#[inline(always)]` body without a `target_feature`, entered
 /// through a wrapper: when the build already enables the features (`-C target-cpu=native` on an
 /// AVX2 machine) the wrapper is `#[inline(always)]` too, so the kernel inlines into the search
@@ -181,7 +278,7 @@ fn screlu_dot_scalar(x: &Row, w: &[i16]) -> i32 {
 /// at run time. Callers make sure the CPU has the features ([`Simd::detect`]).
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{HIDDEN, QA, Row};
+    use super::{Bytes, HIDDEN, L1, L2, L2Pairs, PAIR_SHIFT, QA, Row};
     use std::arch::x86_64::*;
 
     /// i16 lanes in a register.
@@ -231,6 +328,18 @@ mod x86 {
     entry!("avx2,avxvnni", all(target_feature = "avx2", target_feature = "avxvnni"),
         screlu_pair_vnni<>(us: &Row, them: &Row, w: &[i16; 2 * HIDDEN]) -> (i32, i32),
         screlu_pair_vnni_body);
+    entry!("avx2", target_feature = "avx2",
+        pairwise<>(us: &Row, them: &Row, out: &mut Bytes),
+        pairwise_body);
+    entry!("avx2", target_feature = "avx2",
+        l1_avx2<>(x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1],
+        l1_avx2_body);
+    entry!("avx2", target_feature = "avx2",
+        l2<>(h: &[u8; L1], w: &L2Pairs, bias: &[i32; L2]) -> [i32; L2],
+        l2_body);
+    entry!("avx2,avxvnni", all(target_feature = "avx2", target_feature = "avxvnni"),
+        l1_vnni<>(x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1],
+        l1_vnni_body);
 
     #[inline(always)]
     unsafe fn load(row: &Row, reg: usize) -> __m256i {
@@ -439,5 +548,139 @@ mod x86 {
             }
             (hsum(a), hsum(b))
         }
+    }
+
+    /// Products per register: 32 u8 outputs from two registers of 16 accumulators per half.
+    const PAIR_STEP: usize = 2 * LANES;
+    const _: () = assert!((HIDDEN / 2).is_multiple_of(PAIR_STEP));
+    /// u8 lanes in a register.
+    const BYTE_LANES: usize = 32;
+    /// Neurons [`l1_body`] sums together (one `vphaddd` tree).
+    const L1_GROUP: usize = 4;
+    const _: () = assert!(HIDDEN.is_multiple_of(BYTE_LANES) && L1.is_multiple_of(L1_GROUP));
+
+    /// Register `reg` of `row` clamped to `[0, QA]`.
+    #[inline(always)]
+    unsafe fn clamped(row: &Row, reg: usize) -> __m256i {
+        // SAFETY: as in `load`; the caller has AVX2.
+        unsafe {
+            _mm256_min_epi16(
+                _mm256_max_epi16(load(row, reg), _mm256_setzero_si256()),
+                _mm256_set1_epi16(QA as i16),
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn pairwise_body(us: &Row, them: &Row, out: &mut Bytes) {
+        const HALF: usize = HIDDEN / 2;
+        // SAFETY: every load is register `reg < REGS` of a row and every store 32 bytes at
+        // `p * HALF + k * PAIR_STEP + 32 <= HIDDEN`; the caller has AVX2.
+        unsafe {
+            for (p, acc) in [us, them].into_iter().enumerate() {
+                for k in 0..HALF / PAIR_STEP {
+                    let reg = k * PAIR_STEP / LANES;
+                    let (a0, a1) = (clamped(acc, reg), clamped(acc, reg + 1));
+                    let (b0, b1) = (
+                        clamped(acc, reg + HALF / LANES),
+                        clamped(acc, reg + HALF / LANES + 1),
+                    );
+                    // `vpmulhrsw` gives ((a << 6) * b + 2^14) >> 15 = (a * b + 256) >> 9:
+                    // a << 6 <= 16,320 fits i16 and the product is exact in its i32.
+                    const _: () = assert!(PAIR_SHIFT == 9);
+                    let p0 = _mm256_mulhrs_epi16(_mm256_slli_epi16::<6>(a0), b0);
+                    let p1 = _mm256_mulhrs_epi16(_mm256_slli_epi16::<6>(a1), b1);
+                    // `vpackuswb` interleaves the 128-bit lanes (p0 lo, p1 lo, p0 hi, p1 hi);
+                    // the permute puts the 8-byte quarters back in order.
+                    let packed =
+                        _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi16(p0, p1));
+                    _mm256_storeu_si256(
+                        out.0.as_mut_ptr().add(p * HALF + k * PAIR_STEP).cast(),
+                        packed,
+                    );
+                }
+            }
+        }
+    }
+
+    /// The `L1` sums of [`super::l1`]: each group of four neurons keeps one i32 register per
+    /// neuron over the input, then one `vphaddd` tree gives the four totals. `VNNI` picks
+    /// `vpdpbusd` or `vpmaddubsw` + `vpmaddwd` (by 1) + `vpaddd`.
+    #[inline(always)]
+    unsafe fn l1_body<const VNNI: bool>(
+        x: &Bytes,
+        w: &[[i8; HIDDEN]; L1],
+        bias: &[i32; L1],
+    ) -> [i32; L1] {
+        let mut out = [0i32; L1];
+        // SAFETY: every load is 32 bytes at `r * BYTE_LANES + 32 <= HIDDEN` of a row of
+        // `HIDDEN` bytes, and every 16-byte bias load and store at `g + 4 <= L1`; the caller has
+        // AVX2 (and AVX-VNNI when `VNNI`).
+        unsafe {
+            let ones = _mm256_set1_epi16(1);
+            for g in (0..L1).step_by(L1_GROUP) {
+                let mut s = [_mm256_setzero_si256(); L1_GROUP];
+                for r in 0..HIDDEN / BYTE_LANES {
+                    let xv = _mm256_load_si256(x.0.as_ptr().add(r * BYTE_LANES).cast());
+                    for (k, s) in s.iter_mut().enumerate() {
+                        let wv = _mm256_loadu_si256(w[g + k].as_ptr().add(r * BYTE_LANES).cast());
+                        *s = if VNNI {
+                            _mm256_dpbusd_avx_epi32(*s, xv, wv)
+                        } else {
+                            _mm256_add_epi32(
+                                *s,
+                                _mm256_madd_epi16(_mm256_maddubs_epi16(xv, wv), ones),
+                            )
+                        };
+                    }
+                }
+                // Per 128-bit lane: [s0, s1, s2, s3] partial sums, then the two lanes added.
+                let s01 = _mm256_hadd_epi32(s[0], s[1]);
+                let s23 = _mm256_hadd_epi32(s[2], s[3]);
+                let s = _mm256_hadd_epi32(s01, s23);
+                let sum =
+                    _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+                let sum = _mm_add_epi32(sum, _mm_loadu_si128(bias.as_ptr().add(g).cast()));
+                _mm_storeu_si128(out.as_mut_ptr().add(g).cast(), sum);
+            }
+        }
+        out
+    }
+
+    #[inline(always)]
+    unsafe fn l1_avx2_body(x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1] {
+        // SAFETY: the caller has AVX2.
+        unsafe { l1_body::<false>(x, w, bias) }
+    }
+
+    #[inline(always)]
+    unsafe fn l1_vnni_body(x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1] {
+        // SAFETY: the caller has AVX2 and AVX-VNNI.
+        unsafe { l1_body::<true>(x, w, bias) }
+    }
+
+    /// [`super::l2`]: per input pair, the pair broadcast as one i32 (two i16) and one
+    /// `vpmaddwd` per eight outputs.
+    #[inline(always)]
+    unsafe fn l2_body(h: &[u8; L1], w: &L2Pairs, bias: &[i32; L2]) -> [i32; L2] {
+        let mut out = [0i32; L2];
+        // SAFETY: the loads and stores are the 32 bytes of `w[k][r]` and of `bias` and `out` at
+        // `8r < L2`; the caller has AVX2.
+        unsafe {
+            let mut acc: [__m256i; L2 / 8] =
+                std::array::from_fn(|r| _mm256_loadu_si256(bias.as_ptr().add(8 * r).cast()));
+            for (k, regs) in w.iter().enumerate() {
+                let pair = i32::from(h[2 * k]) | (i32::from(h[2 * k + 1]) << 16);
+                let hv = _mm256_set1_epi32(pair);
+                for (a, lanes) in acc.iter_mut().zip(regs) {
+                    let wv = _mm256_loadu_si256(lanes.as_ptr().cast());
+                    *a = _mm256_add_epi32(*a, _mm256_madd_epi16(hv, wv));
+                }
+            }
+            for (r, a) in acc.into_iter().enumerate() {
+                _mm256_storeu_si256(out.as_mut_ptr().add(8 * r).cast(), a);
+            }
+        }
+        out
     }
 }
