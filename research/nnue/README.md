@@ -822,3 +822,58 @@ cargo build --release --features hidden-640 --bin nnue-trainer   # on trainer/gr
 taskset -c 0-15 nice -n 5 $D/bin/nnue-trainer-h640-<sha> <net13's 23 --data dirs, bin/net13.sh> \
     --init $D/nets/net13.f32 --grow --arch v3 --epochs 4 --lr 0.0003 --threads 16 --out $D/nets/net14w.nnue
 ```
+
+**Dense head, v4 nets (2026-12-18, branch `nnue/dense-head`).** Stockfish-style head after the accumulator, as a new
+net version so v1-v3 nets load and play exactly as before (net 13: `bench 12` 990,366 nodes in both builds;
+`--epochs 0 --init net13.f32` still writes the shipped file byte for byte; default v2 and v3 trainer runs give
+byte-identical `.nnue` and `.f32` to the trainer on main). A v4 net has the v3 inputs (mirrored, 1, 2 or 4 king
+buckets), the same `512 x 2` i16 accumulators, then per output bucket instead of one SCReLU dot product:
+
+```text
+x  = for each side (side to move first): clamp(a[i], 0, 1) * clamp(a[i + 256], 0, 1), i < 256   -> 512 u8 (x127)
+h1 = clamp(W1 x + b1, 0, 1)    16 neurons    int8 weights (x64), int32 sums and bias (x127*64)
+h2 = clamp(W2 h1 + b2, 0, 1)   32 neurons    int8, int32
+out = w3 . h2 + b3             cp = out * 400 / (127 * 64)
+```
+
+Activations round to nearest (`(a*b + 256) >> 9` via `vpmulhrsw`, `(z + 32) >> 6`); every sum is exact in i32 (the
+loader bounds the head biases at 2^24). Kernels (`src/nnue/simd.rs`): pairwise products (AVX2), L1 (`vpmaddubsw` +
+`vpmaddwd`, or `vpdpbusd` with AVX-VNNI), L2 (`vpmaddwd` on weights paired at load), each with a portable version; all
+are bit-identical to the portable ones and to an i64 reference of the formulas above (tests). The file: the v3 header
+with version 4 and L1 = 16, L2 = 32 in bytes 20-23, the i16 feature weights and bias, then per bucket W1, b1, W2, b2, w3,
+b3 (i8 weights, i32 biases); 858,944 bytes at K = 1.
+
+Trainer: `--arch v4 [--king-buckets N]` (f32 forward and backward for the head, gradient checked against finite
+differences in every block), `--init-ft NET.f32` (feature transformer from a v3 net, head random), and
+`--init NET.f32 --epochs 0 --quant-report FILE.epd` (float net against the engine reading its quantised file). The
+head draws one init (uniform +-1/sqrt(fan in), zero biases) copied into all 8 buckets.
+
+Checked in a bawn room: engine against the trainer's float forward on 1,512 positions (`bench/sts/sts.epd`,
+`bench/suite.epd`) with a random net built to keep the clipped ReLUs active, mean |eval| 593 / 418 cp at K = 1 / 4:
+mean |diff| 17.6 / 32.5 cp, max 84.5 / 80.3; against the float net on the quantised weights (what is left is the
+activations' rounding) mean 3.2 / 3.5, max 18.3. Most of the first figure is one offset per net, from L1 weights of
++-0.15 rounded to steps of 1/64. For scale, net 13 itself is 6.4 cp mean, 29.1 max from its float net on STS. A
+trained v4 net's figure is the `--quant-report` line; QAT (backlog, after the head) is the fix if it is large.
+Speed, E-core 17 with SPRTs running (load 15-20, so noisy): `bench 12` with a v4 net (net 13's feature transformer
+and a random head, 399,929 nodes, a different tree) against net 13, 8 interleaved runs: median -10%, mean -12% nps
+(per run +1% to -33%); the head alone costs about 370-460 ns per evaluation against 80-140 for net 13's output layer
+(same core). The trainer runs a v4 net at about 0.7-0.8 of the v3 speed (4 threads). Smoke run: 2 epochs on
+`tests/data/trainer-tiny` train, the net loads, searches and re-exports byte for byte.
+
+Default builds keep net 13. Night run (net 13's data and recipe, `--arch v4`, from scratch; about 2.5 h at net 13's
+1.9 h x 1/0.75):
+
+```text
+git checkout nnue/dense-head && cargo build --release --bin nnue-trainer
+cp target/release/nnue-trainer $D/bin/nnue-trainer-v4-<sha>
+taskset -c 0-15 nice -n 5 $D/bin/nnue-trainer-v4-<sha> <net13's 23 --data dirs, bin/net13.sh> \
+    --out $D/nets/net14h.nnue --epochs 10 --arch v4 --threads 16 > $D/nets/net14h.log 2>&1
+$D/bin/nnue-trainer-v4-<sha> --init $D/nets/net14h.f32 --arch v4 --epochs 0 --out /tmp/check.nnue \
+    --quant-report bench/sts/sts.epd
+```
+
+From scratch rather than `--init-ft net13.f32`: net 13's neurons were trained to be useful one at a time under
+SCReLU, and the pairwise product multiplies neuron i with i + 256, an arbitrary pairing, so its features are not the
+ones a product wants; a from-scratch run also measures the architecture alone, and 10 epochs fit a night. If there is
+room, `--init-ft $D/nets/net13.f32` with the same flags is the second arm. Compare both on the fixed
+`val-seed9999-1M.bin` (`--val`), then embed (`nets/lemonate-1.nnue`) and SPRT against main.
