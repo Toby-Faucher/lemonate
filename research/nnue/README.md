@@ -860,7 +860,7 @@ and a random head, 399,929 nodes, a different tree) against net 13, 8 interleave
 (same core). The trainer runs a v4 net at about 0.7-0.8 of the v3 speed (4 threads). Smoke run: 2 epochs on
 `tests/data/trainer-tiny` train, the net loads, searches and re-exports byte for byte.
 
-Default builds keep net 13. Night run (net 13's data and recipe, `--arch v4`, from scratch; about 2.5 h at net 13's
+Default builds kept net 13 until net 14h (below). Night run (net 13's data and recipe, `--arch v4`, from scratch; about 2.5 h at net 13's
 1.9 h x 1/0.75):
 
 ```text
@@ -877,6 +877,19 @@ SCReLU, and the pairwise product multiplies neuron i with i + 256, an arbitrary 
 ones a product wants; a from-scratch run also measures the architecture alone, and 10 epochs fit a night. If there is
 room, `--init-ft $D/nets/net13.f32` with the same flags is the second arm. Compare both on the fixed
 `val-seed9999-1M.bin` (`--val`), then embed (`nets/lemonate-1.nnue`) and SPRT against main.
+
+**Net 14h ships: the dense head as the default (2026-12-18, exp 0314).** `nets/net14h.json`: net 13's data (468,630,325
+positions) and recipe, 10 epochs from scratch, with `--arch v4`, trained in 3678 s on 16 threads (trainer `029be1f`).
+`nets/lemonate-1.nnue` is now this v4 net (858,944 bytes). It was gated externally, not by self-play: 4 seeds of 1000
+games per side against Stockfish 15.1 at `UCI_Elo` 2700 (`bench/ext_ab.py`, seeds 20261228-31): **+5.0 ± 12.6 Elo**
+per game, +5.1 ± 10.6 by 1999 opening blocks; per seed +16.3, +1.0, +1.7, +1.0 (each ±25). Seed 1 carried most of the
+early gain: seeds 2-4 alone pool to about +1.3 ± 14.5, so the honest reading is "probably slightly positive, not
+proven" (the interval includes zero). It ships anyway because it is the only net since net 13 with a positive pooled
+external A/B, and v4 is the base for the next dense-head nets. Speed
+(E-cores, `bench.py check`): CPU time per node +14.9% and +17.1%, time to depth +9.5..+12.1%, `bench 12` 933,480
+nodes against 975,004 (a different tree). The A/B is at equal time, so the speed cost is already inside the +5.0. The
+`v4` loader and the v3 loader both stay, so older v3 nets still load. The data is net 13's, so no ODbL notice is added
+(no Stockfish binpack positions). Records: `research/experiments/0314-external-ab-net13-net14h`.
 
 ## Visited-position screen (2026-12-17)
 

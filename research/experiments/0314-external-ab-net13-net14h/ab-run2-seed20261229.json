@@ -1,0 +1,38 @@
+{
+  "base": {
+    "commit": "fab293e6f082eb7accc4709b77ba1b9c87359e26",
+    "wins": 342,
+    "losses": 345,
+    "draws": 313,
+    "strength": [
+      -1.0423098835049887,
+      17.848832011773432,
+      1000,
+      0.4985
+    ]
+  },
+  "cand": {
+    "commit": "15de1bd604b349a5c914207084b90deb82081f89",
+    "wins": 348,
+    "losses": 348,
+    "draws": 304,
+    "strength": [
+      0.0,
+      17.9653213299296,
+      1000,
+      0.5
+    ]
+  },
+  "difference": {
+    "elo": 1.0423098835049887,
+    "error95": 25.324564649212263
+  },
+  "difference_by_opening_blocks": {
+    "elo": 1.0423098835049887,
+    "error95": 21.1751484213912,
+    "openings": 500
+  },
+  "anchor": 2700,
+  "games_each": 1000,
+  "srand": 20261229
+}

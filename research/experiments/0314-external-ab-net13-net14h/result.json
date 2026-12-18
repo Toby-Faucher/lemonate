@@ -1,0 +1,25 @@
+{
+  "status": "accepted",
+  "baseline_commit": "fab293e",
+  "candidate_commit": "15de1bd",
+  "reason": "external A/B (four runs of 1000 games each): net 14h (net 13's data and recipe with the v4 dense head) is +5.0 +/- 12.6 Elo above main fab293e (net 13) against Stockfish 15.1 at UCI_Elo 2700 (+5.1 +/- 10.6 by opening blocks): positive, the interval includes zero; the engine is 15-17% slower per node, which is inside this figure because the games are equal-time",
+  "sprt": {
+    "games": 8000,
+    "elo": 5.0,
+    "elo_err": 12.6,
+    "verdict": "not an SPRT: 4000 games each against one anchor"
+  },
+  "external_ab": {
+    "anchor": 2700,
+    "games_each": 4000,
+    "runs": [
+      {"seed": 20261228, "difference": 16.3, "error95": 25.2},
+      {"seed": 20261229, "difference": 1.0, "error95": 25.3},
+      {"seed": 20261230, "difference": 1.7, "error95": 25.3},
+      {"seed": 20261231, "difference": 1.0, "error95": 24.8}
+    ],
+    "net13": {"wins": 1346, "losses": 1358, "draws": 1296, "elo": -1.0, "error95": 8.9},
+    "net14h": {"wins": 1405, "losses": 1359, "draws": 1236, "elo": 4.0, "error95": 9.0},
+    "difference_by_opening_blocks": {"elo": 5.1, "error95": 10.6, "openings": 1999}
+  }
+}
