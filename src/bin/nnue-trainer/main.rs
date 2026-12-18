@@ -3575,7 +3575,9 @@ mod tests {
                 .for_each(|b| *b = 0.3 + 0.4 * rng.uniform());
             for b in 0..BUCKETS {
                 for w in &mut p[l.ow + b * 2 * H..][..2 * H] {
-                    *w = (rng.uniform() * 2.0 - 1.0) * 0.15;
+                    // A sum of `2 * H` such terms grows with sqrt(H): scaled so the test's evaluations
+                    // stay at the size tuned at H = 512 (a wider net would clip its accumulators).
+                    *w = (rng.uniform() * 2.0 - 1.0) * 0.15 * (512.0 / H as f32).sqrt();
                 }
                 p[l.ob + b] = 0.5 * (b as f32 - 3.5);
             }
@@ -3593,8 +3595,10 @@ mod tests {
                 let s = decode_for(arch, &ChessBoard::from_board(&board, 0, 1), 0.25);
                 let float = forward(&p, &s, &mut [0f32; 2 * H]) * SCALE as f32;
                 let int = net.evaluate(&board) as f32;
+                // The rounding of random weights adds up over the width: 10 cp at H = 512, more above.
+                let slack = 10.0 * (H as f32 / 512.0).max(1.0).powi(2);
                 assert!(
-                    (float - int).abs() < 10.0 + 0.1 * float.abs(),
+                    (float - int).abs() < slack + 0.1 * float.abs(),
                     "{king_buckets} buckets, {fen}: trainer {float} engine {int}"
                 );
             }
@@ -4493,18 +4497,21 @@ mod tests {
             // against L1 weights of +-0.15 move each L1 sum by a fixed amount, so most of it is
             // one offset per net. On the grid mean 3.2 and 3.5, max 18.3: the activations'
             // steps of 1/127.
+            // The quantisation errors of random weights grow with the width (tuned at H = 512).
+            let width = (H as f64 / 512.0).sqrt().max(1.0);
+            let width32 = width as f32;
             assert!(
                 size / n > 100.0,
                 "evaluations too small to test: {}",
                 size / n
             );
             assert!(
-                sum / n < 45.0 && max < 120.0,
+                sum / n < 45.0 * width && max < 120.0 * width32,
                 "mean |diff| {} max {max}",
                 sum / n
             );
             assert!(
-                sum_s / n < 5.0 && max_s < 30.0,
+                sum_s / n < 5.0 * width && max_s < 30.0 * width32,
                 "on the grid: mean {} max {max_s}",
                 sum_s / n
             );

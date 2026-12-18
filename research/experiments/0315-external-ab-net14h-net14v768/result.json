@@ -1,0 +1,25 @@
+{
+  "status": "accepted",
+  "baseline_commit": "6f28047",
+  "candidate_commit": "fc89b87",
+  "reason": "external A/B (four runs of 1000 games each): net 14v768 (net 14h's data and recipe with a 768-wide feature transformer) is +11.7 +/- 12.6 Elo above main 6f28047 (net 14h) against Stockfish 15.1 at UCI_Elo 2700 (+11.7 +/- 10.8 by opening blocks): positive, the lower end of the block interval is about +1; all four seeds were positive but they fall from +21.9 to +2.1; the engine is about 13% slower per node, which is inside this figure because the games are equal-time",
+  "sprt": {
+    "games": 8000,
+    "elo": 11.7,
+    "elo_err": 12.6,
+    "verdict": "not an SPRT: 4000 games each against one anchor"
+  },
+  "external_ab": {
+    "anchor": 2700,
+    "games_each": 4000,
+    "runs": [
+      {"seed": 20270101, "difference": 15.0, "error95": 25.4},
+      {"seed": 20270102, "difference": 21.9, "error95": 25.6},
+      {"seed": 20270103, "difference": 7.7, "error95": 25.0},
+      {"seed": 20270104, "difference": 2.1, "error95": 25.3}
+    ],
+    "net14h": {"wins": 1412, "losses": 1341, "draws": 1247, "elo": 6.2, "error95": 8.9},
+    "net14v768": {"wins": 1484, "losses": 1279, "draws": 1237, "elo": 17.8, "error95": 9.0},
+    "difference_by_opening_blocks": {"elo": 11.7, "error95": 10.8, "openings": 2000}
+  }
+}

@@ -28,6 +28,8 @@ tune = []
 # HIDDEN = 640 instead of 512, for engine and trainer alike (a build has one width; narrower nets
 # load zero-padded). For growing a 512 net into 640 (`nnue-trainer --grow`) and playing the result.
 hidden-640 = []
+# HIDDEN = 512: the width of nets 10e to 14h (a v4 net must match the build's width exactly).
+hidden-512 = []
 
 [dependencies]
 

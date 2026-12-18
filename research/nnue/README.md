@@ -891,6 +891,20 @@ nodes against 975,004 (a different tree). The A/B is at equal time, so the speed
 `v4` loader and the v3 loader both stay, so older v3 nets still load. The data is net 13's, so no ODbL notice is added
 (no Stockfish binpack positions). Records: `research/experiments/0314-external-ab-net13-net14h`.
 
+**Net 14v768 ships: the v4 net at width 768 (2026-12-18, exp 0315).** `nets/net14v768.json`: net 14h's data and recipe
+(net 13's 468,630,325 positions, 10 epochs, `--arch v4`, random init) with the feature transformer 768 wide instead of
+512, 8990 s on 16 threads. `HIDDEN` is now 768 by default (`--features hidden-512` rebuilds the 512-wide engine and
+trainer for net 14h and older nets, `hidden-640` stays; a v4 net must match the build's width exactly, v3 nets narrower
+than the build still load zero-padded). Gated externally: 4 seeds of 1000 games per side against Stockfish 15.1 at
+`UCI_Elo` 2700 (seeds 20270101-04) against main 6f28047 (net 14h): **+11.7 ± 12.6 Elo** per game, +11.7 ± 10.8 by 2000
+opening blocks; per seed +15.0, +21.9, +7.7, +2.1 (each ±25). The seeds fall in order, as net 14h's did (+16.3, then
+about +1): the first seeds of a run look better than its pool, so the honest reading is "positive, somewhere
+between +1 and +24, probably +5 to +12". Speed (E-cores, `bench.py check` against net 14h): CPU time per node +13.0% and
++13.5%, time to depth +28%, `bench 12` 1,059,122 nodes against 933,480; with net 14h's cost over net 13 that is about
++30% per node over net 13, paid for inside the equal-time A/B. Records: `research/experiments/0315-external-ab-net14h-net14v768`.
+The tests that compare the engine with the trainer's float net on random weights scale their tolerances with the
+width (the rounding of random weights adds up over `H`).
+
 ## Visited-position screen (2026-12-17)
 
 `visited-screen` scores nets on positions from real games, labelled with Stockfish, and checks the score against measured Elo. It ranks our nine nets better than the fixed validation file but not clearly enough to gate SPRTs; method, numbers and verdict in [`visited-screen.md`](visited-screen.md).
