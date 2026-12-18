@@ -111,6 +111,10 @@ tunables! {
     MAT_SCALE_NPM_DIV = 32, 8, 128, 3.0;
     /// Material scaling: added to the scale for every pawn on the board.
     MAT_SCALE_PAWN = 8, 0, 32, 1.0;
+    /// Correction history: weight (out of 64) of the pawn-structure table in the corrected eval.
+    CORR_PAWN_WEIGHT = 64, 16, 128, 6.0;
+    /// Correction history: weight (out of 64) of each side's non-pawn table in the corrected eval.
+    CORR_NONPAWN_WEIGHT = 24, 0, 96, 6.0;
 }
 
 /// Read a tunable: the const in a normal build, the live UCI value in a tune build.
