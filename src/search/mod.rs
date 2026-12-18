@@ -620,8 +620,20 @@ impl SearchEngine {
                 } else {
                     result.score - score
                 };
+                // Share of the root nodes under the new best move (one line only: MultiPV
+                // re-searches the root, which would blur the shares).
+                let node_scale = match best_move {
+                    Some(mv) if self.multipv == 1 => self.time_manager.node_scale(
+                        &mv,
+                        depth,
+                        tp!(NF_MIN_DEPTH),
+                        tp!(NF_REF),
+                        tp!(NF_SLOPE),
+                    ),
+                    _ => 1.0,
+                };
                 self.time_manager
-                    .adjust_after_iteration(stable_iters, changed, drop);
+                    .adjust_after_iteration(stable_iters, changed, drop, node_scale);
             } else {
                 stable_iters = 1;
             }
@@ -1267,6 +1279,7 @@ impl SearchEngine {
             }
 
             move_count += 1;
+            let root_nodes_before = self.stats.total_nodes();
             if ply == 0 {
                 self.report_currmove(mv, move_count);
             }
@@ -1401,6 +1414,12 @@ impl SearchEngine {
             // Unmake the move.
             self.path.pop();
             self.unmake(board, mv, undo);
+
+            // The root move's share of the nodes feeds the time manager.
+            if ply == 0 {
+                let spent = self.stats.total_nodes() - root_nodes_before;
+                self.time_manager.record_root_effort(&mv, spent);
+            }
 
             // Check for time out; a root move is a boundary worth a fresh look at the clock.
             let timed_out = if ply == 0 {
@@ -3319,5 +3338,28 @@ mod tests {
             "the threefold at the horizon scored {}",
             r.score
         );
+    }
+
+    #[test]
+    fn a_game_clock_search_records_the_root_effort_and_a_fixed_depth_one_does_not_change() {
+        let board =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1").unwrap();
+        // Fixed depth: the same nodes with the factor on or off, since it is a time-only change.
+        let nodes = |on: bool| {
+            let mut engine = SearchEngine::new();
+            let limits = SearchLimits::depth(8).with_node_fraction(on);
+            engine.search(&board, limits).stats.total_nodes()
+        };
+        assert_eq!(nodes(true), nodes(false));
+
+        // Game clock: the best move has a recorded, positive share of the root nodes.
+        let mut engine = SearchEngine::new();
+        let limits = SearchLimits::game_clock(60_000, 0, None).with_depth(8);
+        let result = engine.search(&board, limits);
+        let best = result.best_move.expect("a move");
+        // Reference 0 and slope 100 make the factor `1 - share`, which is 1 only if nothing
+        // was recorded and below 1 for any positive share.
+        let scale = engine.time_manager.node_scale(&best, 8, 1, 0, 100);
+        assert!(scale < 1.0, "no root effort recorded: {scale}");
     }
 }

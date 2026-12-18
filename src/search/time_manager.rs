@@ -156,6 +156,58 @@ const SCORE_DROP_CP: i32 = 30;
 /// Soft limit multiplier when the score dropped by at least `SCORE_DROP_CP`.
 const SCORE_DROP_SCALE: f64 = 1.4;
 
+/// Bounds of the node-fraction multiplier on the soft limit.
+const NODE_SCALE_MIN: f64 = 0.5;
+const NODE_SCALE_MAX: f64 = 2.0;
+
+/// Soft-limit multiplier from the share of root nodes the best move took: 1 at `reference`
+/// (hundredths), falling as the share rises and growing as it falls, `slope` (hundredths) per
+/// unit of share. A move that owns most of the nodes is clear, so the search can stop sooner; a
+/// move that has not earned its share is worth more time.
+pub fn node_fraction_scale(fraction: f64, reference: i32, slope: i32) -> f64 {
+    let scale = 1.0 + (f64::from(reference) / 100.0 - fraction) * (f64::from(slope) / 100.0);
+    scale.clamp(NODE_SCALE_MIN, NODE_SCALE_MAX)
+}
+
+/// Nodes each root move has taken so far in this search (all iterations and re-searches).
+#[derive(Clone, Debug, Default)]
+struct RootEffort {
+    moves: Vec<(Move, u64)>,
+    total: u64,
+}
+
+impl RootEffort {
+    fn same(a: &Move, b: &Move) -> bool {
+        a.from == b.from && a.to == b.to && a.move_type == b.move_type
+    }
+
+    fn add(&mut self, mv: &Move, nodes: u64) {
+        self.total += nodes;
+        match self.moves.iter_mut().find(|(m, _)| Self::same(m, mv)) {
+            Some((_, n)) => *n += nodes,
+            None => self.moves.push((*mv, nodes)),
+        }
+    }
+
+    /// The share of all root nodes that went under `mv`; `None` before any node was recorded.
+    fn fraction(&self, mv: &Move) -> Option<f64> {
+        if self.total == 0 {
+            return None;
+        }
+        let nodes = self
+            .moves
+            .iter()
+            .find(|(m, _)| Self::same(m, mv))
+            .map_or(0, |(_, n)| *n);
+        Some(nodes as f64 / self.total as f64)
+    }
+
+    fn clear(&mut self) {
+        self.moves.clear();
+        self.total = 0;
+    }
+}
+
 /// Minimum time to allocate (1 millisecond).
 const MIN_TIME_MS: u64 = 1;
 
@@ -210,6 +262,9 @@ pub struct SearchLimits {
     /// Time reserved for GUI and communication latency, taken off the budget (UCI
     /// `Move Overhead`). Applies to `movetime` and game-clock searches.
     pub overhead_ms: u64,
+    /// Scale the soft limit by the share of root nodes spent on the best move (UCI
+    /// `NodeFraction`). Game-clock searches only; off restores the stability/score-drop scaling alone.
+    pub node_fraction: bool,
     /// Called after every completed iteration, for streaming `info` lines (optional).
     pub info_sink: Option<InfoSink>,
     /// Number of best root moves to search and report (UCI `MultiPV`); 1 is a normal search.
@@ -231,6 +286,7 @@ impl SearchLimits {
             smp_stop_signal: None,
             shared_nodes: None,
             overhead_ms: 0,
+            node_fraction: true,
             info_sink: None,
             multipv: 1,
             ponder: None,
@@ -249,6 +305,7 @@ impl SearchLimits {
             smp_stop_signal: None,
             shared_nodes: None,
             overhead_ms: 0,
+            node_fraction: true,
             info_sink: None,
             multipv: 1,
             ponder: None,
@@ -267,6 +324,7 @@ impl SearchLimits {
             smp_stop_signal: None,
             shared_nodes: None,
             overhead_ms: 0,
+            node_fraction: true,
             info_sink: None,
             multipv: 1,
             ponder: None,
@@ -289,6 +347,7 @@ impl SearchLimits {
             smp_stop_signal: None,
             shared_nodes: None,
             overhead_ms: 0,
+            node_fraction: true,
             info_sink: None,
             multipv: 1,
             ponder: None,
@@ -327,6 +386,12 @@ impl SearchLimits {
     /// Reserve `ms` milliseconds for communication latency.
     pub fn with_overhead(mut self, ms: u64) -> Self {
         self.overhead_ms = ms;
+        self
+    }
+
+    /// Turn the node-fraction time factor on or off (UCI `NodeFraction`).
+    pub fn with_node_fraction(mut self, on: bool) -> Self {
+        self.node_fraction = on;
         self
     }
 
@@ -397,6 +462,10 @@ pub struct TimeManager {
     use_time_limit: bool,
     /// Whether this is a game-clock search (only these scale the soft limit per iteration).
     dynamic_soft: bool,
+    /// Whether the node-fraction factor applies (see `SearchLimits::node_fraction`).
+    node_fraction: bool,
+    /// Nodes per root move, for the node-fraction factor.
+    root_effort: RootEffort,
     /// Shared stop flag set by another thread (UCI `stop`).
     stop_signal: Option<Arc<AtomicBool>>,
     /// Helper-only stop flag set by the SMP coordinator when worker 0
@@ -462,6 +531,8 @@ impl TimeManager {
             soft_node_limit: limits.soft_nodes,
             use_time_limit,
             dynamic_soft: matches!(limits.time_control, TimeControl::GameClock { .. }),
+            node_fraction: limits.node_fraction,
+            root_effort: RootEffort::default(),
             stop_signal: limits.stop_signal.clone(),
             smp_stop_signal: limits.smp_stop_signal.clone(),
             shared_nodes: limits.shared_nodes.clone(),
@@ -479,6 +550,7 @@ impl TimeManager {
         self.stopped = false;
         self.nodes_searched = 0;
         self.unflushed_nodes = 0;
+        self.root_effort.clear();
         self.next_clock_read.set(0);
         self.expired.set(false);
         self.awaiting_ponderhit
@@ -802,16 +874,53 @@ impl TimeManager {
     ///
     /// Always derived from the base soft limit and never above the hard limit, so
     /// repeated calls do not compound.
-    pub fn adjust_after_iteration(&mut self, stable_iters: u32, changed: bool, score_drop: i32) {
+    ///
+    /// `node_scale` is the node-fraction multiplier (see [`TimeManager::node_scale`]); it
+    /// combines with the stability and score-drop factors by product.
+    pub fn adjust_after_iteration(
+        &mut self,
+        stable_iters: u32,
+        changed: bool,
+        score_drop: i32,
+        node_scale: f64,
+    ) {
         if !self.dynamic_soft {
             return;
         }
 
-        let scale = Self::dynamic_scale(stable_iters, changed, score_drop);
+        let scale = Self::dynamic_scale(stable_iters, changed, score_drop) * node_scale;
         let scaled = self.base_soft_limit.mul_f64(scale);
         self.soft_limit = scaled
             .min(self.hard_limit)
             .max(Duration::from_millis(MIN_TIME_MS).min(self.hard_limit));
+    }
+
+    /// Record that the root move `mv` took `nodes` more nodes (game-clock searches with the
+    /// node-fraction factor on; a no-op otherwise).
+    pub fn record_root_effort(&mut self, mv: &Move, nodes: u64) {
+        if self.dynamic_soft && self.node_fraction {
+            self.root_effort.add(mv, nodes);
+        }
+    }
+
+    /// The node-fraction multiplier for the soft limit after an iteration at `depth` whose
+    /// best move is `best`: 1 when the factor is off, the search is not a game-clock one, `depth`
+    /// is below `min_depth` (shares are noisy there) or no root node was recorded.
+    pub fn node_scale(
+        &self,
+        best: &Move,
+        depth: u8,
+        min_depth: i32,
+        reference: i32,
+        slope: i32,
+    ) -> f64 {
+        if !self.dynamic_soft || !self.node_fraction || i32::from(depth) < min_depth {
+            return 1.0;
+        }
+        match self.root_effort.fraction(best) {
+            Some(fraction) => node_fraction_scale(fraction, reference, slope),
+            None => 1.0,
+        }
     }
 
     /// Get the soft time limit.
@@ -845,6 +954,8 @@ impl Default for TimeManager {
             soft_node_limit: None,
             use_time_limit: false,
             dynamic_soft: false,
+            node_fraction: false,
+            root_effort: RootEffort::default(),
             stop_signal: None,
             smp_stop_signal: None,
             shared_nodes: None,
@@ -1227,19 +1338,19 @@ mod tests {
         let base_soft = base.soft_limit();
 
         let mut stable = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        stable.adjust_after_iteration(4, false, 0);
+        stable.adjust_after_iteration(4, false, 0, 1.0);
         assert!(stable.soft_limit() < base_soft);
 
         let mut few = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        few.adjust_after_iteration(3, false, 0);
+        few.adjust_after_iteration(3, false, 0, 1.0);
         assert_eq!(few.soft_limit(), base_soft);
 
         let mut changed = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        changed.adjust_after_iteration(1, true, 0);
+        changed.adjust_after_iteration(1, true, 0, 1.0);
         assert!(changed.soft_limit() > base_soft);
 
         let mut dropped = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        dropped.adjust_after_iteration(2, false, SCORE_DROP_CP);
+        dropped.adjust_after_iteration(2, false, SCORE_DROP_CP, 1.0);
         assert!(dropped.soft_limit() > base_soft);
     }
 
@@ -1248,13 +1359,13 @@ mod tests {
         let mut tm = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
         let base_soft = tm.soft_limit();
         tm.hard_limit = base_soft + Duration::from_millis(1);
-        tm.adjust_after_iteration(1, true, 100);
+        tm.adjust_after_iteration(1, true, 100, 1.0);
         assert_eq!(tm.soft_limit(), tm.hard_limit());
 
         let mut tm = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        tm.adjust_after_iteration(1, true, 0);
+        tm.adjust_after_iteration(1, true, 0, 1.0);
         let once = tm.soft_limit();
-        tm.adjust_after_iteration(1, true, 0);
+        tm.adjust_after_iteration(1, true, 0, 1.0);
         assert_eq!(tm.soft_limit(), once);
     }
 
@@ -1268,9 +1379,9 @@ mod tests {
         ] {
             let mut tm = TimeManager::new(&limits);
             let soft = tm.soft_limit();
-            tm.adjust_after_iteration(1, true, 100);
+            tm.adjust_after_iteration(1, true, 100, 1.0);
             assert_eq!(tm.soft_limit(), soft);
-            tm.adjust_after_iteration(10, false, 0);
+            tm.adjust_after_iteration(10, false, 0, 1.0);
             assert_eq!(tm.soft_limit(), soft);
         }
     }
@@ -1367,5 +1478,121 @@ mod tests {
     fn no_overhead_changes_nothing() {
         let tm = TimeManager::new(&SearchLimits::movetime(100));
         assert_eq!(tm.hard_limit, Duration::from_millis(100));
+    }
+
+    fn root_move(to: usize) -> Move {
+        Move {
+            to: crate::Square::from_index(to),
+            ..Move::NONE
+        }
+    }
+
+    #[test]
+    fn the_node_fraction_factor_is_one_at_the_reference_and_falls_as_the_share_rises() {
+        assert_eq!(node_fraction_scale(0.6, 60, 100), 1.0);
+        let high = node_fraction_scale(0.9, 60, 100);
+        let low = node_fraction_scale(0.2, 60, 100);
+        assert!((high - 0.7).abs() < 1e-9, "{high}");
+        assert!((low - 1.4).abs() < 1e-9, "{low}");
+        // Slope 0 switches it off.
+        assert_eq!(node_fraction_scale(0.95, 60, 0), 1.0);
+        assert_eq!(node_fraction_scale(0.01, 60, 0), 1.0);
+    }
+
+    #[test]
+    fn the_node_fraction_factor_is_clamped() {
+        assert_eq!(node_fraction_scale(1.0, 30, 250), NODE_SCALE_MIN);
+        assert_eq!(node_fraction_scale(0.0, 90, 250), NODE_SCALE_MAX);
+    }
+
+    #[test]
+    fn root_effort_is_the_share_of_all_recorded_nodes() {
+        let mut effort = RootEffort::default();
+        assert_eq!(effort.fraction(&root_move(1)), None);
+        effort.add(&root_move(1), 300);
+        effort.add(&root_move(2), 100);
+        effort.add(&root_move(1), 100); // a later iteration adds to the same move
+        assert_eq!(effort.fraction(&root_move(1)), Some(0.8));
+        assert_eq!(effort.fraction(&root_move(2)), Some(0.2));
+        assert_eq!(effort.fraction(&root_move(3)), Some(0.0));
+        effort.clear();
+        assert_eq!(effort.fraction(&root_move(1)), None);
+    }
+
+    fn clock_manager_with_effort(best_nodes: u64, other_nodes: u64) -> TimeManager {
+        let mut tm = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
+        tm.record_root_effort(&root_move(1), best_nodes);
+        tm.record_root_effort(&root_move(2), other_nodes);
+        tm
+    }
+
+    #[test]
+    fn a_dominant_best_move_shortens_the_soft_limit_and_a_contested_one_lengthens_it() {
+        let base = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None)).soft_limit();
+        let best = root_move(1);
+
+        let mut dominant = clock_manager_with_effort(950, 50);
+        let scale = dominant.node_scale(&best, 12, 8, 60, 100);
+        assert!(scale < 1.0, "{scale}");
+        dominant.adjust_after_iteration(2, false, 0, scale);
+        assert!(dominant.soft_limit() < base);
+
+        let mut contested = clock_manager_with_effort(300, 700);
+        let scale = contested.node_scale(&best, 12, 8, 60, 100);
+        assert!(scale > 1.0, "{scale}");
+        contested.adjust_after_iteration(2, false, 0, scale);
+        assert!(contested.soft_limit() > base);
+    }
+
+    #[test]
+    fn the_node_fraction_factor_multiplies_the_stability_and_score_factors() {
+        let base = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None)).soft_limit();
+        let mut tm = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
+        tm.adjust_after_iteration(4, false, 0, 0.5);
+        let expected = base.mul_f64(STABLE_SCALE * 0.5);
+        assert_eq!(tm.soft_limit(), expected);
+    }
+
+    #[test]
+    fn node_scale_is_one_when_the_factor_cannot_apply() {
+        let best = root_move(1);
+        // Too shallow.
+        assert_eq!(
+            clock_manager_with_effort(950, 50).node_scale(&best, 7, 8, 60, 100),
+            1.0
+        );
+        // No nodes recorded yet.
+        let empty = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
+        assert_eq!(empty.node_scale(&best, 12, 8, 60, 100), 1.0);
+        // Option off.
+        let mut off =
+            TimeManager::new(&SearchLimits::game_clock(60_000, 0, None).with_node_fraction(false));
+        off.record_root_effort(&best, 950);
+        off.record_root_effort(&root_move(2), 50);
+        assert_eq!(off.node_scale(&best, 12, 8, 60, 100), 1.0);
+        // Not a game-clock search.
+        for limits in [SearchLimits::movetime(1000), SearchLimits::depth(12)] {
+            let mut tm = TimeManager::new(&limits);
+            tm.record_root_effort(&best, 950);
+            tm.record_root_effort(&root_move(2), 50);
+            assert_eq!(tm.node_scale(&best, 12, 8, 60, 100), 1.0);
+        }
+    }
+
+    #[test]
+    fn start_forgets_the_root_effort_of_the_last_search() {
+        let mut tm = clock_manager_with_effort(950, 50);
+        tm.start();
+        assert_eq!(tm.node_scale(&root_move(1), 12, 8, 60, 100), 1.0);
+    }
+
+    #[test]
+    fn the_node_fraction_option_defaults_on() {
+        assert!(SearchLimits::game_clock(1000, 0, None).node_fraction);
+        assert!(
+            !SearchLimits::game_clock(1000, 0, None)
+                .with_node_fraction(false)
+                .node_fraction
+        );
     }
 }

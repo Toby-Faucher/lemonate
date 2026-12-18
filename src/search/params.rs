@@ -111,6 +111,14 @@ tunables! {
     MAT_SCALE_NPM_DIV = 32, 8, 128, 3.0;
     /// Material scaling: added to the scale for every pawn on the board.
     MAT_SCALE_PAWN = 8, 0, 32, 1.0;
+    /// Time: node-fraction factor on the soft limit is `1 + (NF_REF/100 - f) * NF_SLOPE/100`,
+    /// `f` being the share of root nodes under the best move; this is the share (in hundredths)
+    /// at which the factor is 1. Needs a timed SPSA, not a node or depth one.
+    NF_REF = 60, 30, 90, 5.0;
+    /// Time: node-fraction factor slope, per unit of share, in hundredths (0 switches it off).
+    NF_SLOPE = 100, 0, 250, 12.0;
+    /// Time: shallowest iteration whose best-move share scales the soft limit.
+    NF_MIN_DEPTH = 8, 4, 14, 1.0;
 }
 
 /// Read a tunable: the const in a normal build, the live UCI value in a tune build.

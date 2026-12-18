@@ -294,6 +294,7 @@ pub fn format_uci_id() -> String {
         "option name Move Overhead type spin default {} min {} max {}\n",
         OVERHEAD_DEFAULT_MS, OVERHEAD_MIN_MS, OVERHEAD_MAX_MS
     ));
+    output.push_str("option name NodeFraction type check default true\n");
     output.push_str("option name Clear Hash type button\n");
     output.push_str("option name OwnBook type check default false\n");
     output.push_str("option name BookFile type string default <empty>\n");

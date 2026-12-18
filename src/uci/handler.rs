@@ -129,6 +129,8 @@ pub struct UciEngine {
     move_overhead_ms: u64,
     /// `MultiPV` option: root moves reported per iteration.
     multipv: usize,
+    /// `NodeFraction` option: scale the soft time limit by the best move's node share.
+    node_fraction: bool,
 }
 
 impl UciEngine {
@@ -149,6 +151,7 @@ impl UciEngine {
             book: BookManager::new(),
             own_book: false,
             move_overhead_ms: OVERHEAD_DEFAULT_MS,
+            node_fraction: true,
             multipv: 1,
         }
     }
@@ -414,6 +417,11 @@ impl UciEngine {
                     tt.clear();
                 }
             }
+            "nodefraction" => {
+                if let Some(v) = value {
+                    self.node_fraction = v.trim().eq_ignore_ascii_case("true");
+                }
+            }
             "ownbook" => {
                 if let Some(v) = value {
                     self.own_book = v.trim().eq_ignore_ascii_case("true");
@@ -591,6 +599,7 @@ impl UciEngine {
         let mut limits = self
             .go_params_to_limits(&params, Arc::clone(&stop))
             .with_overhead(self.move_overhead_ms)
+            .with_node_fraction(self.node_fraction)
             .with_multipv(self.multipv);
         let ponder = params.ponder.then(|| Arc::new(Ponder::new()));
         if let Some(p) = &ponder {

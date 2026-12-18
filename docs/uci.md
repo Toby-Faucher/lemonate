@@ -15,6 +15,7 @@ go movetime 1000
 | `Hash` | spin, 1-4096 | 64 | Transposition table size in MB |
 | `Threads` | spin, 1-256 | 1 | Search threads; more than one uses Lazy SMP with a shared table |
 | `Move Overhead` | spin, 0-5000 | 10 | Milliseconds kept back per move for GUI and network latency |
+| `NodeFraction` | check | true | Time management: scale the soft limit by the share of root nodes spent on the best move (high share stops sooner, low share spends more); `false` keeps only the best-move-stability and score-drop scaling. Game-clock searches only |
 | `Clear Hash` | button | | Empties the transposition table |
 | `OwnBook` | check | false | Answer timed `go` commands from the book while it has a legal move; analysis (`infinite`, `depth`, `nodes`, `mate`, `searchmoves`) always searches |
 | `BookFile` | string | empty | Path to a Polyglot `.bin` book; loading it reports an error if it is missing or empty |
