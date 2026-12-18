@@ -1382,10 +1382,11 @@ mod tests {
         }
     }
 
-    /// Every kernel set this machine runs, the portable one first; on x86-64 with AVX2 that
-    /// includes the AVX2 kernels, so they are always tested where they are used.
+    /// Every kernel set this machine runs, the portable one first; on x86-64 that includes
+    /// the SSE4.1 and, with AVX2, the AVX2 kernels, so they are always tested where they are
+    /// used (all of them, whatever `LEMONATE_SIMD` caps the engine to).
     ///
-    /// `LEMONATE_REQUIRE_KERNELS` (comma-separated: `avx2`, `avxvnni`) names kernels that
+    /// `LEMONATE_REQUIRE_KERNELS` (comma-separated: `sse41`, `avx2`, `avxvnni`) names kernels that
     /// must be among them. CI sets it, so a runner without AVX2 fails the tests instead of
     /// quietly testing the portable kernels alone.
     fn kernels() -> Vec<Simd> {
@@ -1394,6 +1395,7 @@ mod tests {
         let required = std::env::var("LEMONATE_REQUIRE_KERNELS").unwrap_or_default();
         for name in required.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let simd = match name {
+                "sse41" => Simd::Sse41,
                 "avx2" => Simd::Avx2,
                 "avxvnni" => Simd::AvxVnni,
                 other => panic!("LEMONATE_REQUIRE_KERNELS: unknown kernel set {other:?}"),
@@ -1405,6 +1407,11 @@ mod tests {
         }
         #[cfg(target_arch = "x86_64")]
         {
+            assert_eq!(
+                simds.contains(&Simd::Sse41),
+                std::arch::is_x86_feature_detected!("sse4.1")
+                    && std::arch::is_x86_feature_detected!("ssse3")
+            );
             assert_eq!(
                 simds.contains(&Simd::Avx2),
                 std::arch::is_x86_feature_detected!("avx2")
