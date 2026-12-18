@@ -877,3 +877,7 @@ SCReLU, and the pairwise product multiplies neuron i with i + 256, an arbitrary 
 ones a product wants; a from-scratch run also measures the architecture alone, and 10 epochs fit a night. If there is
 room, `--init-ft $D/nets/net13.f32` with the same flags is the second arm. Compare both on the fixed
 `val-seed9999-1M.bin` (`--val`), then embed (`nets/lemonate-1.nnue`) and SPRT against main.
+
+## Visited-position screen (2026-12-17)
+
+`visited-screen` scores nets on positions from real games, labelled with Stockfish, and checks the score against measured Elo. It ranks our nine nets better than the fixed validation file but not clearly enough to gate SPRTs; method, numbers and verdict in [`visited-screen.md`](visited-screen.md).
