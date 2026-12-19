@@ -10,6 +10,7 @@ New to the code? Start with [`GUIDE.md`](GUIDE.md), a guided tour in learning or
 | Search | `src/search` | Iterative deepening, aspiration windows, principal variation search, transposition table (also in quiescence), null move, ProbCut, reverse futility and futility pruning, late move pruning, late move reductions, the improving heuristic, singular extensions, internal iterative reduction, killers and history, quiescence with SEE, draw detection (repetition, 50-move, dead material), time management that adapts to best-move stability, Lazy SMP |
 | Evaluation | `src/nnue`, `nets/` | NNUE: a `(768 -> 256) x 2 -> 1` SCReLU net with 8 output buckets by piece count, i16, embedded from `nets/`, updated incrementally along the search line, SSE4.1 / AVX2 / AVX-VNNI kernels picked at run time (`src/nnue/simd.rs`); v4 nets (`--arch v4`, not shipped) replace the output layer with a dense head (pairwise products -> 16 -> 32 -> 1, int8); drawn material scores 0. Trained by `src/bin/nnue-trainer` on self-play data from `src/bin/datagen`; see [`research/nnue/README.md`](../research/nnue/README.md) |
 | Hand-crafted evaluation | `src/eval` | Tapered material and piece-square tables, pawn structure, king safety (pawn shield, open files, king attack), mobility, bishop pair, rooks; no longer used by the search, kept for the tuner and as the first data generator's evaluation |
+| Tablebases | `src/syzygy` | Syzygy WDL/DTZ prober, std only, a port of Fathom's `tbprobe.c` (MIT); files mapped with an `extern "C"` `mmap` shim |
 | UCI | `src/uci` | Search runs on a worker thread so `stop` works at any time; see [`uci.md`](uci.md) |
 | Opening book | `src/book` | Polyglot reader and hashing, used when `OwnBook` is on and `BookFile` is set |
 | Relay | `src/bin/relay` | Copy moves by hand between Lemonate and a chess.com bot; see [`relay.md`](relay.md) |
@@ -63,6 +64,10 @@ cargo bench --bench perft       # move generation, evaluation and fixed-depth se
 - `tests/sts.rs` plays 150 positions of the Strategic Test Suite at 30 000 nodes each (about
   3 s) and fails if the score drops below a floor set from main; see
   [`bench/sts/README.md`](../bench/sts/README.md).
+- `tests/syzygy.rs` probes the five 3-piece tables in `tests/data/syzygy`;
+  `python3 tests/syzygy_check.py` (needs `pip install chess` and the 3-4-5 set, on bawn in
+  `~/data/syzygy`) compares WDL and DTZ with python-chess on 10 000 random 3-5 piece positions,
+  about a fifth with en passant, and skips when either is missing.
 - `tests/uci.rs` starts the real binary and checks protocol behaviour: bad input, tiny clocks,
   negative times, illegal moves in `position`.
 - Some book tests look for `bins/Perfect2021.bin`, which is not in the repository; they skip

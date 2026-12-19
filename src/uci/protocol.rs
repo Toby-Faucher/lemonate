@@ -302,6 +302,12 @@ pub fn format_uci_id() -> String {
         MULTIPV_MAX
     ));
     output.push_str("option name Ponder type check default false\n");
+    output.push_str("option name SyzygyPath type string default <empty>\n");
+    output.push_str(&format!(
+        "option name SyzygyProbeLimit type spin default {} min 0 max {}\n",
+        crate::syzygy::PROBE_LIMIT_DEFAULT,
+        crate::syzygy::PROBE_LIMIT_DEFAULT
+    ));
     #[cfg(feature = "tune")]
     output.push_str(&crate::search::params::uci_options());
     output.push('\n');
@@ -355,6 +361,9 @@ fn format_info_line(
         result.stats.hashfull,
         elapsed_ms
     );
+    if result.stats.tb_hits > 0 {
+        let _ = write!(info, " tbhits {}", result.stats.tb_hits);
+    }
     if let Some(k) = multipv {
         let _ = write!(info, " multipv {}", k);
     }

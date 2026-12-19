@@ -20,9 +20,18 @@ go movetime 1000
 | `BookFile` | string | empty | Path to a Polyglot `.bin` book; loading it reports an error if it is missing or empty |
 | `MultiPV` | spin, 1-256 | 1 | Root moves to report per iteration, one `info ... multipv k` line each; 1 searches exactly as before |
 | `Ponder` | check | false | Tells the engine the GUI may send `go ponder`; pondering works either way |
+| `SyzygyPath` | string | empty | Directories of Syzygy tables (`.rtbw` WDL, `.rtbz` DTZ), separated by `:` (`;` on Windows); setting it prints `info string Syzygy: N WDL and M DTZ tables, up to P pieces` |
+| `SyzygyProbeLimit` | spin, 0-7 | 7 | Probe only positions with at most this many pieces; 0 turns probing off |
 
 A build with `--features tune` also exposes the search constants in `src/search/params.rs` as spin
 options, for SPSA tuning (`bench/spsa.py`). Normal builds keep them as constants.
+
+With tables loaded, the search probes WDL at nodes with no castling rights, the 50-move count at 0
+and at most `SyzygyProbeLimit` pieces (after the transposition table, never at the root). A root in
+the tables keeps only the moves with the best DTZ rank (WDL when a DTZ table is missing) and then
+searches those without further probes. A tablebase win scores `cp 99000` less the ply it is found
+at; `info` lines add `tbhits` once a probe succeeded. The prober is in `src/syzygy` (std only; a
+port of Fathom, see [License](../readme.md#license)).
 
 ## `go`
 

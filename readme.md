@@ -27,6 +27,9 @@ rating is measured: [`bench/README.md`](bench/README.md).
   incrementally and vectorised with AVX2 when available. The net is trained by the project's
   own tools on self-play data.
 - **Lazy SMP:** any number of threads sharing one lockless transposition table.
+- **Endgame tablebases:** Syzygy WDL probing in the search and DTZ at the root (`SyzygyPath`),
+  with its own std-only prober; checked against python-chess on 60 000 random 3-5 piece
+  positions.
 - **UCI:** `Hash`, `Threads`, `MultiPV`, pondering, `Move Overhead`, Polyglot opening books,
   `go` with clocks, depth, nodes, mate and `searchmoves`, and a `bench` command.
 - **Move generation:** bitboards with magic sliding attacks; perft-tested, and checked against
@@ -95,3 +98,8 @@ including the ones that failed. Start with:
 ## License
 
 Lemonate is released under the [MIT License](LICENSE).
+
+The Syzygy prober in `src/syzygy` is a port of [Fathom](https://github.com/jdart1/Fathom)'s
+`tbprobe.c` (MIT; copyright 2013-2018 Ronald de Man, 2015 basil00, 2016-2025 Jon Dart); its
+licence text is in [`src/syzygy/LICENSE-Fathom`](src/syzygy/LICENSE-Fathom). The test tables in
+`tests/data/syzygy` are unchanged Syzygy files from the public Lichess mirror.
