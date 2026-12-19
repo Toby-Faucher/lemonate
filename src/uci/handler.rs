@@ -8,6 +8,7 @@
 
 use crate::board::{Board, Move, MoveType};
 use crate::book::BookManager;
+use crate::nnue;
 use crate::search::{
     InfoEvent, InfoSink, MAX_DEPTH, Ponder, SearchEngine, SearchLimits, SearchResult, SharedTT,
     parallel_search,
@@ -396,6 +397,44 @@ impl UciEngine {
         let _ = stdout.flush();
     }
 
+    /// `setoption name EvalFile`: load a net file for every later search, or go back to the
+    /// embedded net with an empty value. A file that does not load is reported and the net in
+    /// use stays in use.
+    fn handle_evalfile(&mut self, value: Option<&str>, stdout: &mut io::Stdout) {
+        // UCI sends "<empty>" (or nothing) to clear a string option.
+        let path = value.unwrap_or_default().trim();
+        let loaded = if path.is_empty() || path == "<empty>" {
+            nnue::use_embedded_net();
+            None
+        } else {
+            match nnue::use_net_file(path) {
+                Ok(header) => Some(header),
+                Err(e) => {
+                    // Nothing changed, so a search that is running keeps running.
+                    self.report_error(
+                        stdout,
+                        &format!("cannot load net '{path}': {e}; keeping the current net"),
+                    );
+                    return;
+                }
+            }
+        };
+        // A running search keeps the net its engine holds; it ends here, answered as for any
+        // command that replaces it. The new engine takes the new net, and starts with empty
+        // tables: the old ones hold scores of the old net.
+        self.abort_search();
+        self.engine = Some(SearchEngine::with_hash_size(self.hash_mb));
+        self.shared_tt = None;
+        if let Some(header) = loaded {
+            let _ = writeln!(
+                stdout,
+                "info string EvalFile: loaded '{path}' (v{}, {} hidden)",
+                header.version, header.hidden
+            );
+            let _ = stdout.flush();
+        }
+    }
+
     /// Handle "setoption" command.
     fn handle_setoption(&mut self, name: &str, value: Option<String>, stdout: &mut io::Stdout) {
         // Tune build: the search constants are spin options too.
@@ -463,6 +502,7 @@ impl UciEngine {
                     }
                 }
             }
+            "evalfile" => self.handle_evalfile(value.as_deref(), stdout),
             "multipv" => {
                 if let Some(Ok(n)) = value.map(|v| v.trim().parse::<usize>()) {
                     self.multipv = n.clamp(1, MULTIPV_MAX);
