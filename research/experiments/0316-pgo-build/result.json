@@ -1,0 +1,10 @@
+{
+ "status": "rejected",
+ "reason": "no gain: PGO build vs normal, E-core interleaved A/B, 30 pairs each, nodes per CPU second: native -1.0% (95% CI -3.5..+1.5), x86-64-v2 on SSE4.1 kernels -1.9% (CI -4.2..+0.6); bench nodes identical (329,953; bench 12 1,071,704), 2026-12-18",
+ "sprt": {
+  "games": 0,
+  "elo": 0,
+  "elo_err": 0,
+  "verdict": "not tested"
+ }
+}
