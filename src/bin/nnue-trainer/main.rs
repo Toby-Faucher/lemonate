@@ -35,6 +35,12 @@
 //!   of one output layer (`lemonate::nnue::Head`): pairwise products of each perspective's
 //!   clamped accumulator halves, then `H -> L1 -> L2 -> 1` with clipped ReLU (see
 //!   [`head_forward`]). The net is written as a v4 file (int8 head weights, int32 biases).
+//! - `--factoriser` (with `--king-buckets 2` or `4`): a shared block of 768 inputs on top of the king buckets'
+//!   own (`InputArch::MirroredFactored`): every piece activates its bucket's input and the shared one, so what
+//!   the buckets have in common is learnt once and each bucket learns only its difference (the standard cure for
+//!   king buckets that overfit). The buckets' inputs start at zero. The net is written with the shared block
+//!   summed into every bucket, so the file is the plain v3/v4 net and the engine does not change; the `.f32`
+//!   keeps the shared block (`--init` it with the same flags).
 //! - `--init-ft FILE.f32` (with `--arch v4`): start the feature transformer (first-layer weights
 //!   and bias) from a v3 net's `.f32` with the same king buckets and draw the head at random.
 //! - `--init FILE.f32 --epochs 0 --quant-report FILE.epd`: also print how far the written
@@ -97,6 +103,8 @@ struct Config {
     avg_last: usize,
     /// Scale the first-layer init for sparse inputs, see [`init`].
     init_sparse: bool,
+    /// `--factoriser`: a shared block of inputs added to every king bucket's (`InputArch::MirroredFactored`).
+    factoriser: bool,
     /// Exponent of the error in the loss; 2 is the squared error.
     loss_power: f32,
     /// A fixed validation file (never trained on) used instead of the split of the data.
@@ -162,6 +170,7 @@ impl Default for Config {
             grow: false,
             avg_last: 0,
             init_sparse: false,
+            factoriser: false,
             loss_power: 2.0,
             val_file: None,
             dedupe: false,
@@ -182,7 +191,7 @@ const USAGE: &str = "usage: nnue-trainer --data DIR [--data DIR ...] --out FILE 
 [--threads 4] [--batch 16384] [--lr 0.001] [--wdl 0.25] [--seed 1] [--validation 0.01] [--limit N] \
 [--init FILE.f32 [--replicate-output | --grow]] [--avg-last N] [--init-sparse] [--loss-power 2.0] \
 [--val FILE.bin] [--dedupe] [--sam-rho 0] [--arch v2|v3|v4] [--king-buckets 1|2|4] \
-[--init-ft FILE.f32] [--quant-report FILE.epd (with --epochs 0)] \
+[--init-ft FILE.f32] [--factoriser] [--quant-report FILE.epd (with --epochs 0)] \
 [--lr-schedule step|cosine|linear] \
 [--stream [--shuffle-buffer 50000000] [--stream-chunk 65536]]
        nnue-trainer --data DIR [--data DIR ...] --stats [--limit N]";
@@ -215,6 +224,10 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             }
             "--init-sparse" => {
                 cfg.init_sparse = true;
+                continue;
+            }
+            "--factoriser" => {
+                cfg.factoriser = true;
                 continue;
             }
             "--dedupe" => {
@@ -285,6 +298,18 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
         ("v3" | "v4", Some(n)) => return Err(format!("--king-buckets {n} must be 1, 2 or 4")),
         (a, _) => return Err(format!("--arch {a} must be v2, v3 or v4")),
     };
+    if cfg.factoriser {
+        let InputArch::Mirrored { king_buckets } = cfg.arch else {
+            return Err("--factoriser needs --arch v3 or v4".into());
+        };
+        if king_buckets < 2 {
+            return Err("--factoriser shares weights between king buckets, so it needs --king-buckets 2 or 4".into());
+        }
+        if cfg.init_ft.is_some() || cfg.grow {
+            return Err("--factoriser cannot be combined with --init-ft or --grow".into());
+        }
+        cfg.arch = InputArch::MirroredFactored { king_buckets };
+    }
     if cfg.head && cfg.grow {
         return Err("--grow widens a v2 or v3 net; a v4 head needs this build's width".into());
     }
@@ -406,11 +431,14 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
 /// Most pieces on a board, so most active inputs per perspective (out of `INPUTS`).
 const MAX_ACTIVE: usize = 32;
 
+/// Most active inputs of one perspective: every piece, and with a factoriser the piece's shared input as well.
+const MAX_INPUTS: usize = 2 * MAX_ACTIVE;
+
 /// One training position's features and target, decoded from its record when used.
 struct Sample {
     /// Feature indices from the side to move's view, then the other side's.
-    stm: [u16; MAX_ACTIVE],
-    ntm: [u16; MAX_ACTIVE],
+    stm: [u16; MAX_INPUTS],
+    ntm: [u16; MAX_INPUTS],
     len: usize,
     /// Output bucket, from the piece count.
     bucket: usize,
@@ -429,8 +457,8 @@ fn decode(cb: &ChessBoard, wdl: f32) -> Sample {
 fn decode_for(arch: InputArch, cb: &ChessBoard, wdl: f32) -> Sample {
     let (stm_king, ntm_king) = (usize::from(cb.ksq), usize::from(cb.opp_ksq));
     let mut s = Sample {
-        stm: [0; MAX_ACTIVE],
-        ntm: [0; MAX_ACTIVE],
+        stm: [0; MAX_INPUTS],
+        ntm: [0; MAX_INPUTS],
         len: 0,
         bucket: bucket(cb.occ.count_ones()),
         target: 0.0,
@@ -439,9 +467,19 @@ fn decode_for(arch: InputArch, cb: &ChessBoard, wdl: f32) -> Sample {
         let colour = usize::from(pc >> 3);
         let piece = usize::from(pc & 7);
         let sq = usize::from(sq);
-        s.stm[s.len] = arch.feature(stm_king, colour, piece, sq) as u16;
-        s.ntm[s.len] = arch.feature(ntm_king, colour ^ 1, piece, sq ^ 56) as u16;
+        let (a, b) = (
+            arch.feature(stm_king, colour, piece, sq),
+            arch.feature(ntm_king, colour ^ 1, piece, sq ^ 56),
+        );
+        s.stm[s.len] = a as u16;
+        s.ntm[s.len] = b as u16;
         s.len += 1;
+        // The factorised form also activates the input all king buckets share.
+        if let (Some(va), Some(vb)) = (arch.virtual_feature(a), arch.virtual_feature(b)) {
+            s.stm[s.len] = va as u16;
+            s.ntm[s.len] = vb as u16;
+            s.len += 1;
+        }
     }
     let score = sigmoid(f32::from(cb.score) / SCALE as f32);
     s.target = if cb.has_result() {
@@ -933,8 +971,17 @@ fn init_for(arch: InputArch, rng: &mut Rng, sparse: bool) -> Vec<f32> {
     for w in &mut p[l.ow..l.ow + 2 * H] {
         *w = (rng.uniform() * 2.0 - 1.0) * b;
     }
+    zero_buckets(arch, &mut p);
     replicate_output(&mut p);
     p
+}
+
+/// A factorised net starts with the king buckets' own inputs at zero, so every bucket begins as the shared block alone
+/// (the usual start of a net without king buckets) and each learns only what it adds to it.
+fn zero_buckets(arch: InputArch, p: &mut [f32]) {
+    if let InputArch::MirroredFactored { king_buckets } = arch {
+        p[FW..FW + usize::from(king_buckets) * INPUTS * H].fill(0.0);
+    }
 }
 
 /// Random starting weights of a v4 net (dense head) with inputs `arch`: the feature
@@ -954,6 +1001,7 @@ fn init_dense(arch: InputArch, rng: &mut Rng, sparse: bool, ft: Option<&[f32]>) 
             }
         }
     }
+    zero_buckets(arch, &mut p);
     let head = &mut p[l.head_block(0)];
     for (range, fan_in) in [(HW1..HB1, H), (HW2..HB2, L1), (HW3..HB3, L2)] {
         let a = 1.0 / (fan_in as f32).sqrt();
@@ -1961,6 +2009,10 @@ fn quantise(p: &[f32]) -> Result<Vec<u8>, String> {
 /// [`quantise`] for input feature set `arch`: a v2 file for the plain inputs, v3 otherwise, and
 /// v4 for the weights of a dense-head net (by their count).
 fn quantise_for(arch: InputArch, p: &[f32]) -> Result<Vec<u8>, String> {
+    if let InputArch::MirroredFactored { king_buckets } = arch {
+        let folded = fold_factoriser(king_buckets, p)?;
+        return quantise_for(InputArch::Mirrored { king_buckets }, &folded);
+    }
     if p.len() == Layout::dense(arch).params {
         return quantise_dense(arch, p);
     }
@@ -1991,6 +2043,29 @@ fn quantise_for(arch: InputArch, p: &[f32]) -> Result<Vec<u8>, String> {
     // rules (the accumulator sums, not just each weight).
     lemonate::nnue::Network::from_bytes(&out)
         .map_err(|e| format!("the engine would not load this net: {e}"))?;
+    Ok(out)
+}
+
+/// The parameters of a factorised net as those of the plain net with `king_buckets` king buckets: each bucket's input
+/// weights plus the shared block's, the shared block dropped. A net made of these evaluates exactly like the factorised
+/// one (both sum the same rows for any position).
+fn fold_factoriser(king_buckets: u8, p: &[f32]) -> Result<Vec<f32>, String> {
+    let arch = InputArch::MirroredFactored { king_buckets };
+    let (flat, dense) = (Layout::new(arch).params, Layout::dense(arch).params);
+    if p.len() != flat && p.len() != dense {
+        return Err(format!("{} weights, expected {flat} or {dense}", p.len()));
+    }
+    let k = usize::from(king_buckets);
+    let block = INPUTS * H;
+    let shared = FW + k * block;
+    let mut out = Vec::with_capacity(p.len() - block);
+    out.extend_from_slice(&p[..shared]);
+    for b in 0..k {
+        for i in 0..block {
+            out[FW + b * block + i] += p[shared + i];
+        }
+    }
+    out.extend_from_slice(&p[shared + block..]);
     Ok(out)
 }
 
@@ -2202,9 +2277,16 @@ fn starting_weights(cfg: &Config, rng: &mut Rng) -> Vec<f32> {
 
 /// Says which recipe options are on.
 fn log_recipe(cfg: &Config) {
-    if let InputArch::Mirrored { king_buckets } = cfg.arch {
+    if let InputArch::Mirrored { king_buckets } | InputArch::MirroredFactored { king_buckets } =
+        cfg.arch
+    {
+        let shared = if cfg.factoriser {
+            ", plus a shared block (factoriser, folded into the buckets when the net is written)"
+        } else {
+            ""
+        };
         eprintln!(
-            "inputs v3: mirrored to the king's side, {king_buckets} king bucket(s), {} inputs",
+            "inputs v3: mirrored to the king's side, {king_buckets} king bucket(s), {} inputs{shared}",
             cfg.arch.inputs()
         );
     }
@@ -2699,6 +2781,7 @@ mod tests {
     fn v3_gradient_matches_finite_difference() {
         for king_buckets in [1, 4] {
             check_gradient_for(InputArch::Mirrored { king_buckets }, 2.0);
+            check_gradient_for(InputArch::MirroredFactored { king_buckets }, 2.0);
         }
     }
 
@@ -4444,6 +4527,78 @@ mod tests {
             }
         }
         q
+    }
+
+    /// The factoriser: a factorised net evaluates exactly like the plain net with each bucket's weights plus the shared
+    /// block's, and the file it writes is that plain net: the engine reads it and agrees (flat and dense heads).
+    #[test]
+    fn a_factorised_net_is_the_plain_net_with_the_shared_block_folded_in() {
+        let boards = epd_boards();
+        for king_buckets in [2u8, 4] {
+            let fact = InputArch::MirroredFactored { king_buckets };
+            let plain = InputArch::Mirrored { king_buckets };
+            assert_eq!(fact.inputs(), plain.inputs() + INPUTS);
+            // Dense: bucket rows start at zero, so give them (and the shared block) random weights.
+            let mut p = active_dense(fact, 13, 1.0);
+            let mut rng = Rng(5);
+            for w in &mut p[FW..FW + fact.inputs() * H] {
+                *w = (rng.uniform() * 2.0 - 1.0) * 0.05;
+            }
+            let folded = fold_factoriser(king_buckets, &p).unwrap();
+            assert_eq!(folded.len(), Layout::dense(plain).params);
+            let mut acc = [0f32; 2 * H];
+            for board in boards.iter().take(400) {
+                let cb = ChessBoard::from_board(board, 0, 1);
+                let (sf, sp) = (decode_for(fact, &cb, 0.25), decode_for(plain, &cb, 0.25));
+                assert_eq!(sf.len, 2 * sp.len, "every piece also has its shared input");
+                let a = forward(&p, &sf, &mut acc);
+                let b = forward(&folded, &sp, &mut acc);
+                assert!(
+                    (a - b).abs() < 1e-3 * (1.0 + a.abs()),
+                    "{a} against folded {b}"
+                );
+            }
+            // The written file is the folded net, and the engine loads it.
+            let bytes = quantise_for(fact, &p).unwrap();
+            assert_eq!(bytes, quantise_for(plain, &folded).unwrap());
+            let (header, _) = NetHeader::parse(&bytes).unwrap();
+            assert_eq!(header, NetHeader::dense(king_buckets));
+            lemonate::nnue::Network::from_bytes(&bytes).unwrap();
+        }
+    }
+
+    /// A factorised net starts with every king bucket at the shared block (the bucket inputs are zero), and the shared
+    /// block has the usual random start.
+    #[test]
+    fn a_factorised_net_starts_with_zero_bucket_inputs() {
+        let arch = InputArch::MirroredFactored { king_buckets: 4 };
+        let p = init_dense(arch, &mut Rng(3), false, None);
+        let block = INPUTS * H;
+        assert!(p[FW..FW + 4 * block].iter().all(|&w| w == 0.0));
+        assert!(p[FW + 4 * block..FW + 5 * block].iter().any(|&w| w != 0.0));
+    }
+
+    #[test]
+    fn the_factoriser_flag_needs_king_buckets() {
+        assert_eq!(
+            parse(&["--arch", "v4", "--king-buckets", "4", "--factoriser"])
+                .unwrap()
+                .arch,
+            InputArch::MirroredFactored { king_buckets: 4 }
+        );
+        for (flags, want) in [
+            (&["--factoriser"][..], "--factoriser needs --arch v3 or v4"),
+            (
+                &["--arch", "v4", "--factoriser"],
+                "--factoriser shares weights between king buckets, so it needs --king-buckets 2 or 4",
+            ),
+            (
+                &["--arch", "v4", "--king-buckets", "1", "--factoriser"],
+                "--factoriser shares weights between king buckets, so it needs --king-buckets 2 or 4",
+            ),
+        ] {
+            assert_eq!(parse(flags).unwrap_err(), want, "{flags:?}");
+        }
     }
 
     /// The engine reading the quantised v4 file agrees with the trainer's float forward pass on
