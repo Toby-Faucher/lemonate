@@ -16,7 +16,7 @@ non-regression guard (elo0 < 0, `--guard` = [-3, 1]) keeps beta 0.05. `start` pr
 (expected games and chance of H1 at a few true Elos) and warns when the game cap cannot reach elo1.
 `record` also writes pairs.txt (one digit per pair, in play order) when the match's games.pgn is there.
 
-    sprt.py start NAME BASE CAND [--elo0 0] [--elo1 10] [--guard] [--alpha A] [--beta B] [--tc 10+0.1]
+    sprt.py start NAME BASE CAND [--elo0 0] [--elo1 10] [--guard] [--alpha A] [--beta B] [--tc 10+0.1] [--book FILE.epd]
                                  [--games N] [--max-games N] [--runner bawn|chess-test|auto]
                                                                       build, (ship,) queue, print the power card
     sprt.py power [--elo0 0] [--elo1 10] [--guard] [--alpha A] [--beta B] [--games N]
@@ -337,8 +337,9 @@ def launch_local(rdir, cmd, fresh=True):
                      start_new_session=True)
 
 
-def start_local(name, b_bin, c_bin, elo0, elo1, rounds, tc, threads=1, alpha=None, beta=None):
-    fastchess, book = ensure_fastchess(), ensure_book()
+def start_local(name, b_bin, c_bin, elo0, elo1, rounds, tc, threads=1, alpha=None, beta=None, book=None):
+    """`book`: an EPD file of the match's own, else the research book."""
+    fastchess, book = ensure_fastchess(), (Path(book) if book else ensure_book())
     rdir = WORK / name
     cmd = fastchess_cmd(str(fastchess), str(c_bin), str(b_bin), str(book), str(rdir / "games.pgn"),
                         rounds, elo0, elo1, tc, threads, alpha, beta)
@@ -474,6 +475,13 @@ def start(args):
             budget = None
     rounds = (budget or cap) // 2
     tc = args.tc or m["tc"]
+    book = getattr(args, "book", None)
+    if book:
+        if runner != "bawn":
+            sys.exit("--book needs the bawn runner")
+        book = str(Path(book).resolve())
+        if not Path(book).is_file() or not Path(book).stat().st_size:
+            sys.exit(f"--book {book}: not a non-empty file")
     threads = args.threads or 1
     if threads < 1 or threads > FC["concurrency"]:
         sys.exit(f"--threads must be between 1 and {FC['concurrency']}")
@@ -484,9 +492,11 @@ def start(args):
     meta = {"name": args.name, "base": base, "cand": cand, "elo0": elo0, "elo1": elo1, "rounds": rounds,
             "game_cap": cap, "budget": budget, "tc": tc, "runner": runner, "threads": threads,
             "alpha": alpha, "beta": beta}
+    if book:
+        meta["book"] = book
     if runner == "bawn":
         b_bin, c_bin = build_native(base), build_native(cand)
-        meta.update(start_local(args.name, b_bin, c_bin, elo0, elo1, rounds, tc, threads, alpha, beta), tool="fastchess",
+        meta.update(start_local(args.name, b_bin, c_bin, elo0, elo1, rounds, tc, threads, alpha, beta, book=book), tool="fastchess",
                     model=FC["model"], queued=int(time.time()))
     elif runner == "batch":
         meta.update(start_batch(args.name, meta, base, cand, elo0, elo1, rounds, tc), tool="fastchess",
@@ -912,6 +922,8 @@ def record_match(name, exp_id, reason=None, stopped=False, overwrite=True):
         if res.get(key) is not None:
             sprt[key] = res[key]
     sprt["machine"] = {"batch": batch.HOST}.get(meta.get("runner"), "bawn" if meta.get("tool") == "fastchess" else "chess-test")
+    if meta.get("book"):
+        sprt["book"] = Path(meta["book"]).name
     if meta.get("tool") == "fastchess":
         alpha, beta, _ = sprt_params(meta)
         sprt.update(tool="fastchess", model=meta.get("model"), tc=meta.get("tc"),
@@ -1267,7 +1279,7 @@ def resume(args):
     else:  # paused before fastchess saved anything: start over
         cmd = meta.get("cmd") or fastchess_cmd(
             str(ensure_fastchess()), str(build_native(meta["cand"])), str(build_native(meta["base"])),
-            str(ensure_book()), str(rdir / "games.pgn"), rounds, meta["elo0"], meta["elo1"], meta.get("tc"),
+            meta.get("book") or str(ensure_book()), str(rdir / "games.pgn"), rounds, meta["elo0"], meta["elo1"], meta.get("tc"),
             meta.get("threads", 1), meta.get("alpha", LEGACY_ALPHA), meta.get("beta", LEGACY_BETA))
         cmd = list(cmd)
         cmd[cmd.index("-rounds") + 1] = str(rounds)
@@ -1617,6 +1629,8 @@ def main():
     s.add_argument("--max-games", type=int,
                    help="budget (bawn): stop at N games as 'stopped at budget', resumable with a larger one")
     s.add_argument("--tc", help="time control (default: [match] tc), e.g. 4+0.04 for a quick check")
+    s.add_argument("--book", help="an EPD opening book of this match's own instead of the research book (bawn only), "
+                                  "e.g. bench/endgame_book.py's endgames; kept in the match's meta and its record")
     s.add_argument("--force", action="store_true")
     s.add_argument("--threads", type=int,
                    help="UCI Threads for both engines (bawn); games at once drop to keep the same cores")

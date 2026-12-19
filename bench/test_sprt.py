@@ -578,6 +578,25 @@ class StartMatch(unittest.TestCase):
         self.assertEqual(sl.call_args.args[-2:], (0.05, 0.05))
         self.assertIn("power card: SPRT [-3, 1] alpha 0.05 beta 0.05", out)
 
+    def test_a_book_of_its_own_is_kept_in_the_meta_and_given_to_the_match(self):
+        with tempfile.TemporaryDirectory() as t:
+            book = Path(t) / "eg.epd"
+            book.write_text("8/8/4k3/8/8/4K3/4P3/8 w - - 0 1\n")
+            meta, sl, out, err = self.start(book=str(book))
+        self.assertEqual(meta["book"], str(book.resolve()))
+        self.assertEqual(sl.call_args.kwargs["book"], str(book.resolve()))
+
+    def test_a_book_must_be_a_non_empty_file_and_needs_the_bawn_runner(self):
+        with tempfile.TemporaryDirectory() as t:
+            empty = Path(t) / "empty.epd"
+            empty.write_text("")
+            with self.assertRaises(SystemExit) as e:
+                self.start(book=str(empty))
+            self.assertIn("not a non-empty file", str(e.exception))
+            with self.assertRaises(SystemExit) as e:
+                self.start(book=str(Path(t) / "missing.epd"))
+            self.assertIn("not a non-empty file", str(e.exception))
+
     def test_a_cap_that_cannot_reach_elo1_warns_but_still_queues(self):
         meta, sl, out, err = self.start(elo1=3.0, games=4000)
         self.assertEqual(meta["game_cap"], 4000)
