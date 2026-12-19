@@ -2788,6 +2788,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        any(feature = "hidden-512", feature = "hidden-640"),
+        ignore = "needs the shipped 768-wide net"
+    )]
     fn a_net_file_loads_to_the_same_net_as_its_bytes() {
         let file = TempFile::new("same", NET_BYTES);
         let net = Network::from_file(&file.0).unwrap();
@@ -2866,6 +2870,10 @@ mod tests {
     /// a net successfully: that would change the net every other test in this process uses. The
     /// `EvalFile` tests in `tests/uci.rs` do it in a process of their own.)
     #[test]
+    #[cfg_attr(
+        any(feature = "hidden-512", feature = "hidden-640"),
+        ignore = "needs the shipped 768-wide net"
+    )]
     fn a_failed_net_load_keeps_the_active_net() {
         let before = Network::active();
         let file = TempFile::new("keep", b"not a net");
