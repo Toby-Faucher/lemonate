@@ -1,0 +1,680 @@
+diff --git a/src/search/history.rs b/src/search/history.rs
+index 656b100..5fee983 100644
+--- a/src/search/history.rs
++++ b/src/search/history.rs
+@@ -4,13 +4,14 @@
+ //! Moves that frequently cause cutoffs are prioritized in move ordering.
+ //!
+ //! # Implementation Notes
+-//! - Index by [color][from_square][to_square]
++//! - Index by [color][from_square][to_square][threat slot]
+ //! - Update on beta cutoffs with depth-weighted bonus
+ //! - Apply aging/scaling to prevent overflow
+ //! - Use "gravity" approach: bonus for good moves, penalty for bad moves
+ 
+ use super::params::tp;
+ use crate::board::{Board, Move};
++use crate::magic::ATTACK_TABLE;
+ use crate::types::{Color, PieceType};
+ 
+ /// Gravity update of one history value: `bonus` (negative for a penalty) pulls it toward
+@@ -47,35 +48,99 @@ fn history_malus(depth: i32) -> i32 {
+     tp!(HISTORY_MALUS_MUL) * depth * depth / 32
+ }
+ 
+-/// History table for quiet move ordering.
++/// The squares where the side to move's pieces stand attacked by something worth less, found
++/// once per node. A knight or bishop is threatened by a pawn; a rook by a pawn or a minor
++/// piece; a queen by any of those or a rook. Pawns and kings have no lesser attacker.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Threats {
++    /// Squares attacked by an enemy pawn.
++    by_pawn: u64,
++    /// Squares attacked by an enemy pawn or minor piece.
++    by_minor: u64,
++    /// Squares attacked by an enemy pawn, minor piece or rook.
++    by_rook: u64,
++}
++
++impl Threats {
++    /// The threat map against the side to move of `board`.
++    pub fn of(board: &Board) -> Self {
++        const NOT_A_FILE: u64 = !0x0101_0101_0101_0101;
++        const NOT_H_FILE: u64 = !0x8080_8080_8080_8080;
++        let enemy = board.side_to_move().opposite();
++        let pawns = board.piece_bitboard(enemy, PieceType::Pawn).0;
++        let by_pawn = match enemy {
++            Color::White => ((pawns & NOT_A_FILE) << 7) | ((pawns & NOT_H_FILE) << 9),
++            Color::Black => ((pawns & NOT_A_FILE) >> 9) | ((pawns & NOT_H_FILE) >> 7),
++        };
++        let occupied = board.all_pieces();
++        let mut by_minor = by_pawn;
++        for sq in board.piece_bitboard(enemy, PieceType::Knight) {
++            by_minor |= ATTACK_TABLE.knight_attacks(sq).0;
++        }
++        for sq in board.piece_bitboard(enemy, PieceType::Bishop) {
++            by_minor |= ATTACK_TABLE.bishop_attacks(sq, occupied).0;
++        }
++        let mut by_rook = by_minor;
++        for sq in board.piece_bitboard(enemy, PieceType::Rook) {
++            by_rook |= ATTACK_TABLE.rook_attacks(sq, occupied).0;
++        }
++        Self {
++            by_pawn,
++            by_minor,
++            by_rook,
++        }
++    }
++
++    /// Which of `mv`'s two squares a lesser enemy piece attacks, as a slot 0..4 of the history
++    /// table: bit 1 for the from-square, bit 0 for the to-square.
++    #[inline]
++    pub fn slot(&self, mv: &Move) -> usize {
++        let attacked = match mv.piece.piece_type {
++            PieceType::Knight | PieceType::Bishop => self.by_pawn,
++            PieceType::Rook => self.by_minor,
++            PieceType::Queen => self.by_rook,
++            PieceType::Pawn | PieceType::King => return 0,
++        };
++        let from = (attacked >> mv.from.index()) & 1;
++        let to = (attacked >> mv.to.index()) & 1;
++        ((from << 1) | to) as usize
++    }
++}
++
++/// History table for quiet move ordering: [color][from][to][threat slot], the slot telling
++/// whether a lesser enemy piece attacks the from- and to-squares (see [`Threats`]). Moving a
++/// piece out of a pawn attack and into one are different moves, and the plain butterfly index
++/// blends them.
+ pub struct HistoryTable {
+-    /// History scores: [color][from_square][to_square]
+-    history: [[[i32; 64]; 64]; 2],
++    /// History scores. Held in `i16`: `gravity` clamps them to +-`MAX_HISTORY_SCORE`.
++    history: Box<[[[[i16; 4]; 64]; 64]; 2]>,
+ }
+ 
+ impl HistoryTable {
+     /// Create a new empty history table.
+     pub fn new() -> Self {
++        // Built on the heap: the table is 64 KB and a debug build would build it on the stack first.
++        let rows = vec![[[[0i16; 4]; 64]; 64]; 2].into_boxed_slice();
+         Self {
+-            history: [[[0; 64]; 64]; 2],
++            history: rows.try_into().expect("two colors"),
+         }
+     }
+ 
+     /// Clear all history scores (call at start of new game).
+     pub fn clear(&mut self) {
+-        for color in &mut self.history {
++        for color in self.history.iter_mut() {
+             for from in color {
+-                from.fill(0);
++                for to in from {
++                    to.fill(0);
++                }
+             }
+         }
+     }
+ 
+     /// Get the history score for a move.
+     #[inline]
+-    pub fn get(&self, color: Color, mv: &Move) -> i32 {
+-        let from = mv.from.index();
+-        let to = mv.to.index();
+-        self.history[color as usize][from][to]
++    pub fn get(&self, color: Color, mv: &Move, threats: &Threats) -> i32 {
++        self.history[color as usize][mv.from.index()][mv.to.index()][threats.slot(mv)] as i32
+     }
+ 
+     /// Update history score for a move that caused a beta cutoff.
+@@ -87,16 +152,13 @@ impl HistoryTable {
+     /// * `color` - The side that made the move
+     /// * `mv` - The move that caused the cutoff
+     /// * `depth` - The remaining search depth
+-    pub fn update_cutoff(&mut self, color: Color, mv: &Move, depth: i32) {
+-        let from = mv.from.index();
+-        let to = mv.to.index();
+-        let bonus = history_bonus(depth);
+-
+-        // Apply bonus with gravity scaling to prevent overflow.
+-        let current = self.history[color as usize][from][to];
+-        let new_score = current + bonus - (current * bonus.abs() / MAX_HISTORY_SCORE);
+-        self.history[color as usize][from][to] =
+-            new_score.clamp(-MAX_HISTORY_SCORE, MAX_HISTORY_SCORE);
++    /// * `threats` - The threat map of the position the move is made in
++    pub fn update_cutoff(&mut self, color: Color, mv: &Move, depth: i32, threats: &Threats) {
++        let slot = threats.slot(mv);
++        gravity_i16(
++            &mut self.history[color as usize][mv.from.index()][mv.to.index()][slot],
++            history_bonus(depth),
++        );
+     }
+ 
+     /// Apply a penalty to moves that didn't cause a cutoff.
+@@ -109,16 +171,13 @@ impl HistoryTable {
+     /// * `color` - The side that made the move
+     /// * `mv` - The move that failed to cause a cutoff
+     /// * `depth` - The remaining search depth
+-    pub fn update_penalty(&mut self, color: Color, mv: &Move, depth: i32) {
+-        let from = mv.from.index();
+-        let to = mv.to.index();
+-        let penalty = history_malus(depth);
+-
+-        // Apply penalty with gravity scaling.
+-        let current = self.history[color as usize][from][to];
+-        let new_score = current - penalty - (current * penalty.abs() / MAX_HISTORY_SCORE);
+-        self.history[color as usize][from][to] =
+-            new_score.clamp(-MAX_HISTORY_SCORE, MAX_HISTORY_SCORE);
++    /// * `threats` - The threat map of the position the move is made in
++    pub fn update_penalty(&mut self, color: Color, mv: &Move, depth: i32, threats: &Threats) {
++        let slot = threats.slot(mv);
++        gravity_i16(
++            &mut self.history[color as usize][mv.from.index()][mv.to.index()][slot],
++            -history_malus(depth),
++        );
+     }
+ 
+     /// Age/scale all history scores.
+@@ -127,10 +186,12 @@ impl HistoryTable {
+     /// overflow and maintain relevance of recent moves.
+     /// Divides all scores by 2.
+     pub fn age(&mut self) {
+-        for color in &mut self.history {
++        for color in self.history.iter_mut() {
+             for from in color {
+                 for to in from {
+-                    *to /= 2;
++                    for slot in to {
++                        *slot /= 2;
++                    }
+                 }
+             }
+         }
+@@ -146,14 +207,22 @@ impl HistoryTable {
+     /// * `best_move` - The move that caused the cutoff (gets bonus)
+     /// * `failed_quiets` - Quiet moves tried before best_move (get penalty)
+     /// * `depth` - The remaining search depth
+-    pub fn update(&mut self, color: Color, best_move: &Move, failed_quiets: &[Move], depth: i32) {
++    /// * `threats` - The threat map of the position the moves are made in
++    pub fn update(
++        &mut self,
++        color: Color,
++        best_move: &Move,
++        failed_quiets: &[Move],
++        depth: i32,
++        threats: &Threats,
++    ) {
+         // Give bonus to the move that caused cutoff.
+-        self.update_cutoff(color, best_move, depth);
++        self.update_cutoff(color, best_move, depth, threats);
+ 
+         // Penalize moves that failed to cause cutoff.
+         for mv in failed_quiets {
+             if mv != best_move {
+-                self.update_penalty(color, mv, depth);
++                self.update_penalty(color, mv, depth, threats);
+             }
+         }
+     }
+@@ -359,6 +428,94 @@ mod tests {
+         }
+     }
+ 
++    const NONE: Threats = Threats {
++        by_pawn: 0,
++        by_minor: 0,
++        by_rook: 0,
++    };
++
++    // ==================== Threats Tests ====================
++
++    fn slot_of(fen: &str, from: &str, to: &str, piece_type: PieceType) -> usize {
++        let board = Board::from_fen(fen).unwrap();
++        Threats::of(&board).slot(&make_move(from, to, piece_type))
++    }
++
++    #[test]
++    fn a_minor_piece_is_threatened_by_pawns_only() {
++        // The black pawn on d5 attacks c4 and e4; the white knight on c4 stands attacked.
++        let fen = "4k3/8/8/3p4/2N5/8/8/4K3 w - - 0 1";
++        assert_eq!(slot_of(fen, "c4", "a3", PieceType::Knight), 0b10);
++        assert_eq!(slot_of(fen, "c4", "e3", PieceType::Knight), 0b10);
++        // Stepping onto an attacked square: only the to-bit.
++        let fen = "4k3/8/8/3p4/8/4N3/8/4K3 w - - 0 1";
++        assert_eq!(slot_of(fen, "e3", "c4", PieceType::Knight), 0b01);
++        assert_eq!(slot_of(fen, "e3", "g4", PieceType::Knight), 0b00);
++    }
++
++    #[test]
++    fn pawns_attack_forward_diagonally_and_do_not_wrap_around_the_board() {
++        // The white pawn on d3 attacks c4 and e4, not c2 or e2.
++        let fen = "4k3/8/8/4n3/8/3P4/8/4K3 b - - 0 1";
++        assert_eq!(slot_of(fen, "e5", "c4", PieceType::Knight), 0b01);
++        assert_eq!(slot_of(fen, "e5", "g4", PieceType::Knight), 0b00);
++        assert_eq!(slot_of(fen, "e4", "c3", PieceType::Knight), 0b10);
++        // White pawn on h3 attacks g4 only, not a5; on a3 attacks b4 only, not h3.
++        let fen = "4k3/8/8/n3n3/8/7P/8/4K3 b - - 0 1";
++        assert_eq!(slot_of(fen, "e5", "g4", PieceType::Knight), 0b01);
++        assert_eq!(slot_of(fen, "a5", "c4", PieceType::Knight), 0b00);
++        let fen = "4k3/8/8/8/8/P6n/8/4K3 b - - 0 1";
++        assert_eq!(slot_of(fen, "h3", "f2", PieceType::Knight), 0b00);
++        // Black pawn on a5 attacks b4 only, not h3; on h5 attacks g4 only, not a5.
++        let fen = "4k3/8/8/p7/8/7N/8/4K3 w - - 0 1";
++        assert_eq!(slot_of(fen, "h3", "g1", PieceType::Knight), 0b00);
++        let fen = "4k3/8/8/N6p/8/8/8/4K3 w - - 0 1";
++        assert_eq!(slot_of(fen, "a5", "c4", PieceType::Knight), 0b00);
++        assert_eq!(slot_of(fen, "a5", "b3", PieceType::Knight), 0b00);
++    }
++
++    #[test]
++    fn a_rook_is_threatened_by_minors_and_a_queen_by_rooks() {
++        // The black knight on b3 attacks a1, c1, d2, d4, a5 and c5.
++        let fen = "4k3/8/8/8/8/1n6/8/R3K3 w - - 0 1";
++        assert_eq!(slot_of(fen, "a1", "a5", PieceType::Rook), 0b11);
++        assert_eq!(slot_of(fen, "a1", "a2", PieceType::Rook), 0b10);
++        // A knight is lesser than a queen.
++        let fen = "4k3/8/8/8/8/1n6/8/Q3K3 w - - 0 1";
++        assert_eq!(slot_of(fen, "a1", "a2", PieceType::Queen), 0b10);
++        // A black rook on the a-file attacks the queen on a1 and the squares up to it.
++        let fen = "r3k3/8/8/8/8/8/8/Q3K3 w - - 0 1";
++        assert_eq!(slot_of(fen, "a1", "a4", PieceType::Queen), 0b11);
++        // A rook is not threatened by a rook.
++        let fen = "r3k3/8/8/8/8/8/8/R3K3 w - - 0 1";
++        assert_eq!(slot_of(fen, "a1", "a4", PieceType::Rook), 0b00);
++    }
++
++    #[test]
++    fn pawns_and_kings_have_no_lesser_attacker() {
++        let fen = "4k3/8/8/8/8/1n6/8/R3K3 w - - 0 1";
++        // Moving the king next to the knight's reach (d2) and a pawn push read as no threat.
++        assert_eq!(slot_of(fen, "e1", "d2", PieceType::King), 0);
++        assert_eq!(slot_of(fen, "a2", "a3", PieceType::Pawn), 0);
++    }
++
++    #[test]
++    fn history_is_kept_per_threat_slot() {
++        let fen = "4k3/8/8/3p4/2N5/8/8/4K3 w - - 0 1";
++        let board = Board::from_fen(fen).unwrap();
++        let threats = Threats::of(&board);
++        let mv = make_move("c4", "a3", PieceType::Knight);
++        let mut table = HistoryTable::new();
++        table.update_cutoff(Color::White, &mv, 5, &threats);
++        assert_eq!(table.get(Color::White, &mv, &threats), history_bonus(5));
++        // The same squares with the piece not threatened is a different entry.
++        assert_eq!(table.get(Color::White, &mv, &NONE), 0);
++        table.age();
++        assert_eq!(table.get(Color::White, &mv, &threats), history_bonus(5) / 2);
++        table.clear();
++        assert_eq!(table.get(Color::White, &mv, &threats), 0);
++    }
++
+     // ==================== HistoryTable Tests ====================
+ 
+     #[test]
+@@ -366,8 +523,8 @@ mod tests {
+         let table = HistoryTable::new();
+         let mv = make_move("e2", "e4", PieceType::Pawn);
+ 
+-        assert_eq!(table.get(Color::White, &mv), 0);
+-        assert_eq!(table.get(Color::Black, &mv), 0);
++        assert_eq!(table.get(Color::White, &mv, &NONE), 0);
++        assert_eq!(table.get(Color::Black, &mv, &NONE), 0);
+     }
+ 
+     #[test]
+@@ -375,9 +532,9 @@ mod tests {
+         let mut table = HistoryTable::new();
+         let mv = make_move("e2", "e4", PieceType::Pawn);
+ 
+-        table.update_cutoff(Color::White, &mv, 5);
++        table.update_cutoff(Color::White, &mv, 5, &NONE);
+ 
+-        let score = table.get(Color::White, &mv);
++        let score = table.get(Color::White, &mv, &NONE);
+         assert!(
+             score > 0,
+             "Score should be positive after cutoff: {}",
+@@ -391,9 +548,9 @@ mod tests {
+         let mut table = HistoryTable::new();
+         let mv = make_move("e2", "e4", PieceType::Pawn);
+ 
+-        table.update_penalty(Color::White, &mv, 5);
++        table.update_penalty(Color::White, &mv, 5, &NONE);
+ 
+-        let score = table.get(Color::White, &mv);
++        let score = table.get(Color::White, &mv, &NONE);
+         assert!(
+             score < 0,
+             "Score should be negative after penalty: {}",
+@@ -406,11 +563,11 @@ mod tests {
+         let mut table = HistoryTable::new();
+         let mv = make_move("e2", "e4", PieceType::Pawn);
+ 
+-        table.update_cutoff(Color::White, &mv, 3);
+-        let score1 = table.get(Color::White, &mv);
++        table.update_cutoff(Color::White, &mv, 3, &NONE);
++        let score1 = table.get(Color::White, &mv, &NONE);
+ 
+-        table.update_cutoff(Color::White, &mv, 3);
+-        let score2 = table.get(Color::White, &mv);
++        table.update_cutoff(Color::White, &mv, 3, &NONE);
++        let score2 = table.get(Color::White, &mv, &NONE);
+ 
+         assert!(
+             score2 > score1,
+@@ -425,10 +582,10 @@ mod tests {
+         let mut table = HistoryTable::new();
+         let mv = make_move("e2", "e4", PieceType::Pawn);
+ 
+-        table.update_cutoff(Color::White, &mv, 5);
++        table.update_cutoff(Color::White, &mv, 5, &NONE);
+ 
+-        assert!(table.get(Color::White, &mv) > 0);
+-        assert_eq!(table.get(Color::Black, &mv), 0);
++        assert!(table.get(Color::White, &mv, &NONE) > 0);
++        assert_eq!(table.get(Color::Black, &mv, &NONE), 0);
+     }
+ 
+     #[test]
+@@ -437,10 +594,10 @@ mod tests {
+         let mv1 = make_move("e2", "e4", PieceType::Pawn);
+         let mv2 = make_move("d2", "d4", PieceType::Pawn);
+ 
+-        table.update_cutoff(Color::White, &mv1, 5);
++        table.update_cutoff(Color::White, &mv1, 5, &NONE);
+ 
+-        assert!(table.get(Color::White, &mv1) > 0);
+-        assert_eq!(table.get(Color::White, &mv2), 0);
++        assert!(table.get(Color::White, &mv1, &NONE) > 0);
++        assert_eq!(table.get(Color::White, &mv2, &NONE), 0);
+     }
+ 
+     #[test]
+@@ -450,10 +607,10 @@ mod tests {
+ 
+         // Apply many large bonuses.
+         for _ in 0..1000 {
+-            table.update_cutoff(Color::White, &mv, 20);
++            table.update_cutoff(Color::White, &mv, 20, &NONE);
+         }
+ 
+-        let score = table.get(Color::White, &mv);
++        let score = table.get(Color::White, &mv, &NONE);
+         assert!(
+             score <= MAX_HISTORY_SCORE,
+             "Score should be clamped: {} <= {}",
+@@ -467,11 +624,11 @@ mod tests {
+         let mut table = HistoryTable::new();
+         let mv = make_move("e2", "e4", PieceType::Pawn);
+ 
+-        table.update_cutoff(Color::White, &mv, 10);
+-        let score_before = table.get(Color::White, &mv);
++        table.update_cutoff(Color::White, &mv, 10, &NONE);
++        let score_before = table.get(Color::White, &mv, &NONE);
+ 
+         table.age();
+-        let score_after = table.get(Color::White, &mv);
++        let score_after = table.get(Color::White, &mv, &NONE);
+ 
+         assert_eq!(score_after, score_before / 2);
+     }
+@@ -481,11 +638,11 @@ mod tests {
+         let mut table = HistoryTable::new();
+         let mv = make_move("e2", "e4", PieceType::Pawn);
+ 
+-        table.update_cutoff(Color::White, &mv, 10);
+-        assert!(table.get(Color::White, &mv) > 0);
++        table.update_cutoff(Color::White, &mv, 10, &NONE);
++        assert!(table.get(Color::White, &mv, &NONE) > 0);
+ 
+         table.clear();
+-        assert_eq!(table.get(Color::White, &mv), 0);
++        assert_eq!(table.get(Color::White, &mv, &NONE), 0);
+     }
+ 
+     #[test]
+@@ -495,10 +652,10 @@ mod tests {
+         let failed1 = make_move("d2", "d4", PieceType::Pawn);
+         let failed2 = make_move("c2", "c4", PieceType::Pawn);
+ 
+-        table.update(Color::White, &best, &[failed1, failed2], 5);
++        table.update(Color::White, &best, &[failed1, failed2], 5, &NONE);
+ 
+-        assert!(table.get(Color::White, &best) > 0);
+-        assert!(table.get(Color::White, &failed1) < 0);
+-        assert!(table.get(Color::White, &failed2) < 0);
++        assert!(table.get(Color::White, &best, &NONE) > 0);
++        assert!(table.get(Color::White, &failed1, &NONE) < 0);
++        assert!(table.get(Color::White, &failed2, &NONE) < 0);
+     }
+ }
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 13bd4d3..165401f 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -38,7 +38,7 @@ mod smp;
+ mod time_manager;
+ mod transposition;
+ 
+-pub use history::{ContinuationHistory, HistoryTable, PawnHistory, PieceTo};
++pub use history::{ContinuationHistory, HistoryTable, PawnHistory, PieceTo, Threats};
+ pub use killer_moves::KillerMoveTable;
+ pub use move_ordering::{
+     MAX_MOVES, MoveOrderer, ScoredMove, ScoredMoves, is_good_capture, order_captures_into, see,
+@@ -281,6 +281,9 @@ pub struct SearchEngine {
+     pawn_history: PawnHistory,
+     /// The pawn-history bucket of the position at each ply of the searched line.
+     pawn_bucket: [u16; PV_SIZE + 2],
++    /// The lesser-piece threat map of the position at each ply of the searched line, which
++    /// indexes the history table (set once per node, before its first move is ordered).
++    threats: [Threats; PV_SIZE + 2],
+     /// The move made at each ply of the searched line, as continuation-history context
+     /// (`None` for a null move).
+     played: [Option<PieceTo>; PV_SIZE + 2],
+@@ -339,6 +342,7 @@ impl SearchEngine {
+             continuation: ContinuationHistory::new(),
+             pawn_history: PawnHistory::new(),
+             pawn_bucket: [0; PV_SIZE + 2],
++            threats: [Threats::default(); PV_SIZE + 2],
+             played: [None; PV_SIZE + 2],
+             correction: CorrectionHistory::new(),
+             nnue: NnueStack::new(MAX_DEPTH as usize + 2),
+@@ -1187,6 +1191,8 @@ impl SearchEngine {
+         // copies of the moves and killers, so the loop can use &mut tables.
+         let mut orderer: Option<MoveOrderer> = None;
+         let mut pending_hash = hash_first;
++        // The history tables are indexed by what the enemy's lesser pieces attack.
++        self.threats[ply as usize] = Threats::of(board);
+ 
+         // Enforce UCI `searchmoves` restriction at the root.
+         // Pre-scan (instead of filtering a collected Vec): if nothing legal
+@@ -1239,6 +1245,7 @@ impl SearchEngine {
+                         hash_move,
+                         killer_moves,
+                         &self.history,
++                        &self.threats[ply as usize],
+                         &rows,
+                     ));
+                 }
+@@ -1884,7 +1891,9 @@ impl SearchEngine {
+     /// the pawn history of the position's pawn structure.
+     fn quiet_history_score(&self, ply: u8, mv: &Move) -> i32 {
+         let key = PieceTo::of(mv);
+-        let mut stat = self.history.get(mv.piece.color, mv);
++        let mut stat = self
++            .history
++            .get(mv.piece.color, mv, &self.threats[ply as usize]);
+         for prev in self.continuation_context(ply).into_iter().flatten() {
+             stat += self.continuation.row(prev)[key.index()] as i32;
+         }
+@@ -1922,7 +1931,8 @@ impl SearchEngine {
+         self.killers.store(ply, *mv);
+ 
+         // Update history heuristic.
+-        self.history.update(color, mv, quiets_tried, depth);
++        self.history
++            .update(color, mv, quiets_tried, depth, &self.threats[ply as usize]);
+ 
+         // And the continuation history of the moves one and two plies back.
+         for prev in self.continuation_context(ply).into_iter().flatten() {
+@@ -3225,9 +3235,9 @@ mod tests {
+         let mut bad = SearchEngine::new();
+         for _ in 0..40 {
+             good.history
+-                .update_cutoff(crate::types::Color::White, &mv, 12);
++                .update_cutoff(crate::types::Color::White, &mv, 12, &Threats::default());
+             bad.history
+-                .update_penalty(crate::types::Color::White, &mv, 12);
++                .update_penalty(crate::types::Color::White, &mv, 12, &Threats::default());
+         }
+         assert!(reductions(&good).into_iter().all(|(r, t)| r <= t));
+         assert!(reductions(&good).into_iter().any(|(r, t)| r < t));
+diff --git a/src/search/move_ordering.rs b/src/search/move_ordering.rs
+index 637a2e8..dbba71f 100644
+--- a/src/search/move_ordering.rs
++++ b/src/search/move_ordering.rs
+@@ -17,7 +17,7 @@ use crate::magic::ATTACK_TABLE;
+ use crate::types::{Color, PieceType, Square};
+ 
+ use super::fixed_list::FixedList;
+-use super::history::{HistoryTable, PieceTo, PieceToScores};
++use super::history::{HistoryTable, PieceTo, PieceToScores, Threats};
+ use super::killer_moves::KILLERS_PER_PLY;
+ 
+ /// Maximum moves in any legal position (fixed buffer size).
+@@ -112,6 +112,7 @@ impl MoveOrderer {
+     /// * `hash_move` - Best move from transposition table (if any)
+     /// * `killers` - Killer moves for this ply (copied out, no borrow kept)
+     /// * `history` - History table reference (only borrowed during scoring)
++    /// * `threats` - The threat map against the side to move (indexes the history table)
+     /// * `continuations` - Continuation history rows for the moves one and two plies back,
+     ///   added to a quiet move's history score
+     pub fn new(
+@@ -120,6 +121,7 @@ impl MoveOrderer {
+         hash_move: Option<Move>,
+         killers: [Option<Move>; KILLERS_PER_PLY],
+         history: &HistoryTable,
++        threats: &Threats,
+         continuations: &[&PieceToScores],
+     ) -> Self {
+         debug_assert!(moves.len() <= MAX_MOVES);
+@@ -133,7 +135,7 @@ impl MoveOrderer {
+             let pushed = orderer.moves.push(ScoredMove::new(*mv, 0));
+             debug_assert!(pushed);
+         }
+-        orderer.score_moves(board, history, continuations);
++        orderer.score_moves(board, history, threats, continuations);
+         orderer
+     }
+ 
+@@ -142,6 +144,7 @@ impl MoveOrderer {
+         &mut self,
+         board: &Board,
+         history: &HistoryTable,
++        threats: &Threats,
+         continuations: &[&PieceToScores],
+     ) {
+         let color = board.side_to_move();
+@@ -193,7 +196,7 @@ impl MoveOrderer {
+                 .iter()
+                 .map(|row| row[key.index()] as i32)
+                 .sum();
+-            sm.score = scores::QUIET_BASE + history.get(color, &mv) + cont;
++            sm.score = scores::QUIET_BASE + history.get(color, &mv, threats) + cont;
+         }
+     }
+ 
+@@ -609,6 +612,7 @@ mod tests {
+             hash_move,
+             killers.get_killers(0),
+             &history,
++            &Threats::of(&board),
+             &[],
+         );
+ 
+@@ -630,8 +634,15 @@ mod tests {
+         killers.store(5, quiet2);
+ 
+         let moves = vec![quiet1, quiet2, quiet3];
+-        let mut orderer =
+-            MoveOrderer::new(&board, &moves, None, killers.get_killers(5), &history, &[]);
++        let mut orderer = MoveOrderer::new(
++            &board,
++            &moves,
++            None,
++            killers.get_killers(5),
++            &history,
++            &Threats::of(&board),
++            &[],
++        );
+ 
+         // Killer move should be returned first.
+         assert_eq!(orderer.next(&board), Some(quiet2));
+@@ -658,8 +669,15 @@ mod tests {
+         let mv2 = make_move("d2", "d4", PieceType::Pawn, Color::White);
+ 
+         let moves = vec![mv1, mv2];
+-        let mut orderer =
+-            MoveOrderer::new(&board, &moves, None, killers.get_killers(0), &history, &[]);
++        let mut orderer = MoveOrderer::new(
++            &board,
++            &moves,
++            None,
++            killers.get_killers(0),
++            &history,
++            &Threats::of(&board),
++            &[],
++        );
+ 
+         assert!(orderer.has_moves());
+         assert_eq!(orderer.remaining(), 2);
+@@ -983,12 +1001,19 @@ mod tests {
+ 
+         // Give mv3 a high history score.
+         for _ in 0..10 {
+-            history.update_cutoff(Color::White, &mv3, 5);
++            history.update_cutoff(Color::White, &mv3, 5, &Threats::of(&board));
+         }
+ 
+         let moves = vec![mv1, mv2, mv3];
+-        let mut orderer =
+-            MoveOrderer::new(&board, &moves, None, killers.get_killers(0), &history, &[]);
++        let mut orderer = MoveOrderer::new(
++            &board,
++            &moves,
++            None,
++            killers.get_killers(0),
++            &history,
++            &Threats::of(&board),
++            &[],
++        );
+ 
+         // mv3 should be first due to high history score.
+         assert_eq!(orderer.next(&board), Some(mv3));
+@@ -1009,8 +1034,15 @@ mod tests {
+         killers.store(0, quiet);
+ 
+         let moves = vec![quiet, capture];
+-        let mut orderer =
+-            MoveOrderer::new(&board, &moves, None, killers.get_killers(0), &history, &[]);
++        let mut orderer = MoveOrderer::new(
++            &board,
++            &moves,
++            None,
++            killers.get_killers(0),
++            &history,
++            &Threats::of(&board),
++            &[],
++        );
+ 
+         // Capture should be first.
+         assert_eq!(orderer.next(&board), Some(capture));
+@@ -1033,6 +1065,7 @@ mod tests {
+             Some(quiet),
+             killers.get_killers(0),
+             &history,
++            &Threats::of(&board),
+             &[],
+         );
+ 

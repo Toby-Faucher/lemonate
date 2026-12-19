@@ -20,3 +20,7 @@ the relabels, the same factor of about 2.3 in the other direction.
 
 The earlier mixes were not "too much Stockfish data" but Stockfish data on a scale about 3x ours. Net 14v768sf
 (experiment 0333) is the first net trained with the mapped scores.
+
+## Out of sample (2026-12-19)
+
+The map was fitted on 26,019 positions of shard 0000. The same relabelling on 77,866 positions of three other shards (0040-0042, `--rate 0.003 --seed 9`) gives a mean absolute error of the mapped score against the real relabel of **36.0 cp** (36.0 in sample), 384.9 cp unmapped; mean |score| 560 (binpack), 185 (relabel), 178 (mapped). By bin of |binpack score|, mean relabel / mean mapped: 100-250: 79.1 / 75.2; 250-500: 138.5 / 137.3; 500-1000: 244.1 / 244.1; 1000-2000: 444.2 / 439.1; 2000-4000: 759.7 / 743.8. Below 100 the mapped |score| is smaller (13.9 against 26.3): the relabel's own noise adds to its |score|, so the signed score is not biased by it.

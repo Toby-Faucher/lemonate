@@ -1,0 +1,17 @@
+diff --git a/src/uci/handler.rs b/src/uci/handler.rs
+index eac9c2a..4d325f4 100644
+--- a/src/uci/handler.rs
++++ b/src/uci/handler.rs
+@@ -154,7 +154,11 @@ impl UciEngine {
+             own_book: false,
+             move_overhead_ms: OVERHEAD_DEFAULT_MS,
+             multipv: 1,
+-            tablebase: None,
++            // exp 0316 only: tables on by default, for the tablebases on/off SPRT.
++            tablebase: Some(Arc::new(crate::syzygy::Tablebase::open(
++                "/home/agent/data/syzygy",
++            )))
++            .filter(|tb| tb.wdl_count() > 0),
+             syzygy_probe_limit: crate::syzygy::PROBE_LIMIT_DEFAULT,
+         }
+     }

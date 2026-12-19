@@ -1,0 +1,52 @@
+{
+  "baseline_commit": "962d2894f94f8508d32f1a1662a518880c862da0",
+  "candidate_commit": "d93aea56e54b7fa5b034eef12d70c86836474534",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "fail"
+  },
+  "sprt": {
+    "games": 1702,
+    "wins": 415,
+    "losses": 407,
+    "draws": 880,
+    "elo": 1.63,
+    "elo_err": 9.11,
+    "llr": -1.5587670092809667,
+    "verdict": "H0",
+    "penta": [
+      15,
+      196,
+      420,
+      206,
+      14
+    ],
+    "nelo": 2.96,
+    "nelo_err": 16.51,
+    "wall_s": 3201,
+    "machine": "bawn",
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      0.0,
+      10.0
+    ],
+    "alpha": 0.05,
+    "beta": 0.2,
+    "game_cap": 16000,
+    "depth": {
+      "games": 1705,
+      "cand": 15.984,
+      "base": 15.897,
+      "delta": 0.087,
+      "delta_err": 0.025
+    }
+  },
+  "status": "rejected",
+  "reason": "H0 at 1702 games: Elo +1.6 +/- 9.1, LLR -1.56 (bounds [0,10], beta 0.2); no gain at the [0,10] bar; speed gate +2.9% CPU per node, time to depth -2.9% (bench.py check, E-cores); PR #325"
+}
