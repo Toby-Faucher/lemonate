@@ -1,0 +1,7 @@
+{
+  "status": "accepted",
+  "baseline_commit": "cb87c00",
+  "candidate_commit": "cb87c00",
+  "reason": "Stockfish binpack scores (import-binpack, fitted cp-scale 0.8389) are about 3x larger than our Stockfish 15.1 relabel scores (nodes 5000, x0.94) on the same boards (mean |score| 563 against 185 on 26,019 positions), and nonlinearly so (ratio 0.96 at |score| ~23, 0.47 at ~170, 0.34 at ~720, 0.27 at ~2800): a monotone piecewise-linear map (research/nnue/sf_remap.py) brings them to 36 cp mean absolute error from the relabels, against 387 cp unmapped. The earlier SF-mixed nets (netsfa, netsfb, netsf15) used unmapped labels.",
+  "sprt": {"verdict": "not an SPRT: a measurement"}
+}
