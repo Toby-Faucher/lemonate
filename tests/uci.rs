@@ -881,3 +881,161 @@ fn movestogo_zero_still_plays_on_the_clock() {
     );
     assert_ne!(bestmove(&out), Some("0000"));
 }
+
+// ---- EvalFile ----
+
+/// The shipped net, which the engine embeds, and an old headerless 256-wide one, a different
+/// net that this build loads zero-padded.
+const EMBEDDED_NET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/nets/lemonate-1.nnue");
+const LEGACY_NET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/legacy-v1.nnue");
+
+/// Score and node count of the last `info depth` line of a fixed-depth search from the start
+/// position: the search's signature, equal only for equal nets.
+fn depth_signature(e: &mut Engine, depth: u32) -> (String, u64) {
+    // Empty tables: a second search would otherwise start with the first one's.
+    e.send("ucinewgame");
+    e.send("position startpos");
+    e.send(&format!("go depth {depth}"));
+    let out = e
+        .until("bestmove", Duration::from_secs(60))
+        .expect("no bestmove");
+    let line = out
+        .iter()
+        .rfind(|l| l.starts_with("info depth"))
+        .unwrap_or_else(|| panic!("no info line in {out:?}"));
+    // "score cp 31" or "score mate 5": the two words after `score`.
+    let mut words = line.split_whitespace().skip_while(|w| *w != "score");
+    let score = format!("{} {}", words.nth(1).unwrap(), words.next().unwrap());
+    (score, info_field(line, "nodes").unwrap())
+}
+
+/// A temp file with `bytes`, removed when dropped.
+struct TempNet(std::path::PathBuf);
+
+impl TempNet {
+    fn new(name: &str, bytes: &[u8]) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "lemonate-evalfile-{name}-{}.nnue",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        TempNet(path)
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for TempNet {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn the_eval_file_option_is_advertised() {
+    let out = run_until("uci\n", "uciok", 1);
+    assert!(
+        out.iter()
+            .any(|l| l == "option name EvalFile type string default <empty>"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_bad_net_file_is_reported_and_the_old_net_is_kept() {
+    let mut e = Engine::start();
+    let baseline = depth_signature(&mut e, 8);
+
+    let truncated = TempNet::new("truncated", &std::fs::read(EMBEDDED_NET).unwrap()[..1000]);
+    let garbage = TempNet::new("garbage", b"not a net at all");
+    let empty = TempNet::new("empty", b"");
+    let dir = std::env::temp_dir();
+    let missing = "/nonexistent/net.nnue";
+    for (what, path) in [
+        ("truncated", truncated.path()),
+        ("garbage", garbage.path()),
+        ("empty", empty.path()),
+        ("directory", dir.to_str().unwrap()),
+        ("missing", missing),
+    ] {
+        e.send(&format!("setoption name EvalFile value {path}"));
+        let out = e.drain();
+        let error = out
+            .iter()
+            .find(|l| l.starts_with("info string error: cannot load net"))
+            .unwrap_or_else(|| panic!("{what}: no error in {out:?}"));
+        assert!(error.contains(path), "{what}: {error}");
+        assert!(
+            error.ends_with("keeping the current net"),
+            "{what}: {error}"
+        );
+        assert!(
+            !out.iter().any(|l| l.contains("EvalFile: loaded")),
+            "{what}: {out:?}"
+        );
+        assert_eq!(depth_signature(&mut e, 8), baseline, "{what}");
+    }
+}
+
+#[test]
+fn eval_file_loads_a_net_and_an_empty_value_returns_to_the_embedded_one() {
+    let mut e = Engine::start();
+    let embedded = depth_signature(&mut e, 8);
+
+    e.send(&format!("setoption name EvalFile value {LEGACY_NET}"));
+    let out = e.drain();
+    assert!(
+        out.iter()
+            .any(|l| l == &format!("info string EvalFile: loaded '{LEGACY_NET}' (v1, 256 hidden)")),
+        "{out:?}"
+    );
+    let legacy = depth_signature(&mut e, 8);
+    assert_ne!(
+        legacy, embedded,
+        "the legacy net searched like the embedded one"
+    );
+
+    // The same file again, after a net that failed to load in between: still the legacy net.
+    e.send("setoption name EvalFile value /nonexistent/net.nnue");
+    e.drain();
+    assert_eq!(depth_signature(&mut e, 8), legacy);
+
+    e.send("setoption name EvalFile value <empty>");
+    e.drain();
+    assert_eq!(depth_signature(&mut e, 8), embedded);
+}
+
+#[test]
+fn the_embedded_net_loaded_from_its_file_searches_exactly_like_the_embedded_one() {
+    let mut e = Engine::start();
+    let embedded = depth_signature(&mut e, 8);
+    e.send(&format!("setoption name EvalFile value {EMBEDDED_NET}"));
+    let out = e.drain();
+    assert!(
+        out.iter()
+            .any(|l| l.starts_with(&format!("info string EvalFile: loaded '{EMBEDDED_NET}'"))),
+        "{out:?}"
+    );
+    assert_eq!(depth_signature(&mut e, 8), embedded);
+}
+
+#[test]
+fn a_bad_net_file_does_not_stop_a_search_in_progress() {
+    let mut e = Engine::start();
+    e.send("position startpos");
+    e.send("go infinite");
+    e.until("info depth", Duration::from_secs(20))
+        .expect("the search printed nothing");
+    e.send("setoption name EvalFile value /nonexistent/net.nnue");
+    let out = e
+        .until("info string error", Duration::from_secs(20))
+        .expect("no error reported");
+    assert!(!out.iter().any(|l| l.starts_with("bestmove")), "{out:?}");
+    e.send("stop");
+    let out = e
+        .until("bestmove", Duration::from_secs(20))
+        .expect("no bestmove after stop");
+    assert_ne!(bestmove(&out), Some("0000"), "{out:?}");
+}

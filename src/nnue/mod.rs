@@ -27,7 +27,9 @@ pub mod simd;
 use crate::board::{Move, MoveType};
 use crate::{Bitboard, Board, Color, Piece, PieceType, Square};
 use simd::{MAX_ROWS, Row, Simd};
-use std::sync::LazyLock;
+use std::io::Read;
+use std::path::Path;
+use std::sync::{LazyLock, Mutex, RwLock};
 
 /// Input features per king bucket: 2 colours (own, other) x 6 piece types x 64 squares.
 pub const INPUTS: usize = 768;
@@ -82,10 +84,20 @@ static NET_BYTES: &[u8] = include_bytes!("../../nets/lemonate-1.nnue");
 /// FNV-1a 64 of the embedded net's bytes: tells two builds with different nets apart (the data
 /// generator records it in its settings fingerprint).
 pub fn embedded_net_hash() -> u64 {
-    NET_BYTES.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+    fnv1a(NET_BYTES)
+}
+
+/// FNV-1a 64 of `bytes`.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
 }
+
+/// Largest net file [`Network::from_file`] reads, in bytes. The largest net this format can hold
+/// is under 10 MB (`MAX_KING_BUCKETS` blocks of 768 inputs at 768 hidden neurons, i16), so a file
+/// beyond this is not a net, and the file is read whole.
+pub const MAX_NET_FILE_BYTES: u64 = 32 << 20;
 
 /// Output bucket of a position with `piece_count` pieces (kings included): `(n - 2) / 4`,
 /// at most `BUCKETS - 1`. So 2-5 pieces share bucket 0 and 30-32 pieces (the start position)
@@ -325,6 +337,40 @@ impl std::fmt::Display for NetError {
 }
 
 impl std::error::Error for NetError {}
+
+/// Why a net file was not loaded by [`Network::from_file`].
+#[derive(Debug)]
+pub enum LoadError {
+    /// The file could not be opened or read.
+    Io(std::io::Error),
+    /// The path is not a regular file (a directory, a device, a pipe).
+    NotAFile,
+    /// The file is larger than [`MAX_NET_FILE_BYTES`].
+    TooLarge(u64),
+    /// The bytes are not a net this build can use.
+    Net(NetError),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Io(e) => write!(f, "{e}"),
+            LoadError::NotAFile => write!(f, "not a regular file"),
+            LoadError::TooLarge(len) => {
+                write!(f, "file is over {MAX_NET_FILE_BYTES} bytes ({len} or more)")
+            }
+            LoadError::Net(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+impl From<NetError> for LoadError {
+    fn from(e: NetError) -> Self {
+        LoadError::Net(e)
+    }
+}
 
 impl NetHeader {
     /// The header of a net in this build's architecture.
@@ -810,6 +856,24 @@ impl Network {
         &NET
     }
 
+    /// Reads and parses the net file at `path`. Nothing is kept on an error.
+    ///
+    /// The file must be a regular file of at most [`MAX_NET_FILE_BYTES`]; the read is bounded
+    /// even if the file grows or its size lies (a `/proc` file), so a wrong path cannot exhaust
+    /// memory or block on a pipe.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Box<Network>, LoadError> {
+        Ok(Self::from_bytes(&read_net_file(path.as_ref())?)?)
+    }
+
+    /// The net new engines evaluate with: the one [`use_net_file`] last installed, else the
+    /// embedded net.
+    pub fn active() -> &'static Network {
+        match *ACTIVE.read().unwrap_or_else(|e| e.into_inner()) {
+            Some(net) => net,
+            None => Self::embedded(),
+        }
+    }
+
     /// Output in centipawns for the side whose accumulator is `us`, from output layer `bucket`.
     pub fn output(&self, us: &[i16; HIDDEN], them: &[i16; HIDDEN], bucket: usize) -> i32 {
         if let Some(head) = &self.head {
@@ -885,6 +949,63 @@ impl Network {
         self.refresh(board)
             .evaluate(self, board.side_to_move(), board_bucket(board))
     }
+}
+
+/// The net [`Network::active`] returns instead of the embedded one; `None` until a file is loaded.
+static ACTIVE: RwLock<Option<&'static Network>> = RwLock::new(None);
+
+/// Every net [`use_net_file`] has loaded, by the FNV-1a hash of its file. An engine borrows its net
+/// for the life of the process (`NnueStack` holds a `&'static Network`), so a loaded net is never
+/// freed; loading the same file again reuses it, so only distinct nets cost memory (about 5 MB at
+/// the widest).
+static LOADED: Mutex<Vec<(u64, &'static Network)>> = Mutex::new(Vec::new());
+
+/// Reads the whole net file at `path`, within [`MAX_NET_FILE_BYTES`].
+fn read_net_file(path: &Path) -> Result<Vec<u8>, LoadError> {
+    let file = std::fs::File::open(path).map_err(LoadError::Io)?;
+    let meta = file.metadata().map_err(LoadError::Io)?;
+    if !meta.is_file() {
+        return Err(LoadError::NotAFile);
+    }
+    if meta.len() > MAX_NET_FILE_BYTES {
+        return Err(LoadError::TooLarge(meta.len()));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_NET_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(LoadError::Io)?;
+    if bytes.len() as u64 > MAX_NET_FILE_BYTES {
+        return Err(LoadError::TooLarge(bytes.len() as u64));
+    }
+    Ok(bytes)
+}
+
+/// Loads the net file at `path` and makes it the net of every engine created from now on
+/// ([`Network::active`]). Returns the file's header. On an error nothing changes: the net in use
+/// stays in use.
+///
+/// Engines that already exist keep the net they have; the caller replaces them (the UCI handler
+/// does, see `EvalFile` in `docs/uci.md`).
+pub fn use_net_file(path: impl AsRef<Path>) -> Result<NetHeader, LoadError> {
+    let bytes = read_net_file(path.as_ref())?;
+    let (header, _) = NetHeader::parse(&bytes)?;
+    let hash = fnv1a(&bytes);
+    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    let net = match loaded.iter().find(|(h, _)| *h == hash) {
+        Some(&(_, net)) => net,
+        None => {
+            let net: &'static Network = Box::leak(Network::from_bytes(&bytes)?);
+            loaded.push((hash, net));
+            net
+        }
+    };
+    *ACTIVE.write().unwrap_or_else(|e| e.into_inner()) = Some(net);
+    Ok(header)
+}
+
+/// Makes the embedded net the net of every engine created from now on again.
+pub fn use_embedded_net() {
+    *ACTIVE.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 const PIECE_TYPES: [PieceType; 6] = [
@@ -999,9 +1120,10 @@ struct CacheEntry {
 }
 
 impl NnueStack {
-    /// Room for `plies` moves above the root, with the embedded net.
+    /// Room for `plies` moves above the root, with the active net ([`Network::active`]: the
+    /// embedded one unless `EvalFile` loaded another).
     pub fn new(plies: usize) -> Self {
-        Self::with_net(Network::embedded(), plies)
+        Self::with_net(Network::active(), plies)
     }
 
     /// Room for `plies` moves above the root, with `net`.
@@ -2616,5 +2738,115 @@ mod tests {
                 "{a} vs {m}"
             );
         }
+    }
+
+    /// A file in the temp directory, removed when dropped.
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn new(name: &str, bytes: &[u8]) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lemonate-netfile-{name}-{}.nnue",
+                std::process::id()
+            ));
+            std::fs::write(&path, bytes).unwrap();
+            TempFile(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_net_file_loads_to_the_same_net_as_its_bytes() {
+        let file = TempFile::new("same", NET_BYTES);
+        let net = Network::from_file(&file.0).unwrap();
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/5k2/8/3Pp3/8/8/2K5/8 w - - 0 1",
+        ] {
+            let board = Board::from_fen(fen).unwrap();
+            assert_eq!(
+                net.evaluate(&board),
+                Network::embedded().evaluate(&board),
+                "{fen}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_net_file_is_an_io_error() {
+        let path = std::env::temp_dir().join("lemonate-netfile-no-such-file.nnue");
+        match Network::from_file(&path) {
+            Err(LoadError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+            other => panic!("expected a not-found error, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn a_directory_is_not_a_net_file() {
+        match Network::from_file(std::env::temp_dir()) {
+            Err(LoadError::NotAFile) => {}
+            other => panic!("expected NotAFile, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_refused_before_it_is_read() {
+        let file = TempFile::new("huge", b"");
+        // A sparse file: the size is claimed, no bytes are written.
+        std::fs::File::options()
+            .write(true)
+            .open(&file.0)
+            .unwrap()
+            .set_len(MAX_NET_FILE_BYTES + 1)
+            .unwrap();
+        match Network::from_file(&file.0) {
+            Err(LoadError::TooLarge(len)) => assert_eq!(len, MAX_NET_FILE_BYTES + 1),
+            other => panic!("expected TooLarge, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn a_bad_net_file_reports_the_net_error() {
+        let cases: [(&str, Vec<u8>, NetError); 3] = [
+            ("empty", Vec::new(), NetError::UnknownFormat),
+            (
+                "text",
+                b"this is not a net".to_vec(),
+                NetError::UnknownFormat,
+            ),
+            (
+                "truncated",
+                NET_BYTES[..NET_BYTES.len() - 1].to_vec(),
+                NetError::BadSize,
+            ),
+        ];
+        for (name, bytes, want) in cases {
+            let file = TempFile::new(name, &bytes);
+            match Network::from_file(&file.0) {
+                Err(LoadError::Net(got)) => assert_eq!(got, want, "{name}"),
+                other => panic!("{name}: expected {want:?}, got {:?}", other.map(|_| ())),
+            }
+        }
+    }
+
+    /// `use_net_file` that fails changes nothing: the net in use stays in use. (No test here loads
+    /// a net successfully: that would change the net every other test in this process uses. The
+    /// `EvalFile` tests in `tests/uci.rs` do it in a process of their own.)
+    #[test]
+    fn a_failed_net_load_keeps_the_active_net() {
+        let before = Network::active();
+        let file = TempFile::new("keep", b"not a net");
+        match use_net_file(&file.0) {
+            Err(LoadError::Net(NetError::UnknownFormat)) => {}
+            other => panic!("expected UnknownFormat, got {:?}", other.map(|_| ())),
+        }
+        assert!(std::ptr::eq(Network::active(), before));
+        assert!(std::ptr::eq(Network::active(), Network::embedded()));
     }
 }

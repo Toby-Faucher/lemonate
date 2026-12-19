@@ -18,11 +18,32 @@ go movetime 1000
 | `Clear Hash` | button | | Empties the transposition table |
 | `OwnBook` | check | false | Answer timed `go` commands from the book while it has a legal move; analysis (`infinite`, `depth`, `nodes`, `mate`, `searchmoves`) always searches |
 | `BookFile` | string | empty | Path to a Polyglot `.bin` book; loading it reports an error if it is missing or empty |
+| `EvalFile` | string | empty | Path to an NNUE net file, used for every search after it loads; empty goes back to the net embedded in the binary. A file that does not load is reported and the net in use stays in use; see [`EvalFile`](#evalfile) |
 | `MultiPV` | spin, 1-256 | 1 | Root moves to report per iteration, one `info ... multipv k` line each; 1 searches exactly as before |
 | `Ponder` | check | false | Tells the engine the GUI may send `go ponder`; pondering works either way |
 
 A build with `--features tune` also exposes the search constants in `src/search/params.rs` as spin
 options, for SPSA tuning (`bench/spsa.py`). Normal builds keep them as constants.
+
+## `EvalFile`
+
+`setoption name EvalFile value <path>` loads a net from disk, so a new net can be tried or shipped
+without a rebuild. The path is taken as typed (spaces and the word `value` included). An empty value
+or `<empty>` returns to the net embedded in the binary, which stays the default.
+
+- **Accepted files:** the formats the embedded net comes in (`research/nnue/README.md`): headerless
+  v1 and versioned v2, v3 and v4 files, at most as wide as this build's hidden layer (768 by default;
+  a v4 net must match it exactly), and at most 32 MiB. The file must be a regular file.
+- **On success** the engine prints `info string EvalFile: loaded '<path>' (v<version>, <hidden>
+  hidden)`. It ends a search in progress (answering its `go` as any command that replaces a search
+  does) and starts over with empty hash, history and correction tables, because they hold scores of
+  the old net. The `Hash`, `Threads` and `MultiPV` settings stay.
+- **On failure** (missing file, a directory, too large, or not a net this build can use: wrong
+  size, version, quantisation, width, or weights that could overflow) it prints
+  `info string error: cannot load net '<path>': <reason>; keeping the current net`. The net in use
+  stays in use and a search in progress keeps running. Nothing panics.
+- A loaded net stays in memory until the process ends, since a search holds it by reference; loading
+  the same file again reuses it, so only distinct nets cost memory (about 5 MB each at most).
 
 ## `go`
 

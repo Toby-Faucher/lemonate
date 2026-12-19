@@ -297,6 +297,7 @@ pub fn format_uci_id() -> String {
     output.push_str("option name Clear Hash type button\n");
     output.push_str("option name OwnBook type check default false\n");
     output.push_str("option name BookFile type string default <empty>\n");
+    output.push_str("option name EvalFile type string default <empty>\n");
     output.push_str(&format!(
         "option name MultiPV type spin default 1 min 1 max {}\n",
         MULTIPV_MAX
