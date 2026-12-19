@@ -52,6 +52,15 @@ class EndgameBook(unittest.TestCase):
         counts = sorted(sum(c.isalpha() for c in ln.split(" ")[0]) for ln in lines)
         self.assertEqual(counts, [6, 7])
 
+    def test_min_score_keeps_only_the_clearly_better_or_worse_positions(self):
+        recs = [record([(4, K), (60, OPP | K), (12 + i, P), (0, R), (63, OPP | R), (20, OPP | P)], score=sc)
+                for i, sc in enumerate([10, 300, -400, 1200])]
+        with tempfile.TemporaryDirectory() as t:
+            shard, out = os.path.join(t, "s.bin"), os.path.join(t, "o.epd")
+            open(shard, "wb").write(b"".join(recs))
+            endgame_book.main([out, shard, "--count", "10", "--min-score", "250", "--max-score", "900"])
+            self.assertEqual(len(open(out).read().splitlines()), 2)  # 300 and -400
+
     def test_the_same_inputs_give_the_same_book(self):
         recs = b"".join(record([(4, K), (60, OPP | K), (12 + i, P), (0, R), (63, OPP | R), (20, OPP | P)], score=i) for i in range(30))
         with tempfile.TemporaryDirectory() as t:
