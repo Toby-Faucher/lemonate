@@ -113,15 +113,32 @@ jobs:
           python3 bench/test_ext_ab.py
           python3 research/nnue/test_recipes.py
           python3 research/nnue/test_mix_manifest.py
+          python3 scripts/test_pgo.py
       - name: Research scripts
         run: |
           cd research/scripts/tests
           for t in test_catalog test_cfg test_result test_sprt_parse; do python3 -m unittest $t; done
       - name: Scripts parse
         run: |
-          python3 -m py_compile bench/*.py research/scripts/*.py
+          python3 -m py_compile bench/*.py research/scripts/*.py scripts/*.py
           bash -n bench/hooks/pre-push
+          bash -n scripts/pgo-build.sh
           bash -n research/nnue/train.sh
+
+  pgo-build:
+    name: PGO build script
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install && rustup component add llvm-tools && rustc --version
+      # The x86-64-v2 level, as the lichess bot runs it: the profile comes from a v2 binary. A short
+      # self-play keeps the job quick; the script fails when the PGO binary's bench nodes differ.
+      - name: PGO build at x86-64-v2
+        run: scripts/pgo-build.sh --cpu x86-64-v2 --nodes 2000 --plies 20 --out "$RUNNER_TEMP/lemonate-pgo"
+      - name: The PGO binary plays
+        run: printf 'uci\nisready\nposition startpos\ngo nodes 20000\nquit\n' | "$RUNNER_TEMP/lemonate-pgo" | grep -E '^(uciok|readyok|bestmove)'
 
   caltrop:
     name: caltrop

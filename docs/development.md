@@ -23,6 +23,7 @@ nets/           the embedded NNUE net
 tests/          perft, end-to-end UCI, STS, datagen and relay tests; differential perft against Stockfish
 benches/        criterion benchmarks
 bench/          speed history, A/B compare, SPRT queue, Elo rating, SPSA (Python, stdlib only)
+scripts/        PGO build and its A/B (see Building)
 research/       experiment gate, catalog and backlog
 docs/           this documentation, plus design specs and plans in docs/superpowers
 examples/       small debugging programs
@@ -48,6 +49,34 @@ under emulation and pass.
 
 The toolchain is pinned in `rust-toolchain.toml`; `rust-version` in `Cargo.toml` is the oldest
 compiler the engine is checked on.
+
+### Profile-guided build (PGO)
+
+```bash
+scripts/pgo-build.sh                      # native CPU, result in target/pgo-native/release/lemonate
+scripts/pgo-build.sh --cpu x86-64-v2 --out ./lemonate-v2   # for a CPU without AVX2 (the lichess bot's node1)
+```
+
+Three steps: build with `-C profile-generate`, run `bench` and a short fixed-node self-play
+(`scripts/pgo-selfplay.py`, one game from each position of `bench/suite.epd`, 20000 nodes a move) to write the
+profile, merge it with `llvm-profdata`, then build again with `-C profile-use`. `--cpu` is a `-C target-cpu`
+value (`native` also sets `+bmi2,+popcnt`, as above). **The profile must come from a binary built for the
+same CPU level it is used on**, so each level has its own profile and target dir (`target/pgo-LEVEL`); a
+native profile is not applied to a v2 build. It needs the `llvm-tools` rustup component
+(`rustup component add llvm-tools`) or `LLVM_PROFDATA=/path/to/llvm-profdata`. `--nodes` and `--plies` change
+the self-play length; `RUSTFLAGS_EXTRA` adds flags to all three builds.
+
+PGO changes only code layout and inlining, not the search: the script runs `bench` on the instrumented and the
+PGO binary and fails when the node counts differ. Measure a speedup with
+`scripts/pgo-ab.py NORMAL PGO --pairs 20`: it runs `bench` on the two binaries interleaved in pairs (the order
+flips every pair), each pair pinned to one CPU (`--cpus`, default the E-cores 16-19 of bawn), and prints the mean
+ratio of nodes per CPU second with a 95% interval (CPU time, because other jobs share the E-cores and their
+share of the wall time would be noise).
+
+**Result (2026-12-18, net 14v768, bawn E-cores, 30 pairs each): PGO is not faster.** Native: -1.0% (95% CI
+-3.5% to +1.5%). x86-64-v2 with the SSE4.1 kernels: -1.9% (-4.2% to +0.6%). Same `bench` nodes in every run.
+The engine's hot code is hand-written NNUE kernels and a tight search loop that fat LTO already lays out well,
+so the profile has little left to improve. The script stays for a different net, toolchain or CPU.
 
 ## Tests
 
