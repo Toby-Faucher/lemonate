@@ -21,6 +21,7 @@ go movetime 1000
 | `EvalFile` | string | empty | Path to an NNUE net file, used for every search after it loads; empty goes back to the net embedded in the binary. A file that does not load is reported and the net in use stays in use; see [`EvalFile`](#evalfile) |
 | `MultiPV` | spin, 1-256 | 1 | Root moves to report per iteration, one `info ... multipv k` line each; 1 searches exactly as before |
 | `Ponder` | check | false | Tells the engine the GUI may send `go ponder`; pondering works either way |
+| `UCI_ShowWDL` | check | false | Print `wdl W D L` (per mille: win, draw, loss for the side to move) after the score on every `info` line; see [WDL](#wdl) |
 
 A build with `--features tune` also exposes the search constants in `src/search/params.rs` as spin
 options, for SPSA tuning (`bench/spsa.py`). Normal builds keep them as constants.
@@ -44,6 +45,15 @@ or `<empty>` returns to the net embedded in the binary, which stays the default.
   stays in use and a search in progress keeps running. Nothing panics.
 - A loaded net stays in memory until the process ends, since a search holds it by reference; loading
   the same file again reuses it, so only distinct nets cost memory (about 5 MB each at most).
+
+## WDL
+
+With `UCI_ShowWDL` on, each `info` line that has a score also has `wdl W D L` right after it (before
+`lowerbound`/`upperbound`), per mille for the side to move, summing to 1000: `score cp 25 wdl 409 249
+342`. A mate score is `1000 0 0` or `0 0 1000`. It is a logistic model of the score and the material on
+the board at the root, fitted on Lemonate's own games; the model, how it was fitted and what it does
+not cover are in [`research/wdl/README.md`](../research/wdl/README.md). The search is unchanged: the
+option only changes what is printed, and `bench` nodes stay the same.
 
 ## `go`
 

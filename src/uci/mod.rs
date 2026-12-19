@@ -5,9 +5,10 @@
 
 mod handler;
 mod protocol;
+pub mod wdl;
 
 pub use handler::{UciEngine, build_position};
 pub use protocol::{
     GoParams, StreamedInfo, UciCommand, format_bestmove, format_final_info, format_info,
-    format_uci_id, move_to_uci, parse_command, parse_uci_move, resolve_uci_move,
+    format_uci_id, move_to_uci, parse_command, parse_uci_move, resolve_uci_move, set_wdl_material,
 };
