@@ -1196,6 +1196,10 @@ impl NnueStack {
             return eval;
         }
         self.update_to_top(board);
+        debug_assert_eq!(
+            self.entries[self.top].fresh, [true; 2],
+            "a perspective of the top accumulator is still stale after the update"
+        );
         let acc = &self.entries[self.top].acc;
         debug_assert!(
             {

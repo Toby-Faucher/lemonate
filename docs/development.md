@@ -95,8 +95,18 @@ cargo bench --bench perft       # move generation, evaluation and fixed-depth se
 - Some book tests look for `bins/Perfect2021.bin`, which is not in the repository; they skip
   when it is missing.
 
+Release builds have `debug-assertions` and `overflow-checks` off, so the checks below run only in
+the dev profile: the `rust-debug` CI job (unit tests) and the `debug-profile` job (a bench, perft,
+`tests/uci.rs` and a datagen smoke run). Debug code is about 30 times slower; keep depths small.
+
+| `debug_assert!` | Where | What breaks if it fires |
+|---|---|---|
+| The incremental `position_hash` equals `hash_from_scratch()` after a move | `Board::make_move`, `Search::make` (`src/search/mod.rs`) | A hash update was missed or doubled: TT hits and repetitions go wrong without any error. Not in `execute_move`: `from_fen` reaches it while it is still building the hash. |
+| The top NNUE accumulator is fresh for both perspectives after `update_to_top` | `NnueStack::evaluate` (beside the existing accumulator-equals-refresh assert) | The incremental update skipped a perspective and the evaluation reads a stale accumulator. |
+| The TT mask and the table size agree, so the index is inside the table | `index()` of `TranspositionTable` and `SharedTT` | A resize left the mask behind, so probes read or write outside the table. |
+
 GitHub Actions (`.github/workflows/ci.yml`) runs only the fast checks: build, tests, deep perft,
-unit tests with overflow checks, clippy, `cargo fmt --check`, the Python tooling tests, and
+unit tests with overflow checks, the debug-profile smoke runs, clippy, `cargo fmt --check`, the Python tooling tests, and
 [caltrop](https://github.com/Toby-Faucher/caltrop) lint rules (`caltrop.toml`). Benchmarks and
 matches never run there.
 

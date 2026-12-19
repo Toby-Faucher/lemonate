@@ -247,7 +247,14 @@ impl TranspositionTable {
     /// Get the index for a given hash.
     #[inline]
     fn index(&self, hash: u64) -> usize {
-        (hash as usize) & self.mask
+        let index = (hash as usize) & self.mask;
+        debug_assert!(
+            (self.mask + 1).is_power_of_two() && index < self.entries.len(),
+            "TT index {index} outside the table (mask {:#x}, {} entries)",
+            self.mask,
+            self.entries.len()
+        );
+        index
     }
 
     /// Probe the table for an entry matching the given hash (`board` is that position,
@@ -729,7 +736,14 @@ impl SharedTT {
     /// Get the index for a given hash.
     #[inline]
     fn index(&self, hash: u64) -> usize {
-        (hash as usize) & self.mask
+        let index = (hash as usize) & self.mask;
+        debug_assert!(
+            (self.mask + 1).is_power_of_two() && index < self.entries.len(),
+            "TT index {index} outside the table (mask {:#x}, {} entries)",
+            self.mask,
+            self.entries.len()
+        );
+        index
     }
 
     /// Prefetch the slot `hash` maps to (see [`TranspositionTable::prefetch`]).

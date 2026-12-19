@@ -1987,7 +1987,14 @@ impl SearchEngine {
     #[inline]
     fn make(&mut self, board: &mut Board, mv: Move) -> BoardState {
         self.nnue.push(mv);
-        board.do_move(mv)
+        let undo = board.do_move(mv);
+        // The hash keys the TT and repetition detection: a missed update there is silent.
+        debug_assert_eq!(
+            board.position_hash(),
+            board.hash_from_scratch(),
+            "incremental Zobrist hash differs from a recompute after {mv:?}"
+        );
+        undo
     }
 
     /// Take back a move made with [`make`](Self::make).
