@@ -241,12 +241,14 @@ fn threads_four_node_limit_then_a_second_go() {
         .until("bestmove", Duration::from_secs(20))
         .expect("no bestmove");
     assert_ne!(bestmove(&out).expect("bestmove"), "0000", "{out:?}");
+    // The last line with a node count: a search stopped mid-depth ends in `currmove` lines,
+    // which have none (a slow build, such as the dev profile, often stops there).
     let nodes: u64 = out
         .iter()
-        .rfind(|l| l.starts_with("info depth"))
+        .rfind(|l| l.starts_with("info depth") && info_word(l, "nodes").is_some())
         .and_then(|l| info_word(l, "nodes"))
         .and_then(|n| n.parse().ok())
-        .expect("final info line has nodes");
+        .expect("an info line has nodes");
     assert!(
         nodes <= 20000 + 4 * 1024 + 1024,
         "Threads=4 go nodes 20000 reported {nodes} nodes"

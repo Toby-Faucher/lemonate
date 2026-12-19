@@ -106,6 +106,44 @@ jobs:
       - name: Test (unit tests, debug profile)
         run: cargo test --lib
 
+  debug-profile:
+    name: debug profile (bench, perft, UCI, datagen)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install && rustc --version
+      # The dev profile has overflow checks and debug_assert! on (docs/development.md lists the
+      # asserts on the hot paths); the release profile has neither. Depths and game counts are
+      # small, because debug code runs about 30 times slower (about 5k nodes per second).
+      - name: Build (dev profile)
+        run: cargo build --bin lemonate --bin datagen
+      - name: Bench in dev and release finds the same nodes
+        run: |
+          cargo build --release --bin lemonate
+          dev=$(printf 'bench 8\nquit\n' | target/debug/lemonate | grep 'Nodes searched')
+          rel=$(printf 'bench 8\nquit\n' | target/release/lemonate | grep 'Nodes searched')
+          echo "dev:     $dev"
+          echo "release: $rel"
+          test -n "$dev" && test "$dev" = "$rel"
+      - name: Perft
+        run: cargo test --test perft
+      - name: UCI
+        # Two at a time: each test starts an engine, and a debug engine under a crowded runner
+        # can miss the tests' 20 s deadline.
+        run: cargo test --test uci -- --test-threads=2
+      - name: Datagen smoke run
+        run: |
+          out="$RUNNER_TEMP/datagen-smoke"
+          target/debug/datagen --out "$out" --games 12 --chunk 4 --nodes 400 --threads 2 --seed 7
+          # 12 games in chunks of 4; every chunk holds whole 32-byte records.
+          test "$(ls "$out"/chunk-*.bin | wc -l)" -eq 3
+          for f in "$out"/chunk-*.bin; do
+            size=$(stat -c %s "$f")
+            test "$size" -gt 0 && test $((size % 32)) -eq 0
+          done
+
   clippy:
     name: clippy
     runs-on: ubuntu-latest

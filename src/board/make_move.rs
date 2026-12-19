@@ -41,6 +41,13 @@ impl Board {
 
         // Execute the move with state updates
         self.execute_move(mv);
+        // Not in `execute_move`: `from_fen` reaches it through the en passant legality test
+        // while its hash is still being built.
+        debug_assert_eq!(
+            self.position_hash,
+            self.hash_from_scratch(),
+            "incremental Zobrist hash differs from a recompute after {mv:?}"
+        );
 
         // Store move and state in history
         if !self.move_history.is_some() {
