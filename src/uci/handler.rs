@@ -162,6 +162,10 @@ pub struct UciEngine {
     show_wdl: bool,
     /// `UCI_Chess960` option: castling moves are written as the king taking its own rook.
     chess960: bool,
+    /// Tables loaded from `SyzygyPath` (`None` when unset or nothing loaded).
+    tablebase: Option<Arc<crate::syzygy::Tablebase>>,
+    /// `SyzygyProbeLimit` option: probe positions with at most this many pieces (0 = never).
+    syzygy_probe_limit: u32,
 }
 
 impl UciEngine {
@@ -185,6 +189,8 @@ impl UciEngine {
             multipv: 1,
             show_wdl: false,
             chess960: false,
+            tablebase: None,
+            syzygy_probe_limit: crate::syzygy::PROBE_LIMIT_DEFAULT,
         }
     }
 
@@ -516,6 +522,29 @@ impl UciEngine {
                     self.multipv = n.clamp(1, MULTIPV_MAX);
                 }
             }
+            "syzygypath" => {
+                let path = value.unwrap_or_default();
+                let path = path.trim();
+                if path.is_empty() || path == "<empty>" {
+                    self.tablebase = None;
+                } else {
+                    let tb = crate::syzygy::Tablebase::open(path);
+                    let _ = writeln!(
+                        stdout,
+                        "info string Syzygy: {} WDL and {} DTZ tables, up to {} pieces",
+                        tb.wdl_count(),
+                        tb.dtz_count(),
+                        tb.max_pieces()
+                    );
+                    let _ = stdout.flush();
+                    self.tablebase = (tb.wdl_count() > 0).then(|| Arc::new(tb));
+                }
+            }
+            "syzygyprobelimit" => {
+                if let Some(Ok(n)) = value.map(|v| v.trim().parse::<u32>()) {
+                    self.syzygy_probe_limit = n.min(crate::syzygy::PROBE_LIMIT_DEFAULT);
+                }
+            }
             // The GUI tells us it may send `go ponder`; nothing to set up.
             "ponder" => {}
             "uci_showwdl" => {
@@ -710,6 +739,15 @@ impl UciEngine {
             } else if self.debug {
                 eprintln!("Ignoring searchmoves: none are legal");
             }
+        }
+
+        if let Some(tablebase) = &self.tablebase
+            && self.syzygy_probe_limit > 0
+        {
+            limits = limits.with_syzygy(crate::syzygy::SyzygyConfig {
+                tablebase: Arc::clone(tablebase),
+                probe_limit: self.syzygy_probe_limit,
+            });
         }
 
         let engine = self.engine.take().unwrap_or_default();

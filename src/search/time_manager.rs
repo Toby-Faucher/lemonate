@@ -216,6 +216,8 @@ pub struct SearchLimits {
     pub multipv: usize,
     /// Set for `go ponder`: time limits wait for `ponderhit` (optional).
     pub ponder: Option<Arc<Ponder>>,
+    /// Syzygy tablebases to probe (UCI `SyzygyPath`, `SyzygyProbeLimit`; optional).
+    pub syzygy: Option<crate::syzygy::SyzygyConfig>,
 }
 
 impl SearchLimits {
@@ -234,6 +236,7 @@ impl SearchLimits {
             info_sink: None,
             multipv: 1,
             ponder: None,
+            syzygy: None,
         }
     }
 
@@ -252,6 +255,7 @@ impl SearchLimits {
             info_sink: None,
             multipv: 1,
             ponder: None,
+            syzygy: None,
         }
     }
 
@@ -270,6 +274,7 @@ impl SearchLimits {
             info_sink: None,
             multipv: 1,
             ponder: None,
+            syzygy: None,
         }
     }
 
@@ -292,6 +297,7 @@ impl SearchLimits {
             info_sink: None,
             multipv: 1,
             ponder: None,
+            syzygy: None,
         }
     }
 
@@ -321,6 +327,12 @@ impl SearchLimits {
     /// Restrict the root search to the given moves.
     pub fn with_root_moves(mut self, moves: Vec<Move>) -> Self {
         self.root_moves = Some(moves);
+        self
+    }
+
+    /// Probe these Syzygy tablebases: WDL in the search, DTZ to filter the root moves.
+    pub fn with_syzygy(mut self, syzygy: crate::syzygy::SyzygyConfig) -> Self {
+        self.syzygy = Some(syzygy);
         self
     }
 

@@ -23,6 +23,8 @@ go movetime 1000
 | `Ponder` | check | false | Tells the engine the GUI may send `go ponder`; pondering works either way |
 | `UCI_ShowWDL` | check | false | Print `wdl W D L` (per mille: win, draw, loss for the side to move) after the score on every `info` line; see [WDL](#wdl) |
 | `UCI_Chess960` | check | false | Chess960 (Fischer random, DFRC): castling moves are read and written as the king taking its own rook (`e1h1`, not `e1g1`); see [Chess960](#chess960) |
+| `SyzygyPath` | string | empty | Directories of Syzygy tables (`.rtbw` WDL, `.rtbz` DTZ), separated by `:` (`;` on Windows); setting it prints `info string Syzygy: N WDL and M DTZ tables, up to P pieces` |
+| `SyzygyProbeLimit` | spin, 0-7 | 7 | Probe only positions with at most this many pieces; 0 turns probing off |
 
 A build with `--features tune` also exposes the search constants in `src/search/params.rs` as spin
 options, for SPSA tuning (`bench/spsa.py`). Normal builds keep them as constants.
@@ -69,6 +71,15 @@ rook already on its square, stays put.
 `position fen` takes the castling field as X-FEN (`KQkq`: the outermost rook on that side of the
 king) or Shredder-FEN (the rook's file: `HAha`), mixed freely. Perft matches the published
 Chess960 suite (`tests/perft960.rs`); the standard game's perft and `bench` nodes are unchanged.
+
+## Syzygy tablebases
+
+With tables loaded, the search probes WDL at nodes with no castling rights, the 50-move count at 0
+and at most `SyzygyProbeLimit` pieces (after the transposition table, never at the root). A root in
+the tables keeps only the moves with the best DTZ rank (WDL when a DTZ table is missing) and then
+searches those without further probes. A tablebase win scores `cp 99000` less the ply it is found
+at; `info` lines add `tbhits` once a probe succeeded. The prober is in `src/syzygy` (std only; a
+port of Fathom, see [License](../readme.md#license)).
 
 ## `go`
 
