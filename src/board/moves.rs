@@ -19,6 +19,13 @@ pub enum MoveType {
     Promotion(PieceType), // Queen, Rook, Bishop, Knight
 }
 
+/// The files `a` to `b` inclusive, either way round, as a bit set (bit 0 is the `a` file).
+#[inline]
+fn file_span(a: u8, b: u8) -> u8 {
+    let (low, high) = (a.min(b), a.max(b));
+    (((1u16 << (high + 1)) - 1) as u8) & !(((1u16 << low) - 1) as u8)
+}
+
 /// Per-position facts for the legality filter, see [`Board::legality_context`].
 #[derive(Clone, Copy)]
 struct LegalityContext {
@@ -997,12 +1004,12 @@ impl Board {
         self.generate_castling_moves(from, moves);
     }
 
+    /// Castling for the king on `from`, king side first. The king lands on the g or c file and
+    /// the rook on f or d whatever their start files (Chess960): every square the two cross
+    /// must be empty but for the castling king and rook themselves, and none the king crosses
+    /// (or starts on, or lands on) may be attacked once the rook has left.
     fn generate_castling_moves(&self, from: Square, moves: &mut Vec<Move>) {
         let color = self.side_to_move;
-        let piece = Piece {
-            piece_type: PieceType::King,
-            color,
-        };
 
         // Fast path: no rights at all (common case). Checked before the
         // attack tests below so nodes that cannot castle pay nothing.
@@ -1010,149 +1017,94 @@ impl Board {
             return;
         }
 
-        // The king must be on its home square and the corresponding rook
-        // must be on its home square; otherwise the rights are stale
-        // (reachable only from an inconsistent FEN).
-        let (king_home, ks_rook_sq, qs_rook_sq) = match color {
-            Color::White => (
-                Square::from_coords(4, 0),
-                Square::from_coords(7, 0),
-                Square::from_coords(0, 0),
-            ),
-            Color::Black => (
-                Square::from_coords(4, 7),
-                Square::from_coords(7, 7),
-                Square::from_coords(0, 7),
-            ),
+        // The king must be on its back rank. A right is only held while the king has not moved
+        // and the rook is still on its file, so this is the king's start square.
+        let rank = match color {
+            Color::White => 0,
+            Color::Black => 7,
         };
-        if from != king_home {
+        if from.rank() != rank {
             return;
         }
-        let rook_home = |sq: Square| {
-            self.piece_at(sq)
-                == Some(Piece {
-                    piece_type: PieceType::Rook,
-                    color,
-                })
-        };
-        // Cheap structural preconditions for either side (right held, rook
-        // home, transit squares empty, ignoring attacks). When neither side
-        // is structurally clear -- the usual case, pieces still stand
-        // between king and rook -- skip every attack test.
-        let home_rank = king_home.rank();
-        let empty = |file: u8| !self.all_pieces.is_set(Square::from_coords(file, home_rank));
-        let (ks_right, qs_right) = match color {
-            Color::White => (
+        let king_file = from.file();
+        let rights = match color {
+            Color::White => [
                 self.castling_rights.white_kingside(),
                 self.castling_rights.white_queenside(),
-            ),
-            Color::Black => (
+            ],
+            Color::Black => [
                 self.castling_rights.black_kingside(),
                 self.castling_rights.black_queenside(),
-            ),
+            ],
         };
-        let ks_clear = ks_right && rook_home(ks_rook_sq) && empty(5) && empty(6);
-        let qs_clear = qs_right && rook_home(qs_rook_sq) && empty(3) && empty(2) && empty(1);
-        if !ks_clear && !qs_clear {
+        let own_rook = Piece {
+            piece_type: PieceType::Rook,
+            color,
+        };
+        let rank_occupancy = (self.all_pieces.0 >> (8 * rank)) as u8;
+
+        // Cheap structural preconditions for either side (right held, rook on its file,
+        // squares between empty, ignoring attacks). When neither side is structurally clear --
+        // the usual case, pieces still stand between king and rook -- skip every attack test.
+        let mut clear = [None; 2];
+        for (side, (right, king_to, rook_to)) in [(rights[0], 6, 5), (rights[1], 2, 3)]
+            .into_iter()
+            .enumerate()
+        {
+            let rook_file = self.castle_rook_files[color as usize][side];
+            if !right
+                || rook_file >= 8
+                || self.piece_at(Square::from_coords(rook_file, rank)) != Some(own_rook)
+            {
+                continue;
+            }
+            let crossed = file_span(king_file, king_to) | file_span(rook_file, rook_to);
+            let others = crossed & !(1 << king_file) & !(1 << rook_file);
+            if rank_occupancy & others == 0 {
+                clear[side] = Some((rook_file, king_to));
+            }
+        }
+        if clear == [None; 2] {
             return;
         }
         // Can't castle out of check.
-        if self.is_square_attacked(from, color.opposite()) {
+        let enemy = color.opposite();
+        if self.is_square_attacked(from, enemy) {
             return;
         }
 
-        match color {
-            Color::White => {
-                // White kingside castling
-                if self.castling_rights.white_kingside() && rook_home(ks_rook_sq) {
-                    let f1 = Square::from_coords(5, 0);
-                    let g1 = Square::from_coords(6, 0);
-
-                    // Check squares are empty
-                    if !self.all_pieces.is_set(f1) && !self.all_pieces.is_set(g1) {
-                        // Check king doesn't pass through or land in check
-                        if !self.is_square_attacked(f1, Color::Black)
-                            && !self.is_square_attacked(g1, Color::Black)
-                        {
-                            moves.push(Move {
-                                from,
-                                to: g1,
-                                move_type: MoveType::Castle,
-                                piece,
-                                captured: None,
-                            });
-                        }
-                    }
+        let piece = Piece {
+            piece_type: PieceType::King,
+            color,
+        };
+        for (rook_file, king_to) in clear.into_iter().flatten() {
+            // Without the castling pair the rook's own square no longer shields the king.
+            let mut occupancy = self.all_pieces;
+            occupancy.clear(from);
+            occupancy.clear(Square::from_coords(rook_file, rank));
+            let mut path = file_span(king_file, king_to);
+            let attacked = loop {
+                if path == 0 {
+                    break false;
                 }
-
-                // White queenside castling
-                if self.castling_rights.white_queenside() && rook_home(qs_rook_sq) {
-                    let d1 = Square::from_coords(3, 0);
-                    let c1 = Square::from_coords(2, 0);
-                    let b1 = Square::from_coords(1, 0);
-
-                    // Check squares are empty
-                    if !self.all_pieces.is_set(d1)
-                        && !self.all_pieces.is_set(c1)
-                        && !self.all_pieces.is_set(b1)
-                    {
-                        // Check king doesn't pass through or land in check
-                        if !self.is_square_attacked(d1, Color::Black)
-                            && !self.is_square_attacked(c1, Color::Black)
-                        {
-                            moves.push(Move {
-                                from,
-                                to: c1,
-                                move_type: MoveType::Castle,
-                                piece,
-                                captured: None,
-                            });
-                        }
-                    }
+                let file = path.trailing_zeros() as u8;
+                path &= path - 1;
+                if self.is_square_attacked_with_occupancy(
+                    Square::from_coords(file, rank),
+                    enemy,
+                    occupancy,
+                ) {
+                    break true;
                 }
-            }
-            Color::Black => {
-                // Black kingside castling
-                if self.castling_rights.black_kingside() && rook_home(ks_rook_sq) {
-                    let f8 = Square::from_coords(5, 7);
-                    let g8 = Square::from_coords(6, 7);
-
-                    if !self.all_pieces.is_set(f8)
-                        && !self.all_pieces.is_set(g8)
-                        && !self.is_square_attacked(f8, Color::White)
-                        && !self.is_square_attacked(g8, Color::White)
-                    {
-                        moves.push(Move {
-                            from,
-                            to: g8,
-                            move_type: MoveType::Castle,
-                            piece,
-                            captured: None,
-                        });
-                    }
-                }
-
-                // Black queenside castling
-                if self.castling_rights.black_queenside() && rook_home(qs_rook_sq) {
-                    let d8 = Square::from_coords(3, 7);
-                    let c8 = Square::from_coords(2, 7);
-                    let b8 = Square::from_coords(1, 7);
-
-                    if !self.all_pieces.is_set(d8)
-                        && !self.all_pieces.is_set(c8)
-                        && !self.all_pieces.is_set(b8)
-                        && !self.is_square_attacked(d8, Color::White)
-                        && !self.is_square_attacked(c8, Color::White)
-                    {
-                        moves.push(Move {
-                            from,
-                            to: c8,
-                            move_type: MoveType::Castle,
-                            piece,
-                            captured: None,
-                        });
-                    }
-                }
+            };
+            if !attacked {
+                moves.push(Move {
+                    from,
+                    to: Square::from_coords(king_to, rank),
+                    move_type: MoveType::Castle,
+                    piece,
+                    captured: None,
+                });
             }
         }
     }
@@ -1379,27 +1331,21 @@ impl Board {
         let king_square = enemy_king.into_iter().next().unwrap();
 
         // Squares vacated / occupied by castling's rook, if any.
-        let castle_rook = if mv.move_type == MoveType::Castle {
-            Some(match (mover, mv.to.file()) {
-                (Color::White, 6) => (Square::from_coords(7, 0), Square::from_coords(5, 0)),
-                (Color::White, 2) => (Square::from_coords(0, 0), Square::from_coords(3, 0)),
-                (Color::Black, 6) => (Square::from_coords(7, 7), Square::from_coords(5, 7)),
-                (Color::Black, 2) => (Square::from_coords(0, 7), Square::from_coords(3, 7)),
-                _ => return false,
-            })
-        } else {
-            None
-        };
+        let castle_rook =
+            (mv.move_type == MoveType::Castle).then(|| self.castle_rook_squares(mover, mv.to));
 
-        // Occupancy after the move.
+        // Occupancy after the move. The castling pair both leave before either lands (in
+        // Chess960 the king may land where the rook was).
         let mut occ = self.all_pieces;
         occ.clear(mv.from);
+        if let Some((rook_from, _)) = castle_rook {
+            occ.clear(rook_from);
+        }
         if let Some(capture_square) = capture_square_of(mv) {
             occ.clear(capture_square);
         }
         occ.set(mv.to);
-        if let Some((rook_from, rook_to)) = castle_rook {
-            occ.clear(rook_from);
+        if let Some((_, rook_to)) = castle_rook {
             occ.set(rook_to);
         }
 
@@ -1480,6 +1426,19 @@ impl Board {
         let color = mv.piece.color;
         let piece_type = mv.piece.piece_type;
 
+        if mv.move_type == MoveType::Castle {
+            let (rook_from, rook_to) = self.castle_rook_squares(color, mv.to);
+            let rook = Piece {
+                piece_type: PieceType::Rook,
+                color,
+            };
+            self.remove_piece_no_hash(mv.from, mv.piece);
+            self.remove_piece_no_hash(rook_from, rook);
+            self.place_piece_no_hash(mv.to, mv.piece);
+            self.place_piece_no_hash(rook_to, rook);
+            return;
+        }
+
         // Remove piece from origin square
         self.piece_bitboards[color as usize][piece_type as usize].clear(mv.from);
         self.color_bitboard[color as usize].clear(mv.from);
@@ -1518,43 +1477,6 @@ impl Board {
             piece_type: final_piece_type,
             color,
         });
-
-        // Handle castling - move the rook
-        if mv.move_type == MoveType::Castle {
-            let (rook_from, rook_to) = match (color, mv.to.file()) {
-                (Color::White, 6) => {
-                    // White kingside
-                    (Square::from_coords(7, 0), Square::from_coords(5, 0))
-                }
-                (Color::White, 2) => {
-                    // White queenside
-                    (Square::from_coords(0, 0), Square::from_coords(3, 0))
-                }
-                (Color::Black, 6) => {
-                    // Black kingside
-                    (Square::from_coords(7, 7), Square::from_coords(5, 7))
-                }
-                (Color::Black, 2) => {
-                    // Black queenside
-                    (Square::from_coords(0, 7), Square::from_coords(3, 7))
-                }
-                _ => panic!("Invalid castling move"),
-            };
-
-            // Move rook
-            self.piece_bitboards[color as usize][PieceType::Rook as usize].clear(rook_from);
-            self.color_bitboard[color as usize].clear(rook_from);
-            self.all_pieces.clear(rook_from);
-            self.mailbox[rook_from.index()] = None;
-
-            self.piece_bitboards[color as usize][PieceType::Rook as usize].set(rook_to);
-            self.color_bitboard[color as usize].set(rook_to);
-            self.all_pieces.set(rook_to);
-            self.mailbox[rook_to.index()] = Some(Piece {
-                piece_type: PieceType::Rook,
-                color,
-            });
-        }
     }
 }
 

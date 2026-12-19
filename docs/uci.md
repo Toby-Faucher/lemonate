@@ -22,6 +22,7 @@ go movetime 1000
 | `MultiPV` | spin, 1-256 | 1 | Root moves to report per iteration, one `info ... multipv k` line each; 1 searches exactly as before |
 | `Ponder` | check | false | Tells the engine the GUI may send `go ponder`; pondering works either way |
 | `UCI_ShowWDL` | check | false | Print `wdl W D L` (per mille: win, draw, loss for the side to move) after the score on every `info` line; see [WDL](#wdl) |
+| `UCI_Chess960` | check | false | Chess960 (Fischer random, DFRC): castling moves are read and written as the king taking its own rook (`e1h1`, not `e1g1`); see [Chess960](#chess960) |
 
 A build with `--features tune` also exposes the search constants in `src/search/params.rs` as spin
 options, for SPSA tuning (`bench/spsa.py`). Normal builds keep them as constants.
@@ -54,6 +55,20 @@ With `UCI_ShowWDL` on, each `info` line that has a score also has `wdl W D L` ri
 the board at the root, fitted on Lemonate's own games; the model, how it was fitted and what it does
 not cover are in [`research/wdl/README.md`](../research/wdl/README.md). The search is unchanged: the
 option only changes what is printed, and `bench` nodes stay the same.
+
+## Chess960
+
+The engine castles with the king and rook on any start files, whatever the option says; the option
+only picks the notation. With `UCI_Chess960` off, castling is the king's two-square step (`e1g1`,
+`e1c1`), as for the standard game. With it on, castling is the king moving onto its own rook
+(`e1h1`), in moves read from `position ... moves`, `searchmoves` and `bestmove`, `ponder` and `pv`
+output. The king ends on the g file (rook on f) for the rook on its king side, or on the c file
+(rook on d) for the one on its queen side, as in the rules; a king that is already there, or a
+rook already on its square, stays put.
+
+`position fen` takes the castling field as X-FEN (`KQkq`: the outermost rook on that side of the
+king) or Shredder-FEN (the rook's file: `HAha`), mixed freely. Perft matches the published
+Chess960 suite (`tests/perft960.rs`); the standard game's perft and `bench` nodes are unchanged.
 
 ## `go`
 

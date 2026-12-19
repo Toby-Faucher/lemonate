@@ -19,7 +19,7 @@ use super::protocol::{
     GoParams, HASH_DEFAULT_MB, MULTIPV_MAX, OVERHEAD_DEFAULT_MS, StreamedInfo, UciCommand,
     clamp_hash_mb, clamp_overhead_ms, format_bestmove, format_bound_info, format_currmove,
     format_final_info, format_info, format_uci_id, parse_command, parse_uci_move, resolve_uci_move,
-    set_wdl_material,
+    set_castle_notation, set_wdl_material,
 };
 use super::wdl;
 
@@ -160,6 +160,8 @@ pub struct UciEngine {
     multipv: usize,
     /// `UCI_ShowWDL` option: print `wdl W D L` after each score.
     show_wdl: bool,
+    /// `UCI_Chess960` option: castling moves are written as the king taking its own rook.
+    chess960: bool,
 }
 
 impl UciEngine {
@@ -182,6 +184,7 @@ impl UciEngine {
             move_overhead_ms: OVERHEAD_DEFAULT_MS,
             multipv: 1,
             show_wdl: false,
+            chess960: false,
         }
     }
 
@@ -520,6 +523,13 @@ impl UciEngine {
                     self.show_wdl = v.trim().eq_ignore_ascii_case("true");
                 }
             }
+            "uci_chess960" => {
+                if let Some(v) = value {
+                    self.abort_search();
+                    self.chess960 = v.trim().eq_ignore_ascii_case("true");
+                    set_castle_notation(self.chess960, &self.board);
+                }
+            }
             "threads" => {
                 if let Some(v) = value
                     && let Ok(n) = v.parse::<usize>()
@@ -550,6 +560,7 @@ impl UciEngine {
         }
         self.board = Board::starting_position();
         self.board.enable_history();
+        set_castle_notation(self.chess960, &self.board);
     }
 
     /// Handle "position" command.
@@ -562,9 +573,18 @@ impl UciEngine {
         // Changing the position while searching is meaningless; stop first.
         self.abort_search();
 
+        // The moves are read in the notation the option names, which castling needs to know
+        // before the position is built; the rooks stand where the new position puts them.
+        let start = fen
+            .and_then(|f| Board::from_fen(f).ok())
+            .unwrap_or_else(Board::starting_position);
+        set_castle_notation(self.chess960, &start);
         match build_position(fen, moves) {
             Ok(board) => self.board = board,
-            Err(message) => self.report_error(stdout, &message),
+            Err(message) => {
+                set_castle_notation(self.chess960, &self.board);
+                self.report_error(stdout, &message)
+            }
         }
     }
 

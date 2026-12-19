@@ -16,6 +16,9 @@ mod fen;
 mod moves;
 pub use moves::{Move, MoveType};
 
+/// The file stored in [`Board::castle_rook_files`] where no rook can castle.
+pub const NO_ROOK: u8 = 8;
+
 #[repr(align(64))]
 #[derive(Clone, Debug)]
 pub struct Board {
@@ -25,6 +28,11 @@ pub struct Board {
 
     side_to_move: Color,
     castling_rights: CastlingRights,
+    /// The files of the rooks that can castle, `[colour][0 = king side, 1 = queen side]`, on the
+    /// colour's back rank; [`NO_ROOK`] where the position has none. Fixed by the position
+    /// (FEN) the game started from: moves clear the rights, never these. `h` and `a` in the
+    /// standard game, any file in Chess960.
+    castle_rook_files: [[u8; 2]; 2],
     en_passant_square: Option<Square>,
     halfmove_clock: u16,
     fullmove_number: u16,
@@ -50,6 +58,7 @@ impl Board {
             all_pieces: Bitboard::EMPTY,
             side_to_move: Color::White,
             castling_rights: CastlingRights::all(),
+            castle_rook_files: [[7, 0]; 2],
             en_passant_square: None,
             halfmove_clock: 0,
             fullmove_number: 1,
@@ -121,6 +130,27 @@ impl Board {
 
     pub fn castling_rights(&self) -> CastlingRights {
         self.castling_rights
+    }
+
+    /// The file of the rook that castles on the king side (`kingside`) or queen side of
+    /// `color`, or `None` when the position has none. `h` and `a` in the standard game.
+    pub fn castle_rook_file(&self, color: Color, kingside: bool) -> Option<u8> {
+        let file = self.castle_rook_files[color as usize][usize::from(!kingside)];
+        (file != NO_ROOK).then_some(file)
+    }
+
+    /// The rook's squares for the castling move `king_to` of `color`: where it starts and where
+    /// it lands (next to the king, on the d or f file).
+    #[inline]
+    pub(crate) fn castle_rook_squares(&self, color: Color, king_to: Square) -> (Square, Square) {
+        let rank = king_to.rank();
+        let (side, rook_to) = if king_to.file() == 6 { (0, 5) } else { (1, 3) };
+        let from = self.castle_rook_files[color as usize][side];
+        debug_assert!(from < 8, "castling without a rook");
+        (
+            Square::from_coords(from, rank),
+            Square::from_coords(rook_to, rank),
+        )
     }
 
     /// Plies since the last capture or pawn move (50-move rule counter).

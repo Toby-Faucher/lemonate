@@ -3,13 +3,13 @@
 //! Handles parsing UCI commands from stdin and formatting responses.
 
 use super::wdl;
-use crate::board::{Board, Move, MoveType};
+use crate::board::{Board, Move, MoveType, NO_ROOK};
 use crate::search::{PvLine, ScoreBound, SearchResult, is_mate_score, mate_in};
 
 /// Advertised `MultiPV` option range.
 pub const MULTIPV_MAX: usize = 256;
-use crate::types::{PieceType, Square};
-use std::sync::atomic::{AtomicU32, Ordering};
+use crate::types::{Color, PieceType, Square};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Advertised `Hash` option range, in MB.
 pub const HASH_MIN_MB: usize = 1;
@@ -306,6 +306,7 @@ pub fn format_uci_id() -> String {
     ));
     output.push_str("option name Ponder type check default false\n");
     output.push_str("option name UCI_ShowWDL type check default false\n");
+    output.push_str("option name UCI_Chess960 type check default false\n");
     #[cfg(feature = "tune")]
     output.push_str(&crate::search::params::uci_options());
     output.push('\n');
@@ -537,11 +538,64 @@ fn wdl_material() -> Option<u32> {
     (material != WDL_OFF).then_some(material)
 }
 
+/// How castling moves are written, set by the UCI layer from `UCI_Chess960` and the position:
+/// bit 32 is the option, the low four bytes the castling rook files `[white king side, white
+/// queen side, black king side, black queen side]`. Zero (the default) is the standard
+/// notation, the king's two-square step.
+static CASTLE_NOTATION: AtomicU64 = AtomicU64::new(0);
+const NOTATION_960: u64 = 1 << 32;
+
+/// Write castling as Chess960 does (the king takes its own rook: `e1h1`) when `chess960`, and
+/// as the king's two-square step (`e1g1`) otherwise; `board` is the position the game started
+/// from, which says where the rooks stand. Read by [`move_to_uci`], [`parse_uci_move`] and
+/// [`resolve_uci_move`], so it is process-wide: the engine has one game at a time.
+pub fn set_castle_notation(chess960: bool, board: &Board) {
+    let mut bits = if chess960 { NOTATION_960 } else { 0 };
+    for (i, (color, kingside)) in [
+        (Color::White, true),
+        (Color::White, false),
+        (Color::Black, true),
+        (Color::Black, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = board.castle_rook_file(color, kingside).unwrap_or(NO_ROOK);
+        bits |= u64::from(file) << (8 * i);
+    }
+    CASTLE_NOTATION.store(bits, Ordering::Relaxed);
+}
+
+/// Whether castling is written in the Chess960 form.
+pub fn chess960_notation() -> bool {
+    CASTLE_NOTATION.load(Ordering::Relaxed) & NOTATION_960 != 0
+}
+
+/// The square a move is written as going to. Castling is the king's landing square, or in
+/// Chess960 notation (`notation` has [`NOTATION_960`]) the square of the rook it castles with.
+fn written_to(mv: &Move, notation: u64) -> Square {
+    if mv.move_type != MoveType::Castle || notation & NOTATION_960 == 0 {
+        return mv.to;
+    }
+    let slot = 2 * usize::from(mv.piece.color == Color::Black) + usize::from(mv.to.file() != 6);
+    let file = (notation >> (8 * slot)) as u8;
+    if file < 8 {
+        Square::from_coords(file, mv.to.rank())
+    } else {
+        mv.to
+    }
+}
+
 /// Convert a Move to UCI notation (e.g., "e2e4", "e7e8q").
 ///
 /// One allocation: the squares are pushed as chars instead of formatting
 /// two temporary strings and then a third for the result.
 pub fn move_to_uci(mv: &Move) -> String {
+    move_to_uci_in(mv, CASTLE_NOTATION.load(Ordering::Relaxed))
+}
+
+/// [`move_to_uci`] with the castle notation given instead of the process-wide one.
+fn move_to_uci_in(mv: &Move, notation: u64) -> String {
     fn push_square(out: &mut String, square: Square) {
         out.push((b'a' + square.file()) as char);
         out.push((b'1' + square.rank()) as char);
@@ -549,7 +603,7 @@ pub fn move_to_uci(mv: &Move) -> String {
     let is_promo = matches!(mv.move_type, MoveType::Promotion(_));
     let mut out = String::with_capacity(if is_promo { 5 } else { 4 });
     push_square(&mut out, mv.from);
-    push_square(&mut out, mv.to);
+    push_square(&mut out, written_to(mv, notation));
     if let MoveType::Promotion(piece_type) = mv.move_type {
         out.push(match piece_type {
             PieceType::Queen => 'q',
@@ -611,13 +665,14 @@ fn parse_uci_squares(s: &str) -> Option<(Square, Square, Option<PieceType>)> {
 /// Returns None if the move string is invalid or not legal.
 pub fn parse_uci_move(s: &str, legal_moves: &[Move]) -> Option<Move> {
     let (from, to, promotion) = parse_uci_squares(s)?;
+    let notation = CASTLE_NOTATION.load(Ordering::Relaxed);
 
     // Find matching legal move.
     legal_moves
         .iter()
         .find(|m| {
             m.from == from
-                && m.to == to
+                && written_to(m, notation) == to
                 && match (&m.move_type, promotion) {
                     (MoveType::Promotion(p1), Some(p2)) => p1 == &p2,
                     (MoveType::Promotion(_), None) => false,
@@ -640,17 +695,37 @@ pub fn parse_uci_move(s: &str, legal_moves: &[Move]) -> Option<Move> {
 /// or the move is not legal. A promotion suffix on a non-promotion move
 /// (or its absence on a promotion move) never resolves, as before.
 pub fn resolve_uci_move(board: &mut Board, s: &str, scratch: &mut Vec<Move>) -> Option<Move> {
-    let (from, to, promotion) = parse_uci_squares(s)?;
+    resolve_uci_move_in(board, s, scratch, chess960_notation())
+}
+
+/// [`resolve_uci_move`] with the notation given: in Chess960 notation (`chess960`) castling is
+/// the king moving onto its own rook, in the standard one the king's two-square step.
+fn resolve_uci_move_in(
+    board: &mut Board,
+    s: &str,
+    scratch: &mut Vec<Move>,
+    chess960: bool,
+) -> Option<Move> {
+    let (from, mut to, promotion) = parse_uci_squares(s)?;
     let piece = board.piece_at(from)?;
 
-    // UCI castling is the king's two-square move; the generated castle move
-    // carries no captured piece. A promotion suffix takes precedence, so
-    // e.g. "e1g1q" does not resolve, matching parse_uci_move.
+    // UCI castling is the king's two-square move, or in Chess960 notation the king taking its
+    // own rook, which names the king's landing square for the generated castle move (that
+    // carries no captured piece). A promotion suffix takes precedence, so e.g. "e1g1q" does
+    // not resolve, matching parse_uci_move.
     let castle = promotion.is_none()
         && piece.piece_type == PieceType::King
-        && from.file() == 4
         && from.rank() == to.rank()
-        && (to.file() == 6 || to.file() == 2);
+        && if chess960 {
+            board
+                .piece_at(to)
+                .is_some_and(|p| p.piece_type == PieceType::Rook && p.color == piece.color)
+        } else {
+            from.file() == 4 && (to.file() == 6 || to.file() == 2)
+        };
+    if castle && chess960 {
+        to = Square::from_coords(if to.file() > from.file() { 6 } else { 2 }, to.rank());
+    }
     let en_passant = promotion.is_none()
         && !castle
         && piece.piece_type == PieceType::Pawn
@@ -1150,6 +1225,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chess960_notation_writes_castling_as_the_king_taking_its_rook() {
+        // King d1, rooks a1 and g1: castling lands the king on c1 or g1.
+        let board = Board::from_fen("3k4/8/8/8/8/8/8/R2K2R1 w GA - 0 1").unwrap();
+        let castles: Vec<Move> = board
+            .generate_legal_moves()
+            .into_iter()
+            .filter(|m| m.move_type == MoveType::Castle)
+            .collect();
+        assert_eq!(castles.len(), 2);
+        let mut chess960 = NOTATION_960;
+        for (i, (color, kingside)) in [
+            (Color::White, true),
+            (Color::White, false),
+            (Color::Black, true),
+            (Color::Black, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = board.castle_rook_file(color, kingside).unwrap_or(NO_ROOK);
+            chess960 |= u64::from(file) << (8 * i);
+        }
+        let written = |notation| {
+            let mut v: Vec<String> = castles
+                .iter()
+                .map(|m| move_to_uci_in(m, notation))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(written(0), ["d1c1", "d1g1"]);
+        assert_eq!(written(chess960), ["d1a1", "d1g1"]);
+        // The king's ordinary step to c1 is not castling and is written as it is.
+        let step = board
+            .generate_legal_moves()
+            .into_iter()
+            .find(|m| m.move_type == MoveType::Normal && move_to_uci_in(m, 0) == "d1c1")
+            .unwrap();
+        assert_eq!(move_to_uci_in(&step, chess960), "d1c1");
+    }
+
+    #[test]
+    fn chess960_resolution_reads_the_king_taking_its_rook() {
+        let mut board = Board::from_fen("3k4/8/8/8/8/8/8/R2K2R1 w GA - 0 1").unwrap();
+        let mut scratch = Vec::new();
+        let queen_side = resolve_uci_move_in(&mut board, "d1a1", &mut scratch, true).unwrap();
+        assert_eq!(queen_side.move_type, MoveType::Castle);
+        assert_eq!(move_to_uci_in(&queen_side, 0), "d1c1");
+        let king_side = resolve_uci_move_in(&mut board, "d1g1", &mut scratch, true).unwrap();
+        assert_eq!(
+            (king_side.move_type, king_side.to.file()),
+            (MoveType::Castle, 6)
+        );
+        // The king's step to c1 is an ordinary move; the standard two-square form is not castling
+        // here (the king is on d1, not e1).
+        let step = resolve_uci_move_in(&mut board, "d1c1", &mut scratch, true).unwrap();
+        assert_eq!(step.move_type, MoveType::Normal);
+        assert_eq!(
+            resolve_uci_move_in(&mut board, "d1f1", &mut scratch, false),
+            None
+        );
+        // In the standard notation, castling is not the king taking the rook.
+        assert_eq!(
+            resolve_uci_move_in(&mut board, "d1a1", &mut scratch, false),
+            None
+        );
+        assert_eq!(
+            resolve_uci_move_in(&mut board, "d1g1", &mut scratch, false),
+            None
+        );
     }
 
     #[test]
