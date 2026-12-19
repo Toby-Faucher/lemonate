@@ -23,7 +23,7 @@ mod polyglot_hash;
 pub use polyglot_hash::polyglot_hash;
 
 use crate::board::{Board, Move, MoveType};
-use crate::types::{Color, Piece, PieceType, Square};
+use crate::types::{Piece, PieceType, Square};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -241,38 +241,25 @@ fn decode_polyglot_move(raw: u16, board: &Board) -> Option<Move> {
     let piece = board.piece_at(from)?;
     let mut captured = board.piece_at(to);
 
-    // Handle special case: Polyglot encodes castling as king captures rook
-    // We need to detect this and convert to standard castling notation
-    if piece.piece_type == PieceType::King {
-        // Check if this looks like castling (king moving to rook square)
-        let is_castling = match (board.side_to_move(), from_file, to_file) {
-            // White castling: e1 to a1 (queenside) or e1 to h1 (kingside)
-            (Color::White, 4, 0) if from_rank == 0 => true, // Queenside
-            (Color::White, 4, 7) if from_rank == 0 => true, // Kingside
-            // Black castling: e8 to a8 (queenside) or e8 to h8 (kingside)
-            (Color::Black, 4, 0) if from_rank == 7 => true, // Queenside
-            (Color::Black, 4, 7) if from_rank == 7 => true, // Kingside
-            _ => false,
-        };
-
-        if is_castling {
-            // Convert to standard castling notation (king moves 2 squares)
-            let castle_to = if to_file == 0 {
-                // Queenside: king goes to c-file
-                Square::from_coords(2, from_rank)
-            } else {
-                // Kingside: king goes to g-file
-                Square::from_coords(6, from_rank)
-            };
-
-            return Some(Move {
-                from,
-                to: castle_to,
-                move_type: MoveType::Castle,
-                piece,
-                captured: None,
-            });
-        }
+    // Handle special case: Polyglot encodes castling as the king capturing its own rook (e1h1,
+    // e1a1; in Chess960 the king and rook may start anywhere on the back rank). Convert to
+    // the engine's castling move, the king on its g or c file.
+    if piece.piece_type == PieceType::King
+        && from_rank == to_rank
+        && captured
+            == Some(Piece {
+                piece_type: PieceType::Rook,
+                color: piece.color,
+            })
+    {
+        let castle_to = Square::from_coords(if to_file > from_file { 6 } else { 2 }, from_rank);
+        return Some(Move {
+            from,
+            to: castle_to,
+            move_type: MoveType::Castle,
+            piece,
+            captured: None,
+        });
     }
 
     // Determine move type
@@ -357,6 +344,7 @@ fn uniform_random_select(entries: &[BookEntry]) -> Option<BookEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Color;
 
     /// Path to the test opening book. `/bins` is git-ignored, so the file is absent on a
     /// fresh clone; the tests that need it skip instead of failing.

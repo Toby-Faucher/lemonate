@@ -493,8 +493,8 @@ const PACKED_SCORE_MAX: i32 = (1 << (SCORE_BITS - 1)) - 1;
 
 const _: () = assert!(super::INFINITY + super::MAX_DEPTH as i32 <= PACKED_SCORE_MAX);
 
-/// 14-bit move: from | to << 6 | promotion piece << 12 (knight 0 .. queen 3). 0 means none
-/// (no move goes from a1 to a1).
+/// 14-bit move: from | to << 6 | promotion piece << 12 (knight 0 .. queen 3; 1 on a king
+/// move: castling). 0 means none (no move goes from a1 to a1).
 #[inline]
 fn pack_move(mv: Option<Move>) -> u64 {
     let Some(mv) = mv else { return 0 };
@@ -502,6 +502,9 @@ fn pack_move(mv: Option<Move>) -> u64 {
         MoveType::Promotion(PieceType::Bishop) => 1,
         MoveType::Promotion(PieceType::Rook) => 2,
         MoveType::Promotion(PieceType::Queen) => 3,
+        // Only a pawn promotes, so a king move can use the field to tell castling from a step
+        // (the king's landing square alone cannot, in Chess960).
+        MoveType::Castle => 1,
         _ => 0,
     };
     mv.from.index() as u64 | (mv.to.index() as u64) << 6 | promo << 12
@@ -534,7 +537,7 @@ fn unpack_move(bits: u64, board: &Board) -> Option<Move> {
             });
             MoveType::EnPassant
         }
-        PieceType::King if from.file().abs_diff(to.file()) == 2 => MoveType::Castle,
+        PieceType::King if bits >> 12 & 3 == 1 => MoveType::Castle,
         _ if captured.is_some() => MoveType::Capture,
         _ => MoveType::Normal,
     };

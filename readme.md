@@ -27,7 +27,7 @@ rating is measured: [`bench/README.md`](bench/README.md).
   incrementally and vectorised with AVX2 when available. The net is trained by the project's
   own tools on self-play data.
 - **Lazy SMP:** any number of threads sharing one lockless transposition table.
-- **UCI:** `Hash`, `Threads`, `MultiPV`, pondering, `Move Overhead`, `UCI_ShowWDL`, Polyglot opening books,
+- **UCI:** `Hash`, `Threads`, `MultiPV`, pondering, `Move Overhead`, `UCI_ShowWDL`, `UCI_Chess960`, Polyglot opening books,
   `go` with clocks, depth, nodes, mate and `searchmoves`, and a `bench` command.
 - **Move generation:** bitboards with magic sliding attacks; perft-tested, and checked against
   Stockfish on thousands of positions.

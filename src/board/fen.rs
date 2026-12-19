@@ -1,3 +1,4 @@
+use super::NO_ROOK;
 use super::zobrist::{zobrist_en_passant_hash, zobrist_side_to_move_hash};
 use crate::types::piece::PieceType;
 use crate::{Board, CastlingRights, Color, FenError, Piece, Square};
@@ -43,7 +44,7 @@ impl Board {
             _ => return Err(FenError::InvalidActiveColor),
         };
 
-        board.castling_rights = CastlingRights::from_fen(parts[2])?;
+        board.parse_castling_field(parts[2])?;
 
         board.en_passant_square = if parts[3] == "-" {
             None
@@ -65,7 +66,6 @@ impl Board {
         if check {
             board.validate_position()?;
         }
-        board.drop_impossible_castling_rights();
 
         // An en passant square only means something when the pawn that just made the double
         // step is really behind it. Move generation trusts the field, so a bogus square would
@@ -135,58 +135,69 @@ impl Board {
         Ok(())
     }
 
-    /// Castling rights whose king or rook is not on its home square cannot be used. Drop them,
-    /// so the hash matches the same position reached by moves.
-    fn drop_impossible_castling_rights(&mut self) {
-        let has = |board: &Board, sq: Square, piece_type: PieceType, color: Color| {
-            board.piece_at(sq) == Some(Piece { piece_type, color })
-        };
-        // Home squares: e1, h1, a1, e8, h8, a8.
-        let (wk, bk) = (
-            has(
-                self,
-                Square::from_coords(4, 0),
-                PieceType::King,
-                Color::White,
-            ),
-            has(
-                self,
-                Square::from_coords(4, 7),
-                PieceType::King,
-                Color::Black,
-            ),
-        );
-        let rights = [
-            (wk && has(
-                self,
-                Square::from_coords(7, 0),
-                PieceType::Rook,
-                Color::White,
-            )),
-            (wk && has(
-                self,
-                Square::from_coords(0, 0),
-                PieceType::Rook,
-                Color::White,
-            )),
-            (bk && has(
-                self,
-                Square::from_coords(7, 7),
-                PieceType::Rook,
-                Color::Black,
-            )),
-            (bk && has(
-                self,
-                Square::from_coords(0, 7),
-                PieceType::Rook,
-                Color::Black,
-            )),
-        ];
-        let cr = &mut self.castling_rights;
-        cr.white_kingside &= rights[0];
-        cr.white_queenside &= rights[1];
-        cr.black_kingside &= rights[2];
-        cr.black_queenside &= rights[3];
+    /// The castling field of a FEN: `-`, or letters for the rooks that may castle. `K`, `Q`,
+    /// `k` and `q` name the outermost rook on the king or queen side of the king (X-FEN, and
+    /// the standard `KQkq`); a file letter, `A`-`H` for White and `a`-`h` for Black, names the
+    /// rook on that file (Shredder-FEN). A right whose king or rook is not on the back rank is
+    /// dropped, so the hash matches the same position reached by moves.
+    fn parse_castling_field(&mut self, field: &str) -> Result<(), FenError> {
+        self.castling_rights = CastlingRights::none();
+        self.castle_rook_files = [[NO_ROOK; 2]; 2];
+        if field == "-" {
+            return Ok(());
+        }
+        for ch in field.chars() {
+            let color = if ch.is_ascii_uppercase() {
+                Color::White
+            } else if ch.is_ascii_lowercase() {
+                Color::Black
+            } else {
+                return Err(FenError::InvalidCastlingRights);
+            };
+            let letter = ch.to_ascii_lowercase();
+            if !matches!(letter, 'k' | 'q' | 'a'..='h') {
+                return Err(FenError::InvalidCastlingRights);
+            }
+            let rank = if color == Color::White { 0 } else { 7 };
+            let king_file = self
+                .piece_bitboard(color, PieceType::King)
+                .into_iter()
+                .find(|sq| sq.rank() == rank)
+                .map(|sq| sq.file());
+            let rook = Piece {
+                piece_type: PieceType::Rook,
+                color,
+            };
+            let has_rook = |board: &Board, file: u8| {
+                board.piece_at(Square::from_coords(file, rank)) == Some(rook)
+            };
+            let Some(king_file) = king_file else {
+                continue;
+            };
+            let (kingside, rook_file) = match letter {
+                'k' => (true, (king_file + 1..8).rev().find(|&f| has_rook(self, f))),
+                'q' => (false, (0..king_file).find(|&f| has_rook(self, f))),
+                _ => {
+                    let file = letter as u8 - b'a';
+                    if file == king_file {
+                        return Err(FenError::InvalidCastlingRights);
+                    }
+                    (file > king_file, has_rook(self, file).then_some(file))
+                }
+            };
+            let Some(rook_file) = rook_file else {
+                continue;
+            };
+            let side = usize::from(!kingside);
+            self.castle_rook_files[color as usize][side] = rook_file;
+            match (color, kingside) {
+                (Color::White, true) => self.castling_rights.white_kingside = true,
+                (Color::White, false) => self.castling_rights.white_queenside = true,
+                (Color::Black, true) => self.castling_rights.black_kingside = true,
+                (Color::Black, false) => self.castling_rights.black_queenside = true,
+            }
+        }
+        Ok(())
     }
 
     fn parse_piece_placement(&mut self, placement: &str) -> Result<(), FenError> {

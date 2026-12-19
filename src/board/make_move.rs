@@ -21,6 +21,25 @@ pub struct BoardState {
     pub captured_piece: Option<Piece>,
 }
 
+/// The rank of `color`'s pieces at the start.
+#[inline]
+fn back_rank(color: Color) -> u8 {
+    match color {
+        Color::White => 0,
+        Color::Black => 7,
+    }
+}
+
+#[inline]
+fn set_right(rights: &mut CastlingRights, color: Color, kingside: bool, value: bool) {
+    match (color, kingside) {
+        (Color::White, true) => rights.white_kingside = value,
+        (Color::White, false) => rights.white_queenside = value,
+        (Color::Black, true) => rights.black_kingside = value,
+        (Color::Black, false) => rights.black_queenside = value,
+    }
+}
+
 impl Board {
     /// Makes a move on the board, updating all state and Zobrist hash
     /// Returns true if the move was legal and executed, false otherwise
@@ -111,46 +130,49 @@ impl Board {
     fn execute_move(&mut self, mv: Move) {
         let color = mv.piece.color;
 
-        // Remove piece from source and update hash
-        self.remove_piece(mv.from, mv.piece);
-
-        // Handle captures
-        if let Some(captured) = mv.captured {
-            let capture_square = if mv.move_type == MoveType::EnPassant {
-                // En passant captures on a different square
-                let direction = if color == Color::White { -1i8 } else { 1i8 };
-                let capture_rank = (mv.to.rank() as i8 + direction) as u8;
-                Square::from_coords(mv.to.file(), capture_rank)
-            } else {
-                mv.to
-            };
-
-            // Remove captured piece and update hash
-            self.remove_piece(capture_square, captured);
-        }
-
-        // Place piece on destination
-        let final_piece = match mv.move_type {
-            MoveType::Promotion(promo_type) => Piece {
-                piece_type: promo_type,
-                color,
-            },
-            _ => mv.piece,
-        };
-        self.place_piece_no_hash(mv.to, final_piece);
-        self.position_hash ^= zobrist_piece_hash(mv.to, final_piece);
-
-        // Handle castling - move the rook
         if mv.move_type == MoveType::Castle {
-            let (rook_from, rook_to) = self.get_castling_rook_squares(color, mv.to);
+            // Both pieces leave before either lands: in Chess960 the king may land on the
+            // rook's square, or the rook on the king's.
+            let (rook_from, rook_to) = self.castle_rook_squares(color, mv.to);
             let rook = Piece {
                 piece_type: PieceType::Rook,
                 color,
             };
-
+            self.remove_piece(mv.from, mv.piece);
             self.remove_piece(rook_from, rook);
+            self.place_piece_no_hash(mv.to, mv.piece);
+            self.position_hash ^= zobrist_piece_hash(mv.to, mv.piece);
             self.place_piece_no_hash(rook_to, rook);
             self.position_hash ^= zobrist_piece_hash(rook_to, rook);
+        } else {
+            // Remove piece from source and update hash
+            self.remove_piece(mv.from, mv.piece);
+
+            // Handle captures
+            if let Some(captured) = mv.captured {
+                let capture_square = if mv.move_type == MoveType::EnPassant {
+                    // En passant captures on a different square
+                    let direction = if color == Color::White { -1i8 } else { 1i8 };
+                    let capture_rank = (mv.to.rank() as i8 + direction) as u8;
+                    Square::from_coords(mv.to.file(), capture_rank)
+                } else {
+                    mv.to
+                };
+
+                // Remove captured piece and update hash
+                self.remove_piece(capture_square, captured);
+            }
+
+            // Place piece on destination
+            let final_piece = match mv.move_type {
+                MoveType::Promotion(promo_type) => Piece {
+                    piece_type: promo_type,
+                    color,
+                },
+                _ => mv.piece,
+            };
+            self.place_piece_no_hash(mv.to, final_piece);
+            self.position_hash ^= zobrist_piece_hash(mv.to, final_piece);
         }
 
         // Update castling rights and hash
@@ -193,6 +215,19 @@ impl Board {
             self.fullmove_number -= 1;
         }
 
+        if mv.move_type == MoveType::Castle {
+            let (rook_from, rook_to) = self.castle_rook_squares(color, mv.to);
+            let rook = Piece {
+                piece_type: PieceType::Rook,
+                color,
+            };
+            self.remove_piece_no_hash(mv.to, mv.piece);
+            self.remove_piece_no_hash(rook_to, rook);
+            self.place_piece_no_hash(mv.from, mv.piece);
+            self.place_piece_no_hash(rook_from, rook);
+            return;
+        }
+
         // Remove piece from destination
         let final_piece = match mv.move_type {
             MoveType::Promotion(promo_type) => Piece {
@@ -219,18 +254,6 @@ impl Board {
 
         // Place piece back on source square
         self.place_piece_no_hash(mv.from, mv.piece);
-
-        // Handle castling - move rook back
-        if mv.move_type == MoveType::Castle {
-            let (rook_from, rook_to) = self.get_castling_rook_squares(color, mv.to);
-            let rook = Piece {
-                piece_type: PieceType::Rook,
-                color,
-            };
-
-            self.remove_piece_no_hash(rook_to, rook);
-            self.place_piece_no_hash(rook_from, rook);
-        }
     }
 
     /// Remove a piece from a square, updating bitboards and hash
@@ -244,7 +267,7 @@ impl Board {
 
     /// Place a piece without updating hash (used in move reversal)
     #[inline(always)]
-    fn place_piece_no_hash(&mut self, square: Square, piece: Piece) {
+    pub(super) fn place_piece_no_hash(&mut self, square: Square, piece: Piece) {
         let mask = Bitboard(1u64 << square.index());
         self.piece_bitboards[piece.color as usize][piece.piece_type as usize] |= mask;
         self.color_bitboard[piece.color as usize] |= mask;
@@ -254,35 +277,12 @@ impl Board {
 
     /// Remove a piece without updating hash (used in move reversal)
     #[inline(always)]
-    fn remove_piece_no_hash(&mut self, square: Square, piece: Piece) {
+    pub(super) fn remove_piece_no_hash(&mut self, square: Square, piece: Piece) {
         let mask = !(Bitboard(1u64 << square.index()));
         self.piece_bitboards[piece.color as usize][piece.piece_type as usize] &= mask;
         self.color_bitboard[piece.color as usize] &= mask;
         self.all_pieces &= mask;
         self.mailbox[square.index()] = None;
-    }
-
-    /// Get rook squares for castling move
-    fn get_castling_rook_squares(&self, color: Color, king_to: Square) -> (Square, Square) {
-        match (color, king_to.file()) {
-            (Color::White, 6) => {
-                // White kingside
-                (Square::from_coords(7, 0), Square::from_coords(5, 0))
-            }
-            (Color::White, 2) => {
-                // White queenside
-                (Square::from_coords(0, 0), Square::from_coords(3, 0))
-            }
-            (Color::Black, 6) => {
-                // Black kingside
-                (Square::from_coords(7, 7), Square::from_coords(5, 7))
-            }
-            (Color::Black, 2) => {
-                // Black queenside
-                (Square::from_coords(0, 7), Square::from_coords(3, 7))
-            }
-            _ => panic!("Invalid castling move"),
-        }
     }
 
     /// Update castling rights based on the move. Most moves leave the
@@ -305,27 +305,24 @@ impl Board {
             }
         }
 
-        // Rook move from starting square removes that side's castling
-        if mv.piece.piece_type == PieceType::Rook {
-            match (color, mv.from.file(), mv.from.rank()) {
-                (Color::White, 0, 0) => rights.white_queenside = false,
-                (Color::White, 7, 0) => rights.white_kingside = false,
-                (Color::Black, 0, 7) => rights.black_queenside = false,
-                (Color::Black, 7, 7) => rights.black_kingside = false,
-                _ => {}
+        // A castling rook that moves, or is taken on its square, takes its side's right.
+        let files = &self.castle_rook_files;
+        if mv.piece.piece_type == PieceType::Rook && mv.from.rank() == back_rank(color) {
+            if mv.from.file() == files[color as usize][0] {
+                set_right(&mut rights, color, true, false);
+            } else if mv.from.file() == files[color as usize][1] {
+                set_right(&mut rights, color, false, false);
             }
         }
-
-        // Rook captured on starting square removes that side's castling
         if let Some(captured) = mv.captured
             && captured.piece_type == PieceType::Rook
+            && mv.to.rank() == back_rank(captured.color)
         {
-            match (captured.color, mv.to.file(), mv.to.rank()) {
-                (Color::White, 0, 0) => rights.white_queenside = false,
-                (Color::White, 7, 0) => rights.white_kingside = false,
-                (Color::Black, 0, 7) => rights.black_queenside = false,
-                (Color::Black, 7, 7) => rights.black_kingside = false,
-                _ => {}
+            let theirs = captured.color;
+            if mv.to.file() == files[theirs as usize][0] {
+                set_right(&mut rights, theirs, true, false);
+            } else if mv.to.file() == files[theirs as usize][1] {
+                set_right(&mut rights, theirs, false, false);
             }
         }
 

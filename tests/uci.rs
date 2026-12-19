@@ -1109,3 +1109,139 @@ fn show_wdl_reports_a_mate_as_a_sure_win_and_follows_the_option_off() {
     );
     assert!(!out.iter().any(|l| l.contains("wdl")), "{out:?}");
 }
+
+/// King d1 with rooks a1 and g1: both castling moves are legal (king to c1 with the a1 rook to
+/// d1, king to g1 with the g1 rook to f1).
+const CHESS960_FEN: &str = "3k4/8/8/8/8/8/8/R2K2R1 w GA - 0 1";
+
+/// The same with Black's pieces on the eighth rank: its rooks make g1 unsafe for White, and
+/// Black can castle queen side (king to c8, rook a8 to d8).
+const CHESS960_BOTH_FEN: &str = "r3k1r1/8/8/8/8/8/8/R2K2R1 w GAga - 0 1";
+
+#[test]
+fn uci_lists_the_chess960_option_off_by_default() {
+    let out = run_until("uci\n", "uciok", 1);
+    assert!(
+        out.iter()
+            .any(|l| l == "option name UCI_Chess960 type check default false"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn chess960_writes_castling_as_the_king_taking_its_rook() {
+    // Restricting the root to one castling move makes it the best move, written both in the
+    // bestmove and the principal variation as the king taking its own rook.
+    for (castle, normal_step) in [("d1a1", "d1c1"), ("d1g1", "d1e1")] {
+        let out = run(
+            &format!(
+                "setoption name UCI_Chess960 value true\nposition fen {CHESS960_FEN}\n\
+                 go depth 3 searchmoves {castle}\n"
+            ),
+            1,
+        );
+        assert_eq!(bestmove(&out), Some(castle), "{out:?}");
+        assert!(
+            out.iter()
+                .any(|l| l.starts_with("info depth") && l.contains(&format!(" pv {castle}"))),
+            "{out:?}"
+        );
+        // The king's own step to the square it would castle to is an ordinary move there.
+        let out = run(
+            &format!(
+                "setoption name UCI_Chess960 value true\nposition fen {CHESS960_FEN}\n\
+                 go depth 3 searchmoves {normal_step}\n"
+            ),
+            1,
+        );
+        assert_eq!(bestmove(&out), Some(normal_step), "{out:?}");
+    }
+}
+
+#[test]
+fn chess960_reads_castling_in_a_move_list() {
+    // White castles queen side (d1a1: the king lands on c1, the rook on d1), Black steps, and
+    // White moves the rook that castled.
+    let out = run(
+        &format!(
+            "setoption name UCI_Chess960 value true\nposition fen {CHESS960_BOTH_FEN} moves d1a1 e8e7 d1d2\n\
+             go depth 2\n"
+        ),
+        1,
+    );
+    assert!(
+        !out.iter().any(|l| l.starts_with("info string error")),
+        "{out:?}"
+    );
+    assert!(bestmove(&out).is_some_and(|m| m != "0000"), "{out:?}");
+    // Black castles queen side (e8a8: the king lands on c8, the rook on d8, giving check) and
+    // White's king steps off the file.
+    let out = run(
+        &format!(
+            "setoption name UCI_Chess960 value true\nposition fen {} moves e8a8 d1e1\ngo depth 2\n",
+            CHESS960_BOTH_FEN.replacen(" w ", " b ", 1)
+        ),
+        1,
+    );
+    assert!(
+        !out.iter().any(|l| l.starts_with("info string error")),
+        "{out:?}"
+    );
+    assert!(bestmove(&out).is_some_and(|m| m != "0000"), "{out:?}");
+    // King-side castling is not legal there (the g8 rook attacks g1): the move is refused.
+    let out = run(
+        &format!(
+            "setoption name UCI_Chess960 value true\nposition fen {CHESS960_BOTH_FEN} moves d1g1\ngo depth 1\n"
+        ),
+        1,
+    );
+    assert!(
+        out.iter().any(|l| l.starts_with("info string error")),
+        "{out:?}"
+    );
+    // An ordinary king step to a square it could also castle to.
+    let out = run(
+        &format!(
+            "setoption name UCI_Chess960 value true\nposition fen {CHESS960_FEN} moves d1c1 d8d7 c1d1\ngo depth 1\n"
+        ),
+        1,
+    );
+    assert!(
+        !out.iter().any(|l| l.starts_with("info string error")),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn standard_notation_is_unchanged_without_the_option() {
+    let out = run(
+        "position startpos moves e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 e1g1\ngo depth 1\n",
+        1,
+    );
+    assert!(
+        !out.iter().any(|l| l.starts_with("info string error")),
+        "{out:?}"
+    );
+    // A castling move still goes out as the king's two-square step.
+    let out = run(
+        "position fen r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1\ngo depth 2 searchmoves e1g1\n",
+        1,
+    );
+    assert_eq!(bestmove(&out), Some("e1g1"), "{out:?}");
+    // In Chess960 notation the same move is the king taking the rook, and e1g1 is illegal.
+    let out = run(
+        "setoption name UCI_Chess960 value true\nposition startpos moves e2e4 e7e5 g1f3 b8c6 \
+         f1c4 g8f6 e1g1\ngo depth 1\n",
+        1,
+    );
+    assert!(
+        out.iter().any(|l| l.starts_with("info string error")),
+        "{out:?}"
+    );
+    let out = run(
+        "setoption name UCI_Chess960 value true\nposition fen r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1\n\
+         go depth 2 searchmoves e1h1\n",
+        1,
+    );
+    assert_eq!(bestmove(&out), Some("e1h1"), "{out:?}");
+}

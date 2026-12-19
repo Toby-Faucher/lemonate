@@ -24,7 +24,7 @@ pub mod binpack;
 pub mod data;
 pub mod simd;
 
-use crate::board::{Move, MoveType};
+use crate::board::{Move, MoveType, NO_ROOK};
 use crate::{Bitboard, Board, Color, Piece, PieceType, Square};
 use simd::{MAX_ROWS, Row, Simd};
 use std::io::Read;
@@ -1096,6 +1096,9 @@ pub struct NnueStack {
     top: usize,
     /// Refresh cache, `[perspective * 2 * MAX_KING_BUCKETS + KingTransform::slot]`.
     cache: Vec<CacheEntry>,
+    /// The root position's castling rook files, `[colour][king side, queen side]`: fixed along
+    /// a line (Chess960 starts them anywhere).
+    castle_rook_files: [[u8; 2]; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -1110,6 +1113,8 @@ struct Entry {
     /// `mv` changed perspective `p`'s king transform, so `acc.v[p]` cannot be updated from
     /// the entry below.
     king_moved: [bool; 2],
+    /// Where the rook starts and lands when `mv` castles (unused otherwise).
+    castle_rook: (Square, Square),
 }
 
 /// An accumulator of one perspective and king transform, and the pieces it holds.
@@ -1136,6 +1141,7 @@ impl NnueStack {
             fresh: [false; 2],
             kt: [KingTransform::default(); 2],
             king_moved: [false; 2],
+            castle_rook: (Square::from_index(0), Square::from_index(0)),
         };
         // An empty board's accumulator is the bias, whatever the transform.
         let empty = CacheEntry {
@@ -1147,6 +1153,7 @@ impl NnueStack {
             entries: vec![blank; plies + 1],
             top: 0,
             cache: vec![empty; 2 * 2 * MAX_KING_BUCKETS],
+            castle_rook_files: [[7, 0]; 2],
         }
     }
 
@@ -1157,6 +1164,9 @@ impl NnueStack {
         e.acc = self.net.refresh(board);
         e.fresh = [true; 2];
         e.kt = [Color::White, Color::Black].map(|c| self.net.king_transform(board, c));
+        self.castle_rook_files = [Color::White, Color::Black].map(|c| {
+            [true, false].map(|kingside| board.castle_rook_file(c, kingside).unwrap_or(NO_ROOK))
+        });
     }
 
     /// `mv` is about to be made on the current position.
@@ -1169,6 +1179,14 @@ impl NnueStack {
         e.fresh = [false; 2];
         e.kt = kt;
         e.king_moved = [false; 2];
+        if mv.move_type == MoveType::Castle {
+            let (side, rook_to) = if mv.to.file() == 6 { (0, 5) } else { (1, 3) };
+            let rook_from = self.castle_rook_files[mv.piece.color as usize][side];
+            e.castle_rook = (
+                Square::from_coords(rook_from, mv.to.rank()),
+                Square::from_coords(rook_to, mv.to.rank()),
+            );
+        }
         if mv.piece.piece_type == PieceType::King && self.net.arch != InputArch::Plain {
             let c = mv.piece.color;
             let t = self.net.arch.transform(orient(c, mv.to));
@@ -1355,14 +1373,13 @@ fn update(
     let (mut n_add, mut n_sub) = (1, 1);
     match mv.move_type {
         MoveType::Castle => {
-            let rank = mv.to.rank();
-            let (rook_from, rook_to) = if mv.to.file() == 6 { (7, 5) } else { (0, 3) };
+            let (rook_from, rook_to) = e.castle_rook;
             let rook = Piece {
                 piece_type: PieceType::Rook,
                 color: us,
             };
-            adds[1] = (rook, Square::from_coords(rook_to, rank));
-            subs[1] = (rook, Square::from_coords(rook_from, rank));
+            adds[1] = (rook, rook_to);
+            subs[1] = (rook, rook_from);
             n_add = 2;
             n_sub = 2;
         }
@@ -1959,6 +1976,48 @@ mod tests {
             stack.pop();
             assert!(stack.accumulator(&board).v == net.refresh(&board).v);
         }
+    }
+
+    /// Castling with the king and rook anywhere on the back rank (Chess960), where the king may
+    /// land on the rook's square or stay put: the incremental accumulators agree with a refresh,
+    /// in every net shape, through the castling moves and back.
+    #[test]
+    fn incremental_updates_follow_chess960_castling() {
+        let mut castles = 0;
+        for (kb, seed) in [(1u8, 3u64), (4, 4)] {
+            let net = leaked(&random_v3_bytes(kb, seed));
+            for fen in [
+                "1r2k1r1/8/8/8/8/8/8/1R2K1R1 w GBgb - 0 1", // king lands on a rook's square
+                "2kr3r/8/8/8/8/8/8/2KR3R w HDhd - 0 1",     // rook d1 castles king side
+                "rk4r1/8/8/8/8/8/8/RK4R1 w GAga - 0 1",     // king b1 moves one file
+                "r2k2r1/8/8/8/8/8/8/R2K2R1 w GAga - 0 1",   // king d1, rooks a1 and g1
+                "4k3/8/8/8/8/8/8/R3K2R w HA - 0 1",         // the standard game
+            ] {
+                for side in ["w", "b"] {
+                    let fen = fen.replacen(" w ", &format!(" {side} "), 1);
+                    let mut board = Board::from_fen(&fen).unwrap();
+                    let mut stack = NnueStack::with_net(net, 8);
+                    stack.reset(&board);
+                    for mv in board
+                        .generate_legal_moves()
+                        .into_iter()
+                        .filter(|m| m.move_type == MoveType::Castle)
+                    {
+                        stack.push(mv);
+                        let undo = board.do_move(mv);
+                        assert!(
+                            stack.accumulator(&board).v == net.refresh(&board).v,
+                            "{fen} after {mv:?}"
+                        );
+                        board.undo_move(mv, undo);
+                        stack.pop();
+                        assert!(stack.accumulator(&board).v == net.refresh(&board).v);
+                        castles += 1;
+                    }
+                }
+            }
+        }
+        assert!(castles >= 12, "only {castles} castling moves tried");
     }
 
     /// Swapping the colours and flipping the board gives the same evaluation, in a v3 net too.

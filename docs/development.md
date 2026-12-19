@@ -86,6 +86,9 @@ cargo bench --bench perft       # move generation, evaluation and fixed-depth se
 - `tests/perft.rs` pins node counts for standard perft positions. Deeper counts sit behind the
   `slow-tests` feature so the main test run stays fast (CI runs them in their own job):
   `cargo test --release --features slow-tests --test perft`, about 10 s on the benchmark machine.
+- `tests/perft960.rs` checks Chess960 move generation against the published 960-position suite
+  (every 16th position, `tests/data/perft960.tsv`): depth 4 for all and depth 5 for a few by
+  default; depth 5 for all and depth 6 for a few under `slow-tests`.
 - `tests/differential/run.sh` compares perft with Stockfish on thousands of book positions.
 - `tests/sts.rs` plays 150 positions of the Strategic Test Suite at 30 000 nodes each (about
   3 s) and fails if the score drops below a floor set from main; see
