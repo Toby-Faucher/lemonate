@@ -905,6 +905,20 @@ between +1 and +24, probably +5 to +12". Speed (E-cores, `bench.py check` agains
 The tests that compare the engine with the trainer's float net on random weights scale their tolerances with the
 width (the rounding of random weights adds up over `H`).
 
+**Net 14v768sf ships: Stockfish binpack data on the relabel scale (2026-12-18, exp 0332, 0333).** The binpack data had been
+tried three times (netsfa: SF alone; netsfb: 30% share; netsf15: 1.5B positions, SF alone) and lost. Experiment 0332
+found why: relabelling 26,019 binpack positions with `relabel-stockfish` (Stockfish 15.1, 5000 nodes, x0.94) showed the
+binpack scores (cp-scale 0.8389) are about **3x** the relabel scores on the same boards, and nonlinearly (mean |score| 563
+against 185; ratio 0.96 at |score| ~23, 0.47 at ~170, 0.34 at ~720, 0.27 at ~2800), so every earlier mix put two sources
+on scales 3x apart. `research/nnue/sf_remap.py` maps the binpack scores onto the relabel scale (a monotone piecewise-linear
+map through the bin means; mean absolute error against the real relabels 36 cp, 387 cp unmapped). Net 14v768sf is net
+14v768's recipe (v4, width 768, 10 epochs, random init, 11,770 s on 16 threads) on net 13's data plus shards 0000-0015 of
+the 5000-node binpack import remapped: 146,713,467 positions, 23.8% of 615,343,792 (`nets/net14v768sf.json`). External A/B
+against main (net 14v768), 4 seeds x 1000 games per side: **+21.5 ± 12.6** per game, +21.5 ± 10.9 by 2000 opening blocks;
+per seed +26.1, +13.3, +27.0, +19.6, all positive (0333). Same architecture, so the same speed. 48 of the 64 converted shards
+and the other binpack files are unused, and the map was fitted on one shard's sample: a fit on more data, and more data, are
+the next tests. The net is a Produced Work of ODbL data: `nets/NOTICE.md` is the required notice.
+
 ## Visited-position screen (2026-12-17)
 
 `visited-screen` scores nets on positions from real games, labelled with Stockfish, and checks the score against measured Elo. It ranks our nine nets better than the fixed validation file but not clearly enough to gate SPRTs; method, numbers and verdict in [`visited-screen.md`](visited-screen.md).

@@ -1,0 +1,25 @@
+{
+  "status": "accepted",
+  "baseline_commit": "962d289",
+  "candidate_commit": "1a85c41",
+  "reason": "external A/B (four runs of 1000 games each): net 14v768sf (net 14v768's recipe with 146.7M Stockfish binpack positions, 23.8% of the mix, scores mapped onto the relabel scale) is +21.5 +/- 12.6 Elo above main 962d289 (net 14v768) against Stockfish 15.1 at UCI_Elo 2700 (+21.5 +/- 10.9 by opening blocks): positive, all four seeds positive (+26.1, +13.3, +27.0, +19.6), the first net result of the night whose block interval clears zero by about +10; same engine speed (same architecture)",
+  "sprt": {
+    "games": 8000,
+    "elo": 21.5,
+    "elo_err": 12.6,
+    "verdict": "not an SPRT: 4000 games each against one anchor"
+  },
+  "external_ab": {
+    "anchor": 2700,
+    "games_each": 4000,
+    "runs": [
+      {"seed": 20270105, "difference": 26.1, "error95": 24.9},
+      {"seed": 20270106, "difference": 13.3, "error95": 25.5},
+      {"seed": 20270107, "difference": 27.0, "error95": 25.6},
+      {"seed": 20270108, "difference": 19.6, "error95": 24.9}
+    ],
+    "net14v768": {"wins": 1471, "losses": 1261, "draws": 1268, "elo": 18.3, "error95": 8.9},
+    "net14v768sf": {"wins": 1599, "losses": 1143, "draws": 1258, "elo": 39.8, "error95": 8.9},
+    "difference_by_opening_blocks": {"elo": 21.5, "error95": 10.9, "openings": 2000}
+  }
+}
