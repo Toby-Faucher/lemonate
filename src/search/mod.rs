@@ -38,7 +38,7 @@ mod smp;
 mod time_manager;
 mod transposition;
 
-pub use history::{ContinuationHistory, HistoryTable, PawnHistory, PieceTo};
+pub use history::{ContinuationHistory, HistoryTable, PawnHistory, PieceTo, Threats};
 pub use killer_moves::KillerMoveTable;
 pub use move_ordering::{
     MAX_MOVES, MoveOrderer, ScoredMove, ScoredMoves, is_good_capture, order_captures_into, see,
@@ -281,6 +281,9 @@ pub struct SearchEngine {
     pawn_history: PawnHistory,
     /// The pawn-history bucket of the position at each ply of the searched line.
     pawn_bucket: [u16; PV_SIZE + 2],
+    /// The lesser-piece threat map of the position at each ply of the searched line, which
+    /// indexes the history table (set once per node, before its first move is ordered).
+    threats: [Threats; PV_SIZE + 2],
     /// The move made at each ply of the searched line, as continuation-history context
     /// (`None` for a null move).
     played: [Option<PieceTo>; PV_SIZE + 2],
@@ -339,6 +342,7 @@ impl SearchEngine {
             continuation: ContinuationHistory::new(),
             pawn_history: PawnHistory::new(),
             pawn_bucket: [0; PV_SIZE + 2],
+            threats: [Threats::default(); PV_SIZE + 2],
             played: [None; PV_SIZE + 2],
             correction: CorrectionHistory::new(),
             nnue: NnueStack::new(MAX_DEPTH as usize + 2),
@@ -1187,6 +1191,8 @@ impl SearchEngine {
         // copies of the moves and killers, so the loop can use &mut tables.
         let mut orderer: Option<MoveOrderer> = None;
         let mut pending_hash = hash_first;
+        // The history tables are indexed by what the enemy's lesser pieces attack.
+        self.threats[ply as usize] = Threats::of(board);
 
         // Enforce UCI `searchmoves` restriction at the root.
         // Pre-scan (instead of filtering a collected Vec): if nothing legal
@@ -1239,6 +1245,7 @@ impl SearchEngine {
                         hash_move,
                         killer_moves,
                         &self.history,
+                        &self.threats[ply as usize],
                         &rows,
                     ));
                 }
@@ -1884,7 +1891,9 @@ impl SearchEngine {
     /// the pawn history of the position's pawn structure.
     fn quiet_history_score(&self, ply: u8, mv: &Move) -> i32 {
         let key = PieceTo::of(mv);
-        let mut stat = self.history.get(mv.piece.color, mv);
+        let mut stat = self
+            .history
+            .get(mv.piece.color, mv, &self.threats[ply as usize]);
         for prev in self.continuation_context(ply).into_iter().flatten() {
             stat += self.continuation.row(prev)[key.index()] as i32;
         }
@@ -1922,7 +1931,8 @@ impl SearchEngine {
         self.killers.store(ply, *mv);
 
         // Update history heuristic.
-        self.history.update(color, mv, quiets_tried, depth);
+        self.history
+            .update(color, mv, quiets_tried, depth, &self.threats[ply as usize]);
 
         // And the continuation history of the moves one and two plies back.
         for prev in self.continuation_context(ply).into_iter().flatten() {
@@ -3225,9 +3235,9 @@ mod tests {
         let mut bad = SearchEngine::new();
         for _ in 0..40 {
             good.history
-                .update_cutoff(crate::types::Color::White, &mv, 12);
+                .update_cutoff(crate::types::Color::White, &mv, 12, &Threats::default());
             bad.history
-                .update_penalty(crate::types::Color::White, &mv, 12);
+                .update_penalty(crate::types::Color::White, &mv, 12, &Threats::default());
         }
         assert!(reductions(&good).into_iter().all(|(r, t)| r <= t));
         assert!(reductions(&good).into_iter().any(|(r, t)| r < t));

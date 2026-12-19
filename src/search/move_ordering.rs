@@ -17,7 +17,7 @@ use crate::magic::ATTACK_TABLE;
 use crate::types::{Color, PieceType, Square};
 
 use super::fixed_list::FixedList;
-use super::history::{HistoryTable, PieceTo, PieceToScores};
+use super::history::{HistoryTable, PieceTo, PieceToScores, Threats};
 use super::killer_moves::KILLERS_PER_PLY;
 
 /// Maximum moves in any legal position (fixed buffer size).
@@ -112,6 +112,7 @@ impl MoveOrderer {
     /// * `hash_move` - Best move from transposition table (if any)
     /// * `killers` - Killer moves for this ply (copied out, no borrow kept)
     /// * `history` - History table reference (only borrowed during scoring)
+    /// * `threats` - The threat map against the side to move (indexes the history table)
     /// * `continuations` - Continuation history rows for the moves one and two plies back,
     ///   added to a quiet move's history score
     pub fn new(
@@ -120,6 +121,7 @@ impl MoveOrderer {
         hash_move: Option<Move>,
         killers: [Option<Move>; KILLERS_PER_PLY],
         history: &HistoryTable,
+        threats: &Threats,
         continuations: &[&PieceToScores],
     ) -> Self {
         debug_assert!(moves.len() <= MAX_MOVES);
@@ -133,7 +135,7 @@ impl MoveOrderer {
             let pushed = orderer.moves.push(ScoredMove::new(*mv, 0));
             debug_assert!(pushed);
         }
-        orderer.score_moves(board, history, continuations);
+        orderer.score_moves(board, history, threats, continuations);
         orderer
     }
 
@@ -142,6 +144,7 @@ impl MoveOrderer {
         &mut self,
         board: &Board,
         history: &HistoryTable,
+        threats: &Threats,
         continuations: &[&PieceToScores],
     ) {
         let color = board.side_to_move();
@@ -193,7 +196,7 @@ impl MoveOrderer {
                 .iter()
                 .map(|row| row[key.index()] as i32)
                 .sum();
-            sm.score = scores::QUIET_BASE + history.get(color, &mv) + cont;
+            sm.score = scores::QUIET_BASE + history.get(color, &mv, threats) + cont;
         }
     }
 
@@ -609,6 +612,7 @@ mod tests {
             hash_move,
             killers.get_killers(0),
             &history,
+            &Threats::of(&board),
             &[],
         );
 
@@ -630,8 +634,15 @@ mod tests {
         killers.store(5, quiet2);
 
         let moves = vec![quiet1, quiet2, quiet3];
-        let mut orderer =
-            MoveOrderer::new(&board, &moves, None, killers.get_killers(5), &history, &[]);
+        let mut orderer = MoveOrderer::new(
+            &board,
+            &moves,
+            None,
+            killers.get_killers(5),
+            &history,
+            &Threats::of(&board),
+            &[],
+        );
 
         // Killer move should be returned first.
         assert_eq!(orderer.next(&board), Some(quiet2));
@@ -658,8 +669,15 @@ mod tests {
         let mv2 = make_move("d2", "d4", PieceType::Pawn, Color::White);
 
         let moves = vec![mv1, mv2];
-        let mut orderer =
-            MoveOrderer::new(&board, &moves, None, killers.get_killers(0), &history, &[]);
+        let mut orderer = MoveOrderer::new(
+            &board,
+            &moves,
+            None,
+            killers.get_killers(0),
+            &history,
+            &Threats::of(&board),
+            &[],
+        );
 
         assert!(orderer.has_moves());
         assert_eq!(orderer.remaining(), 2);
@@ -983,12 +1001,19 @@ mod tests {
 
         // Give mv3 a high history score.
         for _ in 0..10 {
-            history.update_cutoff(Color::White, &mv3, 5);
+            history.update_cutoff(Color::White, &mv3, 5, &Threats::of(&board));
         }
 
         let moves = vec![mv1, mv2, mv3];
-        let mut orderer =
-            MoveOrderer::new(&board, &moves, None, killers.get_killers(0), &history, &[]);
+        let mut orderer = MoveOrderer::new(
+            &board,
+            &moves,
+            None,
+            killers.get_killers(0),
+            &history,
+            &Threats::of(&board),
+            &[],
+        );
 
         // mv3 should be first due to high history score.
         assert_eq!(orderer.next(&board), Some(mv3));
@@ -1009,8 +1034,15 @@ mod tests {
         killers.store(0, quiet);
 
         let moves = vec![quiet, capture];
-        let mut orderer =
-            MoveOrderer::new(&board, &moves, None, killers.get_killers(0), &history, &[]);
+        let mut orderer = MoveOrderer::new(
+            &board,
+            &moves,
+            None,
+            killers.get_killers(0),
+            &history,
+            &Threats::of(&board),
+            &[],
+        );
 
         // Capture should be first.
         assert_eq!(orderer.next(&board), Some(capture));
@@ -1033,6 +1065,7 @@ mod tests {
             Some(quiet),
             killers.get_killers(0),
             &history,
+            &Threats::of(&board),
             &[],
         );
 
