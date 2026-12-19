@@ -15,9 +15,19 @@ use std::process::Command;
 /// whole games (the old split took random positions), the one change that alters a default run;
 /// from then on they pin the default run against the recipe flags. Regenerated again when `HIDDEN` went
 /// from 256 to 384 (net 10d), to 512 (net 10e) and to 768 (net 14v768): the width is part of every written file
-/// (a `hidden-512` build has the 512 values 0x1e32_714d_5164_4f93 and 0xa600_8e3d_7e68_f6f6, a `hidden-640` build others).
+/// (the `hidden-512` and `hidden-640` builds have their own values, below).
+#[cfg(not(any(feature = "hidden-512", feature = "hidden-640")))]
 const REFERENCE_NET_HASH: u64 = 0xdea1_933a_2a02_a344;
+#[cfg(not(any(feature = "hidden-512", feature = "hidden-640")))]
 const REFERENCE_F32_HASH: u64 = 0x290d_ef11_ca1e_4743;
+#[cfg(feature = "hidden-512")]
+const REFERENCE_NET_HASH: u64 = 0x1e32_714d_5164_4f93;
+#[cfg(feature = "hidden-512")]
+const REFERENCE_F32_HASH: u64 = 0xa600_8e3d_7e68_f6f6;
+#[cfg(all(feature = "hidden-640", not(feature = "hidden-512")))]
+const REFERENCE_NET_HASH: u64 = 0x8c04_2413_0725_518b;
+#[cfg(all(feature = "hidden-640", not(feature = "hidden-512")))]
+const REFERENCE_F32_HASH: u64 = 0x2c2e_36e7_c573_e957;
 
 const BASE_ARGS: [&str; 12] = [
     "--epochs",
@@ -556,6 +566,11 @@ fn val_file_is_a_fixed_held_out_set_with_a_reproducible_loss() {
 /// The validation file is built by the documented command: `datagen --seed 9999`. Its games are
 /// not the training data's, and the trainer takes it.
 #[test]
+// datagen plays with the embedded net, which a `hidden-512` or `hidden-640` build cannot load.
+#[cfg_attr(
+    any(feature = "hidden-512", feature = "hidden-640"),
+    ignore = "needs the shipped 768-wide net"
+)]
 fn val_file_from_a_datagen_seed_is_accepted() {
     let dir = scratch("valdatagen");
     let games = dir.join("games");

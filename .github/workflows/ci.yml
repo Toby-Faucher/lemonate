@@ -51,6 +51,38 @@ jobs:
           LEMONATE_REQUIRE_KERNELS: sse41,avx2
         run: cargo test --release --lib nnue
 
+  hidden-widths:
+    name: NNUE width ${{ matrix.width }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The shipped width, the other two are Cargo features (HIDDEN in src/nnue/mod.rs). The
+          # kernels' lane counts depend on the width, so each build needs its own run.
+          - width: 768
+            features: ""
+          - width: 640
+            features: hidden-640
+          - width: 512
+            features: hidden-512
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install && rustc --version
+      # The embedded net is 768 wide and a narrower build cannot load it: the tests that need it
+      # are ignored there, so these are the kernel, header and trainer tests (the trainer's
+      # reference hashes are per width).
+      - name: Build both binaries
+        run: cargo build --release --bins --features "${{ matrix.features }}"
+      - name: NNUE tests
+        env:
+          LEMONATE_REQUIRE_KERNELS: sse41,avx2
+        run: cargo test --release --lib nnue --features "${{ matrix.features }}"
+      - name: Trainer tests
+        run: cargo test --release --test nnue_trainer --features "${{ matrix.features }}"
+
   deep-perft:
     name: deep perft
     runs-on: ubuntu-latest

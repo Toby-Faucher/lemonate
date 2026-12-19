@@ -1309,10 +1309,18 @@ fn update(
 mod tests {
     use super::*;
 
+    /// The shipped net is 768 wide: a `hidden-512` or `hidden-640` build cannot load it, so the tests
+    /// that need it are ignored there and the kernel and header tests still run.
+    const SHIPPED_NET_FITS: bool = !cfg!(any(feature = "hidden-512", feature = "hidden-640"));
+
     /// The accumulators add and subtract i16 rows with wrapping arithmetic, which gives the
     /// right answer only when the true sum fits i16. Check that it does for every position the
     /// piece limits allow, for every neuron of the embedded net.
     #[test]
+    #[cfg_attr(
+        any(feature = "hidden-512", feature = "hidden-640"),
+        ignore = "needs the shipped 768-wide net"
+    )]
     fn accumulators_cannot_overflow_i16() {
         let net = Network::embedded();
         let mut worst = (0, 0);
@@ -1330,6 +1338,10 @@ mod tests {
     /// The output layer computes `(c * w) as i16 * c` with `c` in 0..=QA, then sums 2 * HIDDEN
     /// of those in i32: neither step may overflow, whatever the accumulators hold.
     #[test]
+    #[cfg_attr(
+        any(feature = "hidden-512", feature = "hidden-640"),
+        ignore = "needs the shipped 768-wide net"
+    )]
     fn output_layer_cannot_overflow() {
         let net = Network::embedded();
         for (b, row) in net.output_weights.iter().enumerate() {
@@ -1616,6 +1628,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        any(feature = "hidden-512", feature = "hidden-640"),
+        ignore = "needs the shipped 768-wide net"
+    )]
     fn evaluation_is_colour_symmetric() {
         let net = Network::embedded();
         let pairs = [
@@ -1638,6 +1654,10 @@ mod tests {
     /// Random games: the incremental stack must agree with a refresh at every ply, through
     /// captures, castling, en passant and promotions, and after taking moves back.
     #[test]
+    #[cfg_attr(
+        any(feature = "hidden-512", feature = "hidden-640"),
+        ignore = "needs the shipped 768-wide net"
+    )]
     fn incremental_matches_refresh() {
         check_incremental(Network::embedded(), &INCREMENTAL_FENS, 20);
     }
@@ -1855,6 +1875,10 @@ mod tests {
     /// A mirrored net cannot tell a position from its file mirror image; the plain net 9 can
     /// (so the comparison is not empty).
     #[test]
+    #[cfg_attr(
+        any(feature = "hidden-512", feature = "hidden-640"),
+        ignore = "needs the shipped 768-wide net"
+    )]
     fn v3_evaluation_is_mirror_symmetric() {
         let fens = [
             "r1bq1rk1/pp1nbppp/2p2n2/3p4/3P4/2N1PN2/PPP1BPPP/R1BQ1RK1 w - - 0 1",
@@ -2058,14 +2082,13 @@ mod tests {
 
     /// Whatever net ships (v1, v2 or v3) parses, matches this build and has valid output rows.
     #[test]
+    #[cfg_attr(
+        any(feature = "hidden-512", feature = "hidden-640"),
+        ignore = "needs the shipped 768-wide net"
+    )]
     fn shipped_net_loads_and_every_row_is_valid() {
         let (header, payload) = NetHeader::parse(NET_BYTES).unwrap();
-        if cfg!(feature = "hidden-640") {
-            // The wide build for growing nets reads the shipped 512 net zero-padded.
-            assert!(usize::from(header.hidden) <= HIDDEN);
-        } else {
-            assert_eq!(usize::from(header.hidden), HIDDEN);
-        }
+        assert_eq!(usize::from(header.hidden), HIDDEN);
         if header.version == VERSION {
             assert_eq!(header, NetHeader::current());
             assert_eq!(NET_BYTES.len(), HEADER_SIZE + payload.len());
@@ -2349,7 +2372,9 @@ mod tests {
         assert!(e.to_string().contains("hidden neuron 5"), "{e}");
         // Nets that were trained load: the legacy net and the embedded net.
         Network::from_bytes(LEGACY).unwrap();
-        Network::from_bytes(NET_BYTES).unwrap();
+        if SHIPPED_NET_FITS {
+            Network::from_bytes(NET_BYTES).unwrap();
+        }
     }
 
     /// Each bucket's output layer is used for positions of its piece count, and the rest of
@@ -2466,10 +2491,12 @@ mod tests {
             assert_eq!(net.arch(), InputArch::Mirrored { king_buckets: kb });
         }
         // The embedded net has a head exactly when the shipped file is a v4 net.
-        assert_eq!(
-            Network::embedded().has_head(),
-            NetHeader::parse(NET_BYTES).unwrap().0.version == VERSION_DENSE
-        );
+        if SHIPPED_NET_FITS {
+            assert_eq!(
+                Network::embedded().has_head(),
+                NetHeader::parse(NET_BYTES).unwrap().0.version == VERSION_DENSE
+            );
+        }
         assert!(!NetHeader::for_arch(InputArch::Mirrored { king_buckets: 1 }).has_head());
         let good = random_v4_bytes(1, 3);
         assert_eq!(err(&patched(&good, 20, &[8])), NetError::BadParameters);
