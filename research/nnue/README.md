@@ -919,6 +919,14 @@ per seed +26.1, +13.3, +27.0, +19.6, all positive (0333). Same architecture, so 
 and the other binpack files are unused, and the map was fitted on one shard's sample: a fit on more data, and more data, are
 the next tests. The net is a Produced Work of ODbL data: `nets/NOTICE.md` is the required notice.
 
+**King-bucket factoriser, `--factoriser` (2026-12-19, catalog C-31).** `nnue-trainer --arch v4 --king-buckets 4 --factoriser` adds a
+shared block of 768 inputs to the king buckets' own (`InputArch::MirroredFactored`, trainer only): each piece activates its
+bucket's input and the shared one, the buckets' inputs start at zero, and the net is written with the shared block summed into
+every bucket, so the file is a plain v3/v4 net with 4 king buckets that today's engine loads at the same nps. Active inputs per
+perspective double (up to 64), so the trainer is slower per position. Tests: the factorised forward equals the folded net's
+(flat and dense, 400 boards), the written file equals the folded plain net's, the gradient check passes with the shared block,
+the shared block is the only random start, and the flag's argument errors. Whether it pays: exp 0337 onwards.
+
 ## Visited-position screen (2026-12-17)
 
 `visited-screen` scores nets on positions from real games, labelled with Stockfish, and checks the score against measured Elo. It ranks our nine nets better than the fixed validation file but not clearly enough to gate SPRTs; method, numbers and verdict in [`visited-screen.md`](visited-screen.md).

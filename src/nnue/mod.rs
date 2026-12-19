@@ -129,6 +129,11 @@ pub enum InputArch {
     Plain,
     /// 768 * `king_buckets` inputs (v3 nets); `king_buckets` is 1, 2 or 4.
     Mirrored { king_buckets: u8 },
+    /// The trainer's factorised form of [`Mirrored`](Self::Mirrored): one more block of 768 inputs
+    /// after the king buckets', shared by every king bucket (see [`virtual_feature`](Self::virtual_feature)).
+    /// A bucket's effective weights are its own plus the shared block's, and the file it writes is the plain
+    /// `Mirrored` net with the two summed, so no net, header or engine ever has this variant.
+    MirroredFactored { king_buckets: u8 },
 }
 
 impl InputArch {
@@ -136,13 +141,29 @@ impl InputArch {
     pub const fn king_buckets(self) -> usize {
         match self {
             InputArch::Plain => 1,
-            InputArch::Mirrored { king_buckets } => king_buckets as usize,
+            InputArch::Mirrored { king_buckets } | InputArch::MirroredFactored { king_buckets } => {
+                king_buckets as usize
+            }
         }
     }
 
-    /// Number of inputs.
+    /// Number of inputs (the factorised form has the shared block as one more).
     pub const fn inputs(self) -> usize {
-        INPUTS * self.king_buckets()
+        match self {
+            InputArch::MirroredFactored { .. } => INPUTS * (self.king_buckets() + 1),
+            _ => INPUTS * self.king_buckets(),
+        }
+    }
+
+    /// The input of the shared block that goes with `feature` (an index [`feature`](Self::feature) returned), for the
+    /// factorised form: the same piece and square in the block after the king buckets'. `None` for the others.
+    pub const fn virtual_feature(self, feature: usize) -> Option<usize> {
+        match self {
+            InputArch::MirroredFactored { king_buckets } => {
+                Some(king_buckets as usize * INPUTS + feature % INPUTS)
+            }
+            _ => None,
+        }
     }
 
     /// How a perspective whose own king is on `own_king` (a square from that perspective's
@@ -151,10 +172,12 @@ impl InputArch {
     pub const fn transform(self, own_king: usize) -> KingTransform {
         match self {
             InputArch::Plain => KingTransform { base: 0, flip: 0 },
-            InputArch::Mirrored { king_buckets } => KingTransform {
-                base: (king_bucket(king_buckets as usize, own_king) * INPUTS) as u16,
-                flip: if own_king % 8 >= 4 { 7 } else { 0 },
-            },
+            InputArch::Mirrored { king_buckets } | InputArch::MirroredFactored { king_buckets } => {
+                KingTransform {
+                    base: (king_bucket(king_buckets as usize, own_king) * INPUTS) as u16,
+                    flip: if own_king % 8 >= 4 { 7 } else { 0 },
+                }
+            }
         }
     }
 
@@ -393,12 +416,15 @@ impl NetHeader {
     pub const fn for_arch(arch: InputArch) -> NetHeader {
         match arch {
             InputArch::Plain => NetHeader::current(),
-            InputArch::Mirrored { king_buckets } => NetHeader {
-                version: VERSION_MIRRORED,
-                inputs: arch.inputs() as u16,
-                king_buckets,
-                ..NetHeader::current()
-            },
+            // The factorised form is written as the plain net with the shared block summed in.
+            InputArch::Mirrored { king_buckets } | InputArch::MirroredFactored { king_buckets } => {
+                NetHeader {
+                    version: VERSION_MIRRORED,
+                    inputs: (INPUTS * king_buckets as usize) as u16,
+                    king_buckets,
+                    ..NetHeader::current()
+                }
+            }
         }
     }
 
@@ -909,7 +935,7 @@ impl Network {
     fn king_transform(&self, board: &Board, persp: Color) -> KingTransform {
         match self.arch {
             InputArch::Plain => KingTransform::default(),
-            InputArch::Mirrored { .. } => {
+            InputArch::Mirrored { .. } | InputArch::MirroredFactored { .. } => {
                 match board.piece_bitboard(persp, PieceType::King).first_square() {
                     Some(k) => self.arch.transform(orient(persp, k)),
                     None => KingTransform::default(),
