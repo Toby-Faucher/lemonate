@@ -19,7 +19,9 @@ use super::protocol::{
     GoParams, HASH_DEFAULT_MB, MULTIPV_MAX, OVERHEAD_DEFAULT_MS, StreamedInfo, UciCommand,
     clamp_hash_mb, clamp_overhead_ms, format_bestmove, format_bound_info, format_currmove,
     format_final_info, format_info, format_uci_id, parse_command, parse_uci_move, resolve_uci_move,
+    set_wdl_material,
 };
+use super::wdl;
 
 use std::io::{self, BufRead, Write};
 use std::sync::{
@@ -156,6 +158,8 @@ pub struct UciEngine {
     move_overhead_ms: u64,
     /// `MultiPV` option: root moves reported per iteration.
     multipv: usize,
+    /// `UCI_ShowWDL` option: print `wdl W D L` after each score.
+    show_wdl: bool,
 }
 
 impl UciEngine {
@@ -177,6 +181,7 @@ impl UciEngine {
             own_book: false,
             move_overhead_ms: OVERHEAD_DEFAULT_MS,
             multipv: 1,
+            show_wdl: false,
         }
     }
 
@@ -510,6 +515,11 @@ impl UciEngine {
             }
             // The GUI tells us it may send `go ponder`; nothing to set up.
             "ponder" => {}
+            "uci_showwdl" => {
+                if let Some(v) = value {
+                    self.show_wdl = v.trim().eq_ignore_ascii_case("true");
+                }
+            }
             "threads" => {
                 if let Some(v) = value
                     && let Ok(n) = v.parse::<usize>()
@@ -642,6 +652,9 @@ impl UciEngine {
                 && params.movetime.is_none()
                 && params.nodes.is_none()
                 && !side_has_clock);
+
+        // The WDL estimate reads the material of the position being searched.
+        set_wdl_material(self.show_wdl.then(|| wdl::material(&self.board)));
 
         // Stream every finished iteration to the GUI while the search is still running.
         let started = Instant::now();

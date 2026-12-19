@@ -1041,3 +1041,71 @@ fn a_bad_net_file_does_not_stop_a_search_in_progress() {
         .expect("no bestmove after stop");
     assert_ne!(bestmove(&out), Some("0000"), "{out:?}");
 }
+
+/// The three numbers after `wdl` on an `info` line, if it has them.
+fn wdl_of(line: &str) -> Option<[u32; 3]> {
+    let mut words = line.split_whitespace().skip_while(|w| *w != "wdl").skip(1);
+    let mut next = || words.next()?.parse().ok();
+    Some([next()?, next()?, next()?])
+}
+
+#[test]
+fn show_wdl_is_listed_and_off_by_default() {
+    let out = run_until("uci\n", "uciok", 1);
+    assert!(
+        out.iter()
+            .any(|l| l == "option name UCI_ShowWDL type check default false"),
+        "{out:?}"
+    );
+    let out = run("position startpos\ngo depth 5\n", 1);
+    assert!(out.iter().any(|l| l.starts_with("info depth")), "{out:?}");
+    assert!(!out.iter().any(|l| l.contains("wdl")), "{out:?}");
+}
+
+#[test]
+fn show_wdl_adds_per_mille_win_draw_loss_to_every_score() {
+    let out = run(
+        "setoption name UCI_ShowWDL value true\nposition startpos\ngo depth 6\n",
+        1,
+    );
+    let scored: Vec<&String> = out.iter().filter(|l| l.contains(" score ")).collect();
+    assert!(scored.len() >= 4, "{out:?}");
+    for line in scored {
+        let [w, d, l] = wdl_of(line).unwrap_or_else(|| panic!("no wdl in {line}"));
+        assert_eq!(w + d + l, 1000, "{line}");
+        // After the score, before the node count.
+        let score_at = line.find(" score ").unwrap();
+        let wdl_at = line.find(" wdl ").unwrap();
+        assert!(
+            score_at < wdl_at && wdl_at < line.find(" nodes ").unwrap(),
+            "{line}"
+        );
+    }
+    // The opening is level: close to even, mostly not decided.
+    let last = out.iter().rfind(|l| l.contains(" wdl ")).unwrap();
+    let [w, d, l] = wdl_of(last).unwrap();
+    assert!(w.abs_diff(l) < 250 && d > 150, "{last}");
+}
+
+#[test]
+fn show_wdl_reports_a_mate_as_a_sure_win_and_follows_the_option_off() {
+    // Mate in one: the back-rank mate Ra8.
+    let fen = "6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1";
+    let out = run(
+        &format!("setoption name UCI_ShowWDL value true\nposition fen {fen}\ngo depth 4\n"),
+        1,
+    );
+    let mate = out
+        .iter()
+        .rfind(|l| l.contains("score mate"))
+        .unwrap_or_else(|| panic!("{out:?}"));
+    assert_eq!(wdl_of(mate), Some([1000, 0, 0]), "{mate}");
+    let out = run(
+        &format!(
+            "setoption name UCI_ShowWDL value true\nsetoption name UCI_ShowWDL value false\n\
+             position fen {fen}\ngo depth 4\n"
+        ),
+        1,
+    );
+    assert!(!out.iter().any(|l| l.contains("wdl")), "{out:?}");
+}

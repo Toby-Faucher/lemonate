@@ -2,12 +2,14 @@
 //!
 //! Handles parsing UCI commands from stdin and formatting responses.
 
+use super::wdl;
 use crate::board::{Board, Move, MoveType};
 use crate::search::{PvLine, ScoreBound, SearchResult, is_mate_score, mate_in};
 
 /// Advertised `MultiPV` option range.
 pub const MULTIPV_MAX: usize = 256;
 use crate::types::{PieceType, Square};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Advertised `Hash` option range, in MB.
 pub const HASH_MIN_MB: usize = 1;
@@ -303,6 +305,7 @@ pub fn format_uci_id() -> String {
         MULTIPV_MAX
     ));
     output.push_str("option name Ponder type check default false\n");
+    output.push_str("option name UCI_ShowWDL type check default false\n");
     #[cfg(feature = "tune")]
     output.push_str(&crate::search::params::uci_options());
     output.push('\n');
@@ -323,16 +326,40 @@ fn write_score(out: &mut String, score: i32) {
     }
 }
 
+/// The score of an `info` line and what is printed with it.
+#[derive(Clone, Copy)]
+struct Shown {
+    score: i32,
+    /// Set when the search failed outside its window: the score is a bound.
+    bound: Option<ScoreBound>,
+    /// The position's material, when `UCI_ShowWDL` is on: `wdl W D L` follows the score.
+    wdl_material: Option<u32>,
+}
+
+impl Shown {
+    fn new(score: i32, bound: Option<ScoreBound>) -> Self {
+        Shown {
+            score,
+            bound,
+            wdl_material: wdl_material(),
+        }
+    }
+}
+
 /// One `info` line: depth, score, counters, then the optional `multipv` index and the PV.
 fn format_info_line(
     result: &SearchResult,
     elapsed_ms: u128,
     depth: u8,
-    score: i32,
+    shown: Shown,
     multipv: Option<usize>,
     pv: &[Move],
-    bound: Option<ScoreBound>,
 ) -> String {
+    let Shown {
+        score,
+        bound,
+        wdl_material,
+    } = shown;
     use std::fmt::Write as _;
     // One allocation for the whole line (was one per field, plus two per
     // PV move for its UCI text): write straight into the result string.
@@ -343,6 +370,10 @@ fn format_info_line(
         depth, result.stats.seldepth
     );
     write_score(&mut info, score);
+    if let Some(material) = wdl_material {
+        let [w, d, l] = wdl::wdl(score, material);
+        let _ = write!(info, " wdl {w} {d} {l}");
+    }
     match bound {
         Some(ScoreBound::Lower) => info.push_str(" lowerbound"),
         Some(ScoreBound::Upper) => info.push_str(" upperbound"),
@@ -376,10 +407,9 @@ pub fn format_bound_info(result: &SearchResult, elapsed_ms: u128, bound: ScoreBo
         result,
         elapsed_ms,
         result.depth,
-        result.score,
+        Shown::new(result.score, Some(bound)),
         None,
         &result.pv,
-        Some(bound),
     )
 }
 
@@ -401,10 +431,9 @@ pub fn format_info(result: &SearchResult, elapsed_ms: u128) -> String {
             result,
             elapsed_ms,
             result.depth,
-            result.score,
+            Shown::new(result.score, None),
             None,
             &result.pv,
-            None,
         );
     }
     let mut out = String::new();
@@ -416,10 +445,9 @@ pub fn format_info(result: &SearchResult, elapsed_ms: u128) -> String {
             result,
             elapsed_ms,
             l.depth,
-            l.score,
+            Shown::new(l.score, None),
             Some(i + 1),
             &l.pv,
-            None,
         ));
     }
     out
@@ -490,6 +518,23 @@ pub fn format_bestmove(mv: &Move, pv: &[Move]) -> String {
         out.push_str(&move_to_uci(reply));
     }
     out
+}
+
+/// The material of the position being searched while `UCI_ShowWDL` is on, in pawns
+/// ([`super::wdl::material`]); [`WDL_OFF`] when it is off. Set at `go`, read by the `info`
+/// formatting, so it is process-wide like [`CASTLE_NOTATION`].
+static WDL_MATERIAL: AtomicU32 = AtomicU32::new(WDL_OFF);
+const WDL_OFF: u32 = u32::MAX;
+
+/// Print `wdl W D L` after every score from now on, for a position with `material`; `None`
+/// stops printing it.
+pub fn set_wdl_material(material: Option<u32>) {
+    WDL_MATERIAL.store(material.unwrap_or(WDL_OFF), Ordering::Relaxed);
+}
+
+fn wdl_material() -> Option<u32> {
+    let material = WDL_MATERIAL.load(Ordering::Relaxed);
+    (material != WDL_OFF).then_some(material)
 }
 
 /// Convert a Move to UCI notation (e.g., "e2e4", "e7e8q").
@@ -669,6 +714,49 @@ mod tests {
         // Normal lines carry no bound word.
         let line = format_info(&result_at(7, 35, 10, 0), 4000);
         assert!(!line.contains("bound"), "{line}");
+    }
+
+    fn shown(score: i32, bound: Option<ScoreBound>, wdl_material: Option<u32>) -> Shown {
+        Shown {
+            score,
+            bound,
+            wdl_material,
+        }
+    }
+
+    #[test]
+    fn wdl_goes_after_the_score_and_before_the_bound() {
+        let result = result_at(7, 35, 10, 0);
+        let line = format_info_line(&result, 4000, 7, shown(35, None, Some(60)), None, &[]);
+        let [w, d, l] = wdl::wdl(35, 60);
+        assert!(
+            line.starts_with(&format!(
+                "info depth 7 seldepth 0 score cp 35 wdl {w} {d} {l} nodes 10 "
+            )),
+            "{line}"
+        );
+        let line = format_info_line(
+            &result,
+            4000,
+            7,
+            shown(35, Some(ScoreBound::Lower), Some(60)),
+            None,
+            &[],
+        );
+        assert!(
+            line.contains(&format!("score cp 35 wdl {w} {d} {l} lowerbound nodes ")),
+            "{line}"
+        );
+        // A mate is a sure win or loss; MultiPV lines carry their own.
+        let mate = crate::search::MATE_SCORE - 5;
+        let line = format_info_line(&result, 4000, 9, shown(mate, None, Some(40)), Some(2), &[]);
+        assert!(line.contains(" score mate 3 wdl 1000 0 0 nodes "), "{line}");
+        assert!(line.contains(" multipv 2"), "{line}");
+        let line = format_info_line(&result, 4000, 9, shown(-mate, None, Some(40)), None, &[]);
+        assert!(line.contains(" wdl 0 0 1000 "), "{line}");
+        // Off: the line is the one it always was.
+        let line = format_info_line(&result, 4000, 7, shown(35, None, None), None, &[]);
+        assert!(!line.contains("wdl"), "{line}");
     }
 
     #[test]
