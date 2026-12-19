@@ -124,6 +124,16 @@ fn movetime_zero_returns_a_legal_move() {
 }
 
 #[test]
+fn a_clock_the_reserve_fully_takes_still_answers_with_a_move() {
+    // 10 ms left and 10 ms reserved: a zero budget, answered with the best move so far.
+    let out = run(
+        "setoption name Move Overhead value 10\nposition startpos\ngo wtime 10 btime 10 winc 100 binc 100\n",
+        1,
+    );
+    assert_ne!(bestmove(&out).expect("bestmove"), "0000");
+}
+
+#[test]
 fn negative_clock_does_not_become_an_infinite_search() {
     let out = run("position startpos\ngo wtime -5 btime -5 winc -1\n", 1);
     assert_ne!(

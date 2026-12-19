@@ -571,11 +571,24 @@ impl TimeManager {
         hit
     }
 
+    /// A ponder search that has not yet seen its `ponderhit`: its clock has not started.
+    #[inline]
+    fn pondering(&self) -> bool {
+        self.ponder.as_ref().is_some_and(|p| p.is_pondering())
+    }
+
     /// Read the clock, latch expiry, and arm the countdown to the next read: far from the hard
     /// limit that is `CLOCK_POLL_NODES` nodes away, and it shrinks as the limit nears so the
     /// overrun stays a small fraction of a tiny limit.
     #[inline(never)]
     fn read_clock(&self) -> bool {
+        // While pondering the clock has not started, so no limit has passed, not even a zero
+        // one; `ponderhit_seen` forces a read as soon as it starts.
+        if self.pondering() {
+            self.next_clock_read
+                .set(self.nodes_searched + CLOCK_POLL_NODES);
+            return false;
+        }
         let now = self.clock();
         if now >= self.hard_limit {
             self.expired.set(true);
@@ -640,8 +653,9 @@ impl TimeManager {
             return true;
         }
 
-        // Use soft limit for iteration decisions.
-        self.clock() < self.soft_limit
+        // Use soft limit for iteration decisions (none applies before a ponder search's clock
+        // starts, not even a zero one).
+        self.pondering() || self.clock() < self.soft_limit
     }
 
     /// Signal that the search should stop immediately.
@@ -735,12 +749,20 @@ impl TimeManager {
         // Add increment (use most of it, save a bit for overhead).
         let with_increment_ms = base_time_ms + increment_ms * 0.9;
 
-        // Hard limit: don't use more than MAX_TIME_FRACTION of remaining time.
+        // Hard limit: don't use more than MAX_TIME_FRACTION of remaining time. The
+        // MIN_TIME_MS floor never lifts it past the usable time itself: with nothing usable
+        // (the reserve takes the whole clock) the budget is 0, and the search answers at once
+        // with the best move it has. The increment only arrives after the move.
         let max_time_ms = remaining_ms * MAX_TIME_FRACTION;
-        let hard_limit_ms = with_increment_ms.min(max_time_ms).max(MIN_TIME_MS as f64);
+        let hard_limit_ms = with_increment_ms
+            .min(max_time_ms)
+            .max(MIN_TIME_MS as f64)
+            .min(remaining_ms);
 
-        // Soft limit: fraction of hard limit.
-        let soft_limit_ms = (hard_limit_ms * SOFT_LIMIT_FRACTION).max(MIN_TIME_MS as f64);
+        // Soft limit: fraction of hard limit, never above it.
+        let soft_limit_ms = (hard_limit_ms * SOFT_LIMIT_FRACTION)
+            .max(MIN_TIME_MS as f64)
+            .min(hard_limit_ms);
 
         (
             Duration::from_millis(soft_limit_ms as u64),
@@ -761,12 +783,13 @@ impl TimeManager {
 
         // Adjust soft limit (main control for iterations).
         let new_soft_ms = (self.base_soft_limit.as_millis() as f64 * factor) as u64;
-        self.soft_limit = Duration::from_millis(new_soft_ms.max(MIN_TIME_MS));
+        self.soft_limit = Duration::from_millis(new_soft_ms.max(MIN_TIME_MS)).min(self.hard_limit);
 
         // Adjust hard limit (but don't exceed original hard limit).
         let new_hard_ms = (self.base_hard_limit.as_millis() as f64 * factor) as u64;
         let capped_hard_ms = new_hard_ms.min(self.base_hard_limit.as_millis() as u64);
-        self.hard_limit = Duration::from_millis(capped_hard_ms.max(MIN_TIME_MS));
+        self.hard_limit =
+            Duration::from_millis(capped_hard_ms.max(MIN_TIME_MS)).min(self.base_hard_limit);
     }
 
     /// Adjust time allocation based on best move stability.
@@ -789,7 +812,7 @@ impl TimeManager {
         };
 
         let new_soft_ms = (self.soft_limit.as_millis() as f64 * factor) as u64;
-        self.soft_limit = Duration::from_millis(new_soft_ms.max(MIN_TIME_MS));
+        self.soft_limit = Duration::from_millis(new_soft_ms.max(MIN_TIME_MS)).min(self.hard_limit);
     }
 
     /// Multiplier for the soft limit from the last iteration's behaviour.
@@ -1379,5 +1402,77 @@ mod tests {
     fn no_overhead_changes_nothing() {
         let tm = TimeManager::new(&SearchLimits::movetime(100));
         assert_eq!(tm.hard_limit, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_reserve_that_takes_the_whole_clock_budgets_nothing() {
+        // 10 ms left, 10 ms reserved: nothing is usable, so the budget is 0 (the search
+        // answers with the best move it has at once), not the 1 ms minimum. An increment
+        // changes nothing: it arrives after the move.
+        for inc in [0, 1_000] {
+            let tm = TimeManager::new(&SearchLimits::game_clock(10, inc, None).with_overhead(10));
+            assert_eq!(tm.hard_limit(), Duration::ZERO, "inc {inc}");
+            assert_eq!(tm.soft_limit(), Duration::ZERO, "inc {inc}");
+            assert!(tm.should_stop(), "inc {inc}");
+            assert!(!tm.can_start_iteration(), "inc {inc}");
+        }
+        // A reserve above the clock leaves nothing either.
+        let tm = TimeManager::new(&SearchLimits::game_clock(10, 0, None).with_overhead(50));
+        assert_eq!(tm.hard_limit(), Duration::ZERO);
+    }
+
+    #[test]
+    fn one_usable_millisecond_is_still_budgeted() {
+        let tm = TimeManager::new(&SearchLimits::game_clock(11, 0, None).with_overhead(10));
+        assert_eq!(tm.hard_limit(), Duration::from_millis(MIN_TIME_MS));
+        assert_eq!(tm.soft_limit(), Duration::from_millis(MIN_TIME_MS));
+    }
+
+    #[test]
+    fn a_game_clock_budget_never_exceeds_the_usable_time() {
+        for remaining in 0..=60u64 {
+            for overhead in [0u64, 1, 5, 10, 30, 100] {
+                for inc in [0u64, 1, 10, 1_000] {
+                    for mtg in [None, Some(0), Some(1), Some(40)] {
+                        let limits =
+                            SearchLimits::game_clock(remaining, inc, mtg).with_overhead(overhead);
+                        let tm = TimeManager::new(&limits);
+                        let usable = Duration::from_millis(remaining.saturating_sub(overhead));
+                        let case = format!("{remaining}+{inc} -{overhead} mtg {mtg:?}");
+                        assert!(tm.hard_limit() <= usable, "{case}: {:?}", tm.hard_limit());
+                        assert!(tm.soft_limit() <= tm.hard_limit(), "{case}");
+                        if !usable.is_zero() {
+                            assert!(
+                                tm.hard_limit() >= Duration::from_millis(MIN_TIME_MS),
+                                "{case}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_budget_waits_for_ponderhit() {
+        // The clock does not run while pondering, so even a zero budget must not stop the
+        // search or its iterations before `ponderhit`; after it, the budget is spent at once.
+        let ponder = Arc::new(Ponder::new());
+        let limits = SearchLimits::game_clock(10, 0, None)
+            .with_overhead(10)
+            .with_ponder(Arc::clone(&ponder));
+        let tm = TimeManager::new(&limits);
+        assert_eq!(tm.hard_limit(), Duration::ZERO);
+        assert!(
+            !tm.should_stop() && !tm.should_stop_now(),
+            "stopped while pondering"
+        );
+        assert!(
+            tm.can_start_iteration(),
+            "iterations stopped while pondering"
+        );
+        ponder.hit();
+        assert!(tm.should_stop());
+        assert!(!tm.can_start_iteration());
     }
 }
