@@ -927,6 +927,14 @@ perspective double (up to 64), so the trainer is slower per position. Tests: the
 (flat and dense, 400 boards), the written file equals the folded plain net's, the gradient check passes with the shared block,
 the shared block is the only random start, and the flag's argument errors. Whether it pays: exp 0337 onwards.
 
+**Net 14v768sf2 ships: 32 binpack shards instead of 16 (2026-12-19, exp 0338).** Net 14v768sf's recipe with shards 0000-0031 of the
+remapped 5000-node binpack import (`sfmap768` + `sfmap768b`, 293,441,616 positions, 38.5% of 762,071,941) instead of the first 16
+(`nets/net14v768sf2.json`, 15,226 s on 16 threads, memory 41 of 46 GB). External A/B against main (net 14v768sf), 4 seeds x 1000
+games per side: **+9.1 ± 12.5** per game, +9.1 ± 10.6 by 2000 opening blocks (about -1.5 to +19.7); per seed -1.4, +25.1, +9.1, +3.5.
+Seed 1 read flat, the 2-seed pool +11.8: the 4-seed pool is the figure. Doubling the data gave less than half of what the first 16
+shards gave (+21.5, exp 0333): diminishing returns; 32 more converted shards and the other binpack files are unused. Same
+architecture, same speed. `nets/NOTICE.md` (ODbL) is unchanged in substance.
+
 ## Visited-position screen (2026-12-17)
 
 `visited-screen` scores nets on positions from real games, labelled with Stockfish, and checks the score against measured Elo. It ranks our nine nets better than the fixed validation file but not clearly enough to gate SPRTs; method, numbers and verdict in [`visited-screen.md`](visited-screen.md).
