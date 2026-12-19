@@ -11,6 +11,7 @@ New to the code? Start with [`GUIDE.md`](GUIDE.md), a guided tour in learning or
 | Evaluation | `src/nnue`, `nets/` | NNUE: a `(768 -> 256) x 2 -> 1` SCReLU net with 8 output buckets by piece count, i16, embedded from `nets/`, updated incrementally along the search line, SSE4.1 / AVX2 / AVX-VNNI kernels picked at run time (`src/nnue/simd.rs`); v4 nets (`--arch v4`, not shipped) replace the output layer with a dense head (pairwise products -> 16 -> 32 -> 1, int8); drawn material scores 0. Trained by `src/bin/nnue-trainer` on self-play data from `src/bin/datagen`; see [`research/nnue/README.md`](../research/nnue/README.md) |
 | Hand-crafted evaluation | `src/eval` | Tapered material and piece-square tables, pawn structure, king safety (pawn shield, open files, king attack), mobility, bishop pair, rooks; no longer used by the search, kept for the tuner and as the first data generator's evaluation |
 | UCI | `src/uci` | Search runs on a worker thread so `stop` works at any time; see [`uci.md`](uci.md) |
+| Fuzz targets | `fuzz/` | cargo-fuzz targets for the FEN, UCI, Polyglot, NNUE net and binpack parsers; see [Fuzzing](#fuzzing) |
 | Opening book | `src/book` | Polyglot reader and hashing, used when `OwnBook` is on and `BookFile` is set |
 | Relay | `src/bin/relay` | Copy moves by hand between Lemonate and a chess.com bot; see [`relay.md`](relay.md) |
 | Tuner | `src/bin/tuner` | Texel tuning of the hand-crafted evaluation weights from a labelled EPD file |
@@ -72,6 +73,35 @@ GitHub Actions (`.github/workflows/ci.yml`) runs only the fast checks: build, te
 unit tests with overflow checks, clippy, `cargo fmt --check`, the Python tooling tests, and
 [caltrop](https://github.com/Toby-Faucher/caltrop) lint rules (`caltrop.toml`). Benchmarks and
 matches never run there.
+
+## Fuzzing
+
+`fuzz/` holds a [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) crate with one target for each
+parser that reads bytes from outside the engine: `fen` (`Board::from_fen`), `uci` (`parse_command`
+and the board a `position ... moves` line builds), `polyglot` (`BookManager::load` and probes),
+`net` (`Network::from_bytes`, then an evaluation) and `binpack` (`nnue::binpack::Reader`). It is a
+workspace of its own, so the engine keeps no dependencies, and it needs a nightly compiler:
+
+```bash
+cargo install cargo-fuzz --locked
+cd fuzz
+cargo +nightly fuzz run fen                        # until you stop it
+cargo +nightly fuzz run net -- -max_total_time=600 # ten minutes
+```
+
+- `fuzz/corpus/<target>/` holds a small seed corpus that is committed; `cargo fuzz` adds what it
+  finds to that directory, so run `git status` before you commit and keep only inputs that open a
+  new path and are under a few KiB. To keep the seeds clean, give the run its own work directory:
+  `cargo +nightly fuzz run fen /some/work/dir fuzz/corpus/fen`.
+- A crash is saved to `fuzz/artifacts/<target>/`. Reproduce it with
+  `cargo +nightly fuzz run <target> fuzz/artifacts/<target>/crash-...`, fix it, and add the input
+  as a unit test next to the code (`regression` in the test's name) so plain `cargo test` keeps it fixed.
+- The `net` target's first byte picks how the file is built (see the comment on top of
+  `fuzz/fuzz_targets/net.rs`); a full-width net with four king buckets takes seconds to check in a
+  fuzz build, so the narrow mode does most of the work.
+- `.github/workflows/fuzz.yml` runs every target for 60 s on a pull request that touches a parser,
+  and for 5 minutes every Monday (or when started by hand, with a number of seconds). It keeps the
+  failing input as a workflow artifact.
 
 ## Measuring changes
 

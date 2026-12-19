@@ -1,0 +1,51 @@
+[package]
+name = "lemonate-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace: the engine has no dependencies and must keep none, so libfuzzer-sys stays
+# out of the engine's Cargo.lock.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lemonate = { path = ".." }
+
+[[bin]]
+name = "fen"
+path = "fuzz_targets/fen.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "uci"
+path = "fuzz_targets/uci.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "polyglot"
+path = "fuzz_targets/polyglot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net"
+path = "fuzz_targets/net.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "binpack"
+path = "fuzz_targets/binpack.rs"
+test = false
+doc = false
+bench = false

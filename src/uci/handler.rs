@@ -102,6 +102,32 @@ struct ActiveSearch {
     held: Option<WorkerResult>,
 }
 
+/// The board a `position` command describes: `fen` (the start position when `None`) with
+/// `moves` played on it, history on. `Err` holds the `info string error` text; the caller keeps
+/// its old position then.
+///
+/// Each move is resolved against the board directly (only the moving piece's moves are
+/// generated, into a reused buffer) instead of generating all legal moves per ply: a long
+/// `moves` list pays move generation once per piece moved, not once per position.
+pub fn build_position(fen: Option<&str>, moves: &[String]) -> Result<Board, String> {
+    let mut board = match fen {
+        Some(f) => {
+            Board::from_fen(f).map_err(|_| format!("invalid FEN '{f}', position unchanged"))?
+        }
+        None => Board::starting_position(),
+    };
+    board.enable_history();
+
+    let mut scratch: Vec<Move> = Vec::new();
+    for move_str in moves {
+        let mv = resolve_uci_move(&mut board, move_str, &mut scratch).ok_or_else(|| {
+            format!("illegal or unparseable move '{move_str}', position unchanged")
+        })?;
+        board.make_move(mv);
+    }
+    Ok(board)
+}
+
 /// UCI engine handler.
 pub struct UciEngine {
     /// Current board position.
@@ -486,42 +512,10 @@ impl UciEngine {
         // Changing the position while searching is meaningless; stop first.
         self.abort_search();
 
-        let mut board = match fen {
-            Some(f) => match Board::from_fen(f) {
-                Ok(b) => b,
-                Err(_) => {
-                    self.report_error(stdout, &format!("invalid FEN '{}', position unchanged", f));
-                    return;
-                }
-            },
-            None => Board::starting_position(),
-        };
-        board.enable_history();
-
-        // Resolve each move against the board directly (only the moving
-        // piece's moves are generated, into a reused buffer) instead of
-        // generating all legal moves per ply: a long `moves` list pays
-        // move generation once per piece moved, not once per position.
-        let mut scratch: Vec<Move> = Vec::new();
-        for move_str in moves {
-            match resolve_uci_move(&mut board, move_str, &mut scratch) {
-                Some(mv) => {
-                    board.make_move(mv);
-                }
-                None => {
-                    self.report_error(
-                        stdout,
-                        &format!(
-                            "illegal or unparseable move '{}', position unchanged",
-                            move_str
-                        ),
-                    );
-                    return;
-                }
-            }
+        match build_position(fen, moves) {
+            Ok(board) => self.board = board,
+            Err(message) => self.report_error(stdout, &message),
         }
-
-        self.board = board;
     }
 
     /// The book's choice for the current position, as a legal move of that position.
@@ -853,5 +847,40 @@ mod tests {
                 .total_nodes();
         }
         assert_eq!(run_bench(depth, 1).0, fresh);
+    }
+
+    fn moves(list: &str) -> Vec<String> {
+        list.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn build_position_plays_the_moves_on_the_start_position_or_a_fen() {
+        let board = build_position(None, &moves("e2e4 e7e5 g1f3")).unwrap();
+        assert_eq!(
+            board.position_hash(),
+            Board::from_fen("rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2")
+                .unwrap()
+                .position_hash()
+        );
+        let fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
+        let board = build_position(Some(fen), &moves("e1g1")).unwrap();
+        assert_eq!(board.position_hash(), board.hash_from_scratch());
+        assert_eq!(board.side_to_move(), Color::Black);
+    }
+
+    #[test]
+    fn build_position_reports_a_bad_fen_or_move_and_builds_nothing() {
+        assert_eq!(
+            build_position(Some("garbage"), &[]).unwrap_err(),
+            "invalid FEN 'garbage', position unchanged"
+        );
+        assert_eq!(
+            build_position(None, &moves("e2e4 e2e4")).unwrap_err(),
+            "illegal or unparseable move 'e2e4', position unchanged"
+        );
+        assert_eq!(
+            build_position(None, &moves("e2e9")).unwrap_err(),
+            "illegal or unparseable move 'e2e9', position unchanged"
+        );
     }
 }

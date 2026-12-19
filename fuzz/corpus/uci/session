@@ -1,0 +1,10 @@
+uci
+setoption name Hash value 64
+setoption name BookFile value /tmp/some book.bin
+isready
+ucinewgame
+position startpos
+go wtime 1000 btime 1000 winc 10 binc 10 movestogo 20
+stop
+bench 5
+quit

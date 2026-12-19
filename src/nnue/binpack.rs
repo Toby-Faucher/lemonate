@@ -840,6 +840,9 @@ impl Entry {
     }
 }
 
+/// Bytes added to a block's buffer at a time while it is read.
+const BLOCK_CHUNK: usize = 1 << 16;
+
 /// Reads entries from a binpack stream, one block at a time.
 pub struct Reader<R: Read> {
     inner: R,
@@ -932,11 +935,18 @@ impl<R: Read> Reader<R> {
         if size > 1 << 28 {
             return Err(self.err(format!("block size {size} is not plausible")));
         }
+        // Grow the buffer as bytes arrive: the size comes from the file, and a few bytes that
+        // claim a 256 MB block must not make us allocate and zero 256 MB before we find that
+        // the file ends.
         self.block.clear();
-        self.block.resize(size, 0);
-        self.inner
-            .read_exact(&mut self.block)
-            .map_err(|e| self.err(format!("truncated block ({size} bytes): {e}")))?;
+        while self.block.len() < size {
+            let start = self.block.len();
+            let end = size.min(start + BLOCK_CHUNK);
+            self.block.resize(end, 0);
+            if let Err(e) = self.inner.read_exact(&mut self.block[start..end]) {
+                return Err(self.err(format!("truncated block ({size} bytes): {e}")));
+            }
+        }
         self.offset += 8 + size as u64;
         self.cursor = 0;
         Ok(true)
@@ -1543,6 +1553,31 @@ mod tests {
             if let (_, Some(e)) = count_entries(&data) {
                 assert!(e.starts_with("binpack block 1 at byte 0: "), "{e}");
             }
+        }
+    }
+
+    /// Regression (found by the `binpack` fuzz target): eight bytes that claim a block of 256 MB
+    /// used to make the reader allocate and zero the whole block before it noticed that the input
+    /// ends. The buffer now grows with the bytes that exist.
+    #[test]
+    fn regression_a_huge_block_size_in_a_short_input_allocates_little() {
+        for claimed in [1u32 << 28, 259_610_614, 160_000_000] {
+            let mut data = b"BINP".to_vec();
+            data.extend_from_slice(&claimed.to_le_bytes());
+            data.extend_from_slice(&[0u8; 100]);
+            let mut r = Reader::new(&data[..]);
+            let err = r.next_entry().unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "binpack block 1 at byte 0: truncated block ({claimed} bytes): failed to fill whole buffer"
+                )
+            );
+            assert!(
+                r.block.capacity() <= 1 << 20,
+                "buffer of {} bytes for a 108-byte input",
+                r.block.capacity()
+            );
         }
     }
 }

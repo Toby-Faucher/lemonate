@@ -1,0 +1,65 @@
+name: Fuzz
+
+# The parsers that read bytes from outside (FEN, UCI lines, Polyglot books, NNUE nets, binpacks)
+# have a cargo-fuzz target each, in fuzz/. A pull request that touches one of them (or the
+# targets) gets a short run; a weekly run goes longer. Not part of ci.yml: cargo-fuzz needs a
+# nightly compiler. Run them by hand: docs/development.md, "Fuzzing".
+
+on:
+  pull_request:
+    paths:
+      - fuzz/**
+      - .github/workflows/fuzz.yml
+      - src/board/fen.rs
+      - src/uci/**
+      - src/book/**
+      - src/nnue/mod.rs
+      - src/nnue/binpack.rs
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to run each target
+        default: "300"
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # A dated nightly and a fixed cargo-fuzz: a red run is then a finding, not a new compiler.
+  NIGHTLY: nightly-2026-11-27
+  CARGO_FUZZ: 0.13.2
+
+jobs:
+  fuzz:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [fen, uci, polyglot, net, binpack]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain and cargo-fuzz
+        run: |
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          cargo +"$NIGHTLY" install cargo-fuzz --locked --version "$CARGO_FUZZ"
+      - name: Fuzz
+        env:
+          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '300' }}
+        run: |
+          cd fuzz
+          cargo +"$NIGHTLY" fuzz run "${{ matrix.target }}" -- \
+            -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=4096
+      - name: Keep the failing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
