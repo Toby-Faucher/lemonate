@@ -1245,3 +1245,24 @@ fn standard_notation_is_unchanged_without_the_option() {
     );
     assert_eq!(bestmove(&out), Some("e1h1"), "{out:?}");
 }
+
+/// A `SyzygyPath` with no tables in it (missing directory, empty value) is reported or ignored, never an error: the engine
+/// plays on without probing.
+#[test]
+fn a_syzygy_path_with_no_tables_still_plays() {
+    let out = run(
+        "setoption name SyzygyPath value /nonexistent/syzygy\nposition startpos\ngo depth 3\n",
+        1,
+    );
+    assert!(
+        out.iter()
+            .any(|l| l.starts_with("info string Syzygy: 0 WDL and 0 DTZ tables")),
+        "{out:?}"
+    );
+    assert!(bestmove(&out).is_some(), "{out:?}");
+    let out = run(
+        "setoption name SyzygyPath value <empty>\nposition startpos\ngo depth 3\n",
+        1,
+    );
+    assert!(bestmove(&out).is_some(), "{out:?}");
+}

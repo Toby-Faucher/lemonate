@@ -66,6 +66,10 @@ fn castling_rights_or_too_many_pieces_are_not_probed() {
 /// The rook on d2 is attacked: with tables, a one-ply search keeps only the moves that win
 /// within the 50-move rule.
 #[test]
+#[cfg_attr(
+    any(feature = "hidden-512", feature = "hidden-640"),
+    ignore = "needs the shipped 768-wide net"
+)]
 fn the_root_keeps_only_winning_moves() {
     let cfg = config(tables());
     let board = Board::from_fen("8/8/8/8/8/2k5/3R4/K7 w - - 0 1").unwrap();
@@ -83,6 +87,10 @@ fn the_root_keeps_only_winning_moves() {
 }
 
 #[test]
+#[cfg_attr(
+    any(feature = "hidden-512", feature = "hidden-640"),
+    ignore = "needs the shipped 768-wide net"
+)]
 fn the_search_probes_only_with_tables_set() {
     // Four pieces at the root, so the root is not in the tables; taking the rook leads in.
     let board = Board::from_fen("8/8/4k3/8/8/4K3/8/r3R3 w - - 0 1").unwrap();
