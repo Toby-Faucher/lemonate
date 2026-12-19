@@ -1,0 +1,39 @@
+{
+  "games": 304,
+  "wins": 144,
+  "losses": 135,
+  "draws": 25,
+  "elo": 10.29,
+  "elo_err": 7.92,
+  "llr": 3.0635220706367847,
+  "verdict": "H1",
+  "penta": [
+    0,
+    2,
+    139,
+    11,
+    0
+  ],
+  "nelo": 50.79,
+  "nelo_err": 39.06,
+  "wall_s": 203,
+  "machine": "bawn",
+  "book": "endgames-advantage-67.epd",
+  "tool": "fastchess",
+  "model": "logistic",
+  "tc": "10+0.1",
+  "bounds": [
+    0.0,
+    10.0
+  ],
+  "alpha": 0.05,
+  "beta": 0.2,
+  "game_cap": 16000,
+  "depth": {
+    "games": 309,
+    "cand": 20.478,
+    "base": 19.797,
+    "delta": 0.682,
+    "delta_err": 0.254
+  }
+}

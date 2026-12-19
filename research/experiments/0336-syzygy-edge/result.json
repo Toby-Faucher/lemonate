@@ -1,0 +1,53 @@
+{
+  "baseline_commit": "08500633d08b4ae7d1780a7f363b6d3d139b214c",
+  "candidate_commit": "ebcf45c6faaef613bbbb585fb27bdaa5736042b7",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "pass"
+  },
+  "sprt": {
+    "games": 304,
+    "wins": 144,
+    "losses": 135,
+    "draws": 25,
+    "elo": 10.29,
+    "elo_err": 7.92,
+    "llr": 3.0635220706367847,
+    "verdict": "H1",
+    "penta": [
+      0,
+      2,
+      139,
+      11,
+      0
+    ],
+    "nelo": 50.79,
+    "nelo_err": 39.06,
+    "wall_s": 203,
+    "machine": "bawn",
+    "book": "endgames-advantage-67.epd",
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      0.0,
+      10.0
+    ],
+    "alpha": 0.05,
+    "beta": 0.2,
+    "game_cap": 16000,
+    "depth": {
+      "games": 309,
+      "cand": 20.478,
+      "base": 19.797,
+      "delta": 0.682,
+      "delta_err": 0.254
+    }
+  },
+  "status": "accepted",
+  "reason": "H1 at 304 games on bench/endgames-advantage-67.epd (6-7 piece endgames, one side clearly better), 10+0.1, Syzygy 3-4-5 man tables on (PR #321): +10.3 +/- 7.9, LLR 3.06/2.77; 139 of 152 pairs drawn"
+}

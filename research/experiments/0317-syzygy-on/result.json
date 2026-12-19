@@ -1,0 +1,52 @@
+{
+  "baseline_commit": "08500633d08b4ae7d1780a7f363b6d3d139b214c",
+  "candidate_commit": "ebcf45c6faaef613bbbb585fb27bdaa5736042b7",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "fail"
+  },
+  "sprt": {
+    "games": 258,
+    "wins": 52,
+    "losses": 64,
+    "draws": 142,
+    "elo": -16.17,
+    "elo_err": 22.3,
+    "llr": -1.6023712821425915,
+    "verdict": "inconclusive",
+    "penta": [
+      2,
+      35,
+      66,
+      25,
+      1
+    ],
+    "nelo": -30.83,
+    "nelo_err": 42.39,
+    "wall_s": 499,
+    "machine": "bawn",
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      0.0,
+      10.0
+    ],
+    "alpha": 0.05,
+    "beta": 0.2,
+    "game_cap": 16000,
+    "depth": {
+      "games": 261,
+      "cand": 16.039,
+      "base": 15.907,
+      "delta": 0.131,
+      "delta_err": 0.074
+    }
+  },
+  "status": "inconclusive",
+  "reason": "inconclusive (early H0 at 258 games, beta 0.2): the SPRT crossed its H0 bound (LLR -1.60 against -1.56) after 8 minutes; Elo -16.2 +/- 22.3, interval about -38 .. +6; Syzygy rarely matters at 10+0.1 on the opening book, so a fairer test is queued (0334-syzygy-endgames)"
+}

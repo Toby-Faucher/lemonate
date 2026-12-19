@@ -1,0 +1,52 @@
+{
+  "baseline_commit": "08500633d08b4ae7d1780a7f363b6d3d139b214c",
+  "candidate_commit": "ebcf45c6faaef613bbbb585fb27bdaa5736042b7",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "pass"
+  },
+  "sprt": {
+    "games": 596,
+    "wins": 151,
+    "losses": 118,
+    "draws": 327,
+    "elo": 19.26,
+    "elo_err": 13.82,
+    "llr": 2.855179987908785,
+    "verdict": "H1",
+    "penta": [
+      1,
+      51,
+      164,
+      78,
+      4
+    ],
+    "nelo": 38.96,
+    "nelo_err": 27.89,
+    "wall_s": 3560,
+    "machine": "bawn",
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "30+0.3",
+    "bounds": [
+      0.0,
+      10.0
+    ],
+    "alpha": 0.05,
+    "beta": 0.2,
+    "game_cap": 16000,
+    "depth": {
+      "games": 599,
+      "cand": 19.558,
+      "base": 19.214,
+      "delta": 0.344,
+      "delta_err": 0.067
+    }
+  },
+  "status": "accepted",
+  "reason": "H1 at 596 games at 30+0.3 on the research book (Syzygy 3-4-5 man tables on, PR #321): +19.3 +/- 13.8, LLR 2.86/2.77; one SPRT, early stop at beta 0.2"
+}

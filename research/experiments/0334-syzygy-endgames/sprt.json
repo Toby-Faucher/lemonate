@@ -1,0 +1,39 @@
+{
+  "games": 108,
+  "wins": 0,
+  "losses": 2,
+  "draws": 106,
+  "elo": -6.43,
+  "elo_err": 8.76,
+  "llr": -1.5754727784470812,
+  "verdict": "inconclusive",
+  "penta": [
+    0,
+    2,
+    52,
+    0,
+    0
+  ],
+  "nelo": -48.18,
+  "nelo_err": 65.53,
+  "wall_s": 148,
+  "machine": "bawn",
+  "book": "endgames-balanced-67.epd",
+  "tool": "fastchess",
+  "model": "logistic",
+  "tc": "10+0.1",
+  "bounds": [
+    0.0,
+    10.0
+  ],
+  "alpha": 0.05,
+  "beta": 0.2,
+  "game_cap": 16000,
+  "depth": {
+    "games": 114,
+    "cand": 35.622,
+    "base": 31.999,
+    "delta": 3.623,
+    "delta_err": 1.191
+  }
+}

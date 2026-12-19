@@ -1,0 +1,38 @@
+{
+  "games": 258,
+  "wins": 55,
+  "losses": 67,
+  "draws": 136,
+  "elo": -16.17,
+  "elo_err": 23.23,
+  "llr": -1.5620341437976082,
+  "verdict": "H0",
+  "penta": [
+    4,
+    33,
+    63,
+    29,
+    0
+  ],
+  "nelo": -29.6,
+  "nelo_err": 42.39,
+  "wall_s": 506,
+  "machine": "bawn",
+  "tool": "fastchess",
+  "model": "logistic",
+  "tc": "10+0.1",
+  "bounds": [
+    0.0,
+    10.0
+  ],
+  "alpha": 0.05,
+  "beta": 0.2,
+  "game_cap": 16000,
+  "depth": {
+    "games": 259,
+    "cand": 15.722,
+    "base": 15.789,
+    "delta": -0.067,
+    "delta_err": 0.061
+  }
+}
