@@ -237,6 +237,21 @@ class Recipes(unittest.TestCase):
         self.assertEqual(lines.count("--data"), len(s["data"]["dirs"]))
         self.assertIn("/data/sfmap768", lines)
 
+    def test_net14v768sf2_is_net14v768sf_plus_16_more_remapped_shards(self):
+        s2 = load("net14v768sf2")
+        s1 = load("net14v768sf")
+        self.assertEqual(s2["data"]["dirs"][:-1], s1["data"]["dirs"])
+        more = s2["data"]["dirs"][-1]
+        self.assertEqual((more["path"], more["files"], more["records"]), ("sfmap768b", 16, 146728149))
+        self.assertEqual(s2["data"]["total_records"], s1["data"]["total_records"] + 146728149)
+        self.assertEqual(s2["trainer"]["args"], s1["trainer"]["args"])
+        self.assertEqual(s2["sprt"]["id"], "0338-external-ab-net14v768sf-net14v768sf2")
+        p = run(os.path.join(HERE, "nets", "net14v768sf2.json"), "--args", "--out", "/o/n.nnue")
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        lines = p.stdout.splitlines()
+        self.assertEqual(lines.count("--data"), len(s2["data"]["dirs"]))
+        self.assertIn("/data/sfmap768b", lines)
+
     def test_fixed_val_scores(self):
         want = {"net8": (0.008493, 0.074509), "net9": (0.008220, 0.074301)}
         for name, (val, val_result) in want.items():
