@@ -27,6 +27,7 @@
 //! ```
 
 mod correction;
+mod cuckoo;
 mod eval_scale;
 mod fixed_list;
 mod history;
@@ -52,8 +53,10 @@ pub use time_manager::{
 pub use transposition::{EntryType, SharedTT, TranspositionEntry, TranspositionTable};
 
 use crate::Board;
+use crate::bitboard::Bitboard;
 use crate::board::BoardState;
 use crate::board::{Move, MoveType};
+use crate::magic::ATTACK_TABLE;
 use crate::nnue::NnueStack;
 use crate::types::PieceType;
 use correction::CorrectionHistory;
@@ -915,7 +918,38 @@ impl SearchEngine {
     ///
     /// # Returns
     /// The score of the position from the current player's perspective.
+    #[inline]
     fn negamax(
+        &mut self,
+        board: &mut Board,
+        depth: i32,
+        alpha: i32,
+        beta: i32,
+        ply: u8,
+        excluded: Option<Move>,
+    ) -> i32 {
+        // A node whose side to move can repeat a position at will has a draw in hand: it
+        // cannot score below 0, so the window's floor rises to 0 (and a node that beta
+        // already clears at 0 is done). The score is clamped back up, because a fail low
+        // below 0 would claim a worse result than the repetition guarantees.
+        if alpha < 0
+            && ply > 0
+            && depth > 0
+            && excluded.is_none()
+            && self.upcoming_repetition(board)
+        {
+            if beta <= 0 {
+                return 0;
+            }
+            return self
+                .negamax_node(board, depth, 0, beta, ply, excluded)
+                .max(0);
+        }
+        self.negamax_node(board, depth, alpha, beta, ply, excluded)
+    }
+
+    /// [`negamax`](Self::negamax) without the upcoming-repetition window.
+    fn negamax_node(
         &mut self,
         board: &mut Board,
         mut depth: i32,
@@ -2072,6 +2106,74 @@ impl SearchEngine {
         false
     }
 
+    /// True if the side to move can make one reversible move that repeats a position of the
+    /// path, which the repetition rules would then score as a draw: an earlier position of the
+    /// searched line, or one of the game that has already occurred before (so that this would
+    /// be its third time). The positions are found by a hash lookup, see [`cuckoo`].
+    fn upcoming_repetition(&self, board: &Board) -> bool {
+        let n = self.path.len();
+        let reach = (board.halfmove_clock() as usize).min(n.saturating_sub(self.null_floor));
+        // The position one ply back is the opponent's, and can't be reached by one move of ours.
+        if reach < 3 {
+            return false;
+        }
+        let hash = board.position_hash();
+        let floor = n - reach;
+        let mut dist = 3;
+        while dist <= reach {
+            let idx = n - dist;
+            if let Some(mv) = cuckoo::CUCKOO.find(hash ^ self.path[idx])
+                && self.reversible_move_is_open(board, &mv)
+                && (idx >= self.path_root || self.occurred_before(idx, floor))
+            {
+                return true;
+            }
+            dist += 2;
+        }
+        false
+    }
+
+    /// True if the side to move has the piece of `mv` on one of its two squares, the other is
+    /// empty, and nothing stands between them.
+    fn reversible_move_is_open(&self, board: &Board, mv: &cuckoo::Reversible) -> bool {
+        let (from, to, piece) = match (board.piece_at(mv.a), board.piece_at(mv.b)) {
+            (Some(piece), None) => (mv.a, mv.b, piece),
+            (None, Some(piece)) => (mv.b, mv.a, piece),
+            _ => return false,
+        };
+        if piece.color != board.side_to_move() || piece.piece_type != mv.piece_type {
+            return false;
+        }
+        let empty = Bitboard(0);
+        let between = match mv.piece_type {
+            PieceType::Bishop | PieceType::Rook | PieceType::Queen => {
+                let (fb, tb) = (Bitboard(1 << from.index()), Bitboard(1 << to.index()));
+                let diagonal = ATTACK_TABLE.bishop_attacks(from, empty).is_set(to);
+                if diagonal {
+                    ATTACK_TABLE.bishop_attacks(from, tb) & ATTACK_TABLE.bishop_attacks(to, fb)
+                } else {
+                    ATTACK_TABLE.rook_attacks(from, tb) & ATTACK_TABLE.rook_attacks(to, fb)
+                }
+            }
+            _ => empty,
+        };
+        (between & board.all_pieces()).is_empty()
+    }
+
+    /// True if the position at `path[idx]` has an earlier occurrence on the path, at an even
+    /// distance back and not before `floor`.
+    fn occurred_before(&self, idx: usize, floor: usize) -> bool {
+        let hash = self.path[idx];
+        let mut earlier = idx;
+        while earlier >= floor + 2 {
+            earlier -= 2;
+            if self.path[earlier] == hash {
+                return true;
+            }
+        }
+        false
+    }
+
     /// First move of the current principal variation, if any.
     fn pv_first_move(&self) -> Option<Move> {
         if self.pv_len[0] > 0 {
@@ -3113,6 +3215,107 @@ mod tests {
         let mv = find_move(&board, "f6g8");
         assert!(board.make_move(mv));
         assert!(engine.is_repetition(&board, board.position_hash()));
+    }
+
+    /// Walk `moves` from `board` the way the search does: push the position being left.
+    fn walk_path(engine: &mut SearchEngine, board: &mut Board, moves: &[&str]) {
+        for m in moves {
+            engine.path.push(board.position_hash());
+            let mv = find_move(board, m);
+            assert!(board.make_move(mv), "illegal test move {m}");
+        }
+    }
+
+    #[test]
+    fn upcoming_repetition_sees_a_knight_that_can_go_home() {
+        let mut board = Board::starting_position();
+        let mut engine = SearchEngine::new();
+        engine.seed_path(&board);
+        // After 1.Nf3 Nf6 white to move cannot repeat; after 2.Ng1 black can play ...Ng8 and
+        // reach the start position again.
+        walk_path(&mut engine, &mut board, &["g1f3", "g8f6"]);
+        assert!(!engine.upcoming_repetition(&board));
+        walk_path(&mut engine, &mut board, &["f3g1"]);
+        assert!(engine.upcoming_repetition(&board));
+    }
+
+    #[test]
+    fn upcoming_repetition_sees_a_rook_that_can_go_back_along_the_file() {
+        // Black king shuffles e7-e8-e7 while the rook goes a1-a5; Ra5-a1 then repeats the root.
+        let mut board = Board::from_fen("8/4k3/8/8/8/8/8/R3K3 b - - 0 1").unwrap();
+        let mut engine = SearchEngine::new();
+        engine.seed_path(&board);
+        walk_path(&mut engine, &mut board, &["e7e8", "a1a5", "e8e7"]);
+        assert!(engine.upcoming_repetition(&board));
+        // Nothing to repeat to after a pass: the positions before it were never followed.
+        let floor = engine.path.len();
+        engine.null_floor = floor;
+        assert!(!engine.upcoming_repetition(&board));
+    }
+
+    #[test]
+    fn a_reversible_move_is_open_only_for_a_free_path_and_the_side_to_move() {
+        let engine = SearchEngine::new();
+        let sq = |s: &str| crate::Square::from_algebraic(s).unwrap();
+        let rook = |a: &str, b: &str| cuckoo::Reversible {
+            piece_type: PieceType::Rook,
+            a: sq(a),
+            b: sq(b),
+        };
+        let board = Board::from_fen("4k3/8/8/8/8/8/8/R3K3 w - - 0 1").unwrap();
+        // Either way round, along an empty file.
+        assert!(engine.reversible_move_is_open(&board, &rook("a1", "a5")));
+        assert!(engine.reversible_move_is_open(&board, &rook("a5", "a1")));
+        // Wrong piece type, no piece, or both squares taken.
+        let bishop = cuckoo::Reversible {
+            piece_type: PieceType::Bishop,
+            ..rook("a1", "a5")
+        };
+        assert!(!engine.reversible_move_is_open(&board, &bishop));
+        assert!(!engine.reversible_move_is_open(&board, &rook("b1", "b5")));
+        assert!(!engine.reversible_move_is_open(&board, &rook("a1", "e1")));
+        // A piece in the way, or the other side's piece.
+        let blocked = Board::from_fen("4k3/8/8/8/8/n7/8/R3K3 w - - 0 1").unwrap();
+        assert!(!engine.reversible_move_is_open(&blocked, &rook("a1", "a5")));
+        let black_to_move = Board::from_fen("4k3/8/8/8/8/8/8/R3K3 b - - 0 1").unwrap();
+        assert!(!engine.reversible_move_is_open(&black_to_move, &rook("a1", "a5")));
+    }
+
+    #[test]
+    fn upcoming_repetition_needs_a_second_occurrence_for_a_game_position() {
+        // After 1.Nf3 Nf6 2.Ng1 the start position has occurred once: ...Ng8 is its second.
+        let root = play(&["g1f3", "g8f6", "f3g1"]);
+        let mut engine = SearchEngine::new();
+        engine.seed_path(&root);
+        assert!(!engine.upcoming_repetition(&root));
+        // After 3.Nf3 Nf6 4.Ng1 it has occurred twice: ...Ng8 would be the third.
+        let root = play(&["g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6", "f3g1"]);
+        let mut engine = SearchEngine::new();
+        engine.seed_path(&root);
+        assert!(engine.upcoming_repetition(&root));
+    }
+
+    #[test]
+    fn upcoming_repetition_is_no_cycle_after_an_irreversible_move() {
+        let root = play(&[
+            "g1f3", "g8f6", "f3g1", "f6g8", "e2e4", "e7e5", "f1c4", "f8c5", "c4f1",
+        ]);
+        let mut engine = SearchEngine::new();
+        engine.seed_path(&root);
+        assert!(!engine.upcoming_repetition(&root));
+    }
+
+    #[test]
+    fn a_node_that_can_repeat_scores_no_worse_than_a_draw() {
+        let mut board = Board::starting_position();
+        let mut engine = SearchEngine::new();
+        engine.seed_path(&board);
+        walk_path(&mut engine, &mut board, &["g1f3", "g8f6", "f3g1"]);
+        // Black can play ...Ng8: against a window entirely below a draw the node is a fail
+        // high, answered without a search.
+        let ply = engine.path.len() as u8;
+        assert_eq!(engine.negamax(&mut board, 4, -300, -50, ply, None), 0);
+        assert_eq!(engine.stats.nodes, 0);
     }
 
     #[test]

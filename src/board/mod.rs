@@ -8,7 +8,7 @@ use crate::types::castling::CastlingRights;
 mod make_move;
 pub use make_move::BoardState;
 
-mod zobrist;
+pub(crate) mod zobrist;
 use zobrist::zobrist_piece_hash;
 
 mod fen;
