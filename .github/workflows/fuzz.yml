@@ -32,7 +32,7 @@ permissions:
 
 env:
   # A dated nightly and a fixed cargo-fuzz: a red run is then a finding, not a new compiler.
-  NIGHTLY: nightly-2026-11-27
+  NIGHTLY: nightly-2026-11-28
   CARGO_FUZZ: 0.13.2
 
 jobs:
