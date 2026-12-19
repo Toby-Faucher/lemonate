@@ -5,6 +5,7 @@ pub mod eval;
 pub mod magic;
 pub mod nnue;
 pub mod search;
+pub mod syzygy;
 pub mod types;
 pub mod uci;
 

@@ -55,7 +55,9 @@ use crate::Board;
 use crate::board::BoardState;
 use crate::board::{Move, MoveType};
 use crate::nnue::NnueStack;
+use crate::syzygy::SyzygyConfig;
 use crate::types::PieceType;
+use crate::types::castling::CastlingRights;
 use correction::CorrectionHistory;
 use fixed_list::FixedList;
 use params::tp;
@@ -66,6 +68,12 @@ pub const MATE_SCORE: i32 = 100_000;
 
 /// Value representing infinity for alpha-beta bounds.
 pub const INFINITY: i32 = MATE_SCORE + 1000;
+
+/// Score of a tablebase win at the root (less the ply it is found at): above any evaluation,
+/// below the mate range, so it never prints or ages as a mate.
+pub const TB_WIN_SCORE: i32 = MATE_SCORE - 1000;
+const _: () = assert!(TB_WIN_SCORE - MAX_DEPTH as i32 > 30_000);
+const _: () = assert!(TB_WIN_SCORE < MATE_SCORE - 500);
 
 /// Maximum search depth.
 pub const MAX_DEPTH: u8 = 128;
@@ -211,6 +219,8 @@ pub struct SearchStats {
     pub seldepth: u8,
     /// Transposition table fill in permille (0-1000), sampled when the iteration finished.
     pub hashfull: u16,
+    /// Successful Syzygy probes (UCI `tbhits`).
+    pub tb_hits: u64,
 }
 
 impl SearchStats {
@@ -326,6 +336,11 @@ pub struct SearchEngine {
     discrepancies: [u8; PV_SIZE + 2],
     /// MultiPV lines of the last finished iteration.
     prev_lines: Vec<PvLine>,
+    /// Syzygy tablebases for this search (from `SearchLimits`).
+    syzygy: Option<SyzygyConfig>,
+    /// Probe WDL in the search at nodes with at most this many pieces; 0 = never (no tables,
+    /// or the root itself was resolved by the tables).
+    tb_max_pieces: u32,
 }
 
 impl SearchEngine {
@@ -358,6 +373,8 @@ impl SearchEngine {
             double_exts: [0; PV_SIZE + 2],
             discrepancies: [0; PV_SIZE + 2],
             prev_lines: Vec::new(),
+            syzygy: None,
+            tb_max_pieces: 0,
         }
     }
 
@@ -494,6 +511,7 @@ impl SearchEngine {
         self.info_sink = limits.info_sink.clone();
         self.multipv = limits.multipv.max(1);
         self.prev_lines.clear();
+        self.syzygy = limits.syzygy.clone();
 
         // Age history table for fresh search.
         self.history.age();
@@ -535,6 +553,7 @@ impl SearchEngine {
         self.info_sink = limits.info_sink.clone();
         self.multipv = limits.multipv.max(1);
         self.prev_lines.clear();
+        self.syzygy = limits.syzygy.clone();
 
         // Age history table for fresh search.
         self.history.age();
@@ -566,6 +585,10 @@ impl SearchEngine {
         board.enable_history();
         self.seed_path(&board);
         self.nnue.reset(&board);
+        self.tb_max_pieces = self.syzygy.as_ref().map_or(0, SyzygyConfig::max_pieces);
+        if self.tb_max_pieces > 0 {
+            self.tb_filter_root(&mut board);
+        }
 
         let max_depth = max_depth.unwrap_or(MAX_DEPTH).max(1);
         // Helpers with a stagger above the cap still search the cap.
@@ -1012,6 +1035,51 @@ impl SearchEngine {
             }
         }
 
+        // Syzygy WDL probe: exact for a position just after a capture or pawn move (the 50-move
+        // count at 0) without castling rights. A win or loss cuts when it settles the window;
+        // a draw always does. At a PV node that does not cut, a win is a floor for the score
+        // and a loss a cap (`INFINITY` / `-INFINITY` when nothing was probed: no effect).
+        let mut tb_floor = -INFINITY;
+        let mut tb_cap = INFINITY;
+        if ply > 0
+            && excluded.is_none()
+            && self.tb_max_pieces > 0
+            && board.halfmove_clock() == 0
+            && board.all_pieces().count_pieces() <= self.tb_max_pieces
+            && board.castling_rights() == CastlingRights::none()
+            && let Some(wdl) = self
+                .syzygy
+                .as_ref()
+                .and_then(|tb| tb.tablebase.probe_wdl(board))
+        {
+            self.stats.tb_hits += 1;
+            let (score, bound) = match wdl {
+                2 => (TB_WIN_SCORE - ply as i32, EntryType::LowerBound),
+                -2 => (-TB_WIN_SCORE + ply as i32, EntryType::UpperBound),
+                // Cursed wins and blessed losses are draws under the 50-move rule; a nudge
+                // keeps the side with the extra chances interested.
+                w => (2 * w, EntryType::Exact),
+            };
+            let cuts = match bound {
+                EntryType::Exact => true,
+                EntryType::LowerBound => score >= beta,
+                EntryType::UpperBound => score <= alpha,
+            };
+            if cuts {
+                let tb_depth = (depth + 6).min(MAX_DEPTH as i32 - 1) as u8;
+                self.tt_store(hash, score, tb_depth, bound, None, None);
+                return score;
+            }
+            if is_pv {
+                if bound == EntryType::LowerBound {
+                    tb_floor = score;
+                    alpha = alpha.max(score);
+                } else {
+                    tb_cap = score;
+                }
+            }
+        }
+
         if self.move_buffers.len() <= ply as usize {
             self.move_buffers.resize_with(ply as usize + 1, Vec::new);
         }
@@ -1204,7 +1272,7 @@ impl SearchEngine {
             None => false,
         };
 
-        let mut best_score = -INFINITY;
+        let mut best_score = tb_floor;
         // The highest score a futility-pruned move could have (see the pruning below). It
         // bounds only what this node stores and learns from, never the score it returns.
         let mut pruned_bound = -INFINITY;
@@ -1482,6 +1550,8 @@ impl SearchEngine {
                 }
             }
         }
+
+        best_score = best_score.min(tb_cap);
 
         // Store result in transposition table with adjusted mate score.
         let entry_type = if best_score <= original_alpha {
@@ -2050,6 +2120,62 @@ impl SearchEngine {
             .extend_from_slice(&history[history.len() - reach..]);
         self.path_root = self.path.len();
         self.null_floor = 0;
+    }
+
+    /// Root in the tablebases: keep only the root moves with the best DTZ rank (WDL rank when a
+    /// DTZ table is missing), within `searchmoves`. With DTZ the search then probes no more
+    /// (the root moves already keep the result); with WDL only it probes on while winning.
+    fn tb_filter_root(&mut self, board: &mut Board) {
+        let Some(cfg) = self.syzygy.clone() else {
+            return;
+        };
+        if board.all_pieces().count_pieces() > self.tb_max_pieces
+            || board.castling_rights() != CastlingRights::none()
+        {
+            return;
+        }
+        let root = board.position_hash();
+        let has_repeated = self
+            .path
+            .iter()
+            .enumerate()
+            .any(|(i, &h)| h == root || self.path[i + 1..].contains(&h));
+        let tb = &cfg.tablebase;
+        let (ranked, dtz) = match tb.rank_root_moves_dtz(board, has_repeated) {
+            Some(r) => (r, true),
+            None => match tb.rank_root_moves_wdl(board) {
+                Some(r) => (r, false),
+                None => return,
+            },
+        };
+        self.stats.tb_hits += ranked.len() as u64;
+        let in_restriction = |mv: &Move| {
+            self.root_moves
+                .as_ref()
+                .is_none_or(|r| r.iter().any(|rm| is_same_move(rm, mv)))
+        };
+        let mut allowed: Vec<(Move, i32)> = ranked
+            .iter()
+            .copied()
+            .filter(|(mv, _)| in_restriction(mv))
+            .collect();
+        if allowed.is_empty() {
+            // `searchmoves` names no legal move: the search ignores it, so do we.
+            allowed = ranked;
+        }
+        let Some(best) = allowed.iter().map(|&(_, r)| r).max() else {
+            return;
+        };
+        self.root_moves = Some(
+            allowed
+                .into_iter()
+                .filter(|&(_, r)| r == best)
+                .map(|(mv, _)| mv)
+                .collect(),
+        );
+        if dtz || best <= 0 {
+            self.tb_max_pieces = 0;
+        }
     }
 
     /// True if the current position repeats an earlier one on the path.
