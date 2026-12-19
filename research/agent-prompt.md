@@ -3,7 +3,7 @@ You are attempting one engine-improvement hypothesis for the lemonate chess engi
 - Experiment: {{ID}}
 - Work only in this git worktree: {{WORKTREE}} (branch `exp/{{ID}}`)
 - Hypothesis file: {{EXPERIMENT}}/hypothesis.md. Fill in its three sections BEFORE editing any code.
-- Read first: {{REPO}}/CLAUDE.md (engine architecture) and {{RESEARCH}}/CATALOG.md (results so far, so you do not retry rejected ideas).
+- Read first: {{REPO}}/AGENTS.md (build, tests, repo layout; its research and SPRT sections are for whoever runs the gate, the rules below win) and {{RESEARCH}}/CATALOG.md (results so far, so you do not retry rejected ideas).
 
 Rules:
 
