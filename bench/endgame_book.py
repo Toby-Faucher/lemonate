@@ -2,12 +2,13 @@
 """Build an opening book of balanced 6-7 piece endgames from lemonate training records (32-byte records, see
 src/nnue/data.rs; e.g. the shards that `import-binpack` writes from Stockfish's binpack data).
 
-    endgame_book.py OUT.epd SHARD.bin... [--count 6000] [--max-score 150] [--pieces 6,7] [--seed 1]
+    endgame_book.py OUT.epd SHARD.bin... [--count 6000] [--min-score 0] [--max-score 150] [--pieces 6,7] [--seed 1]
 
 A record is side-to-move relative: the side to move is always White, so the EPD is "board w - - 0 1". A position is kept
-when it has the wanted number of pieces (kings included), its stored score is within +-MAX_SCORE (in the units of the
-records: Stockfish binpack units are about 3x Stockfish 15.1 centipawns, so the default 150 is about 50 cp) and its
-board is new. Records come in file order and the output is shuffled by `--seed`, so the same inputs give the same
+when it has the wanted number of pieces (kings included), its stored score has MIN_SCORE <= |score| <= MAX_SCORE (in
+the units of the records: Stockfish binpack units are about 3x Stockfish 15.1 centipawns, so the default 150 is about 50
+cp; `--min-score 250 --max-score 900` is a clear but not trivial advantage for one side, 80 to 300 cp) and its board is
+new. Records come in file order and the output is shuffled by `--seed`, so the same inputs give the same
 book. Used with `bench/sprt.py start ... --book OUT.epd` for endgame-only tests such as tablebases.
 """
 import argparse
@@ -42,7 +43,7 @@ def fen_board(occ, pcs):
     return "/".join(rows)
 
 
-def positions(path, pieces, max_score):
+def positions(path, pieces, max_score, min_score=0):
     """Yield (board key, FEN board) of the qualifying records of one file."""
     with open(path, "rb") as fh:
         while chunk := fh.read(32 * 65536):
@@ -52,7 +53,7 @@ def positions(path, pieces, max_score):
                 if n not in pieces:
                     continue
                 score = struct.unpack_from("<h", chunk, off + 24)[0]
-                if abs(score) > max_score:
+                if not min_score <= abs(score) <= max_score:
                     continue
                 pcs = chunk[off + 8:off + 24]
                 yield chunk[off:off + 24], fen_board(occ, pcs)
@@ -63,6 +64,7 @@ def main(argv=None):
     ap.add_argument("out")
     ap.add_argument("shards", nargs="+")
     ap.add_argument("--count", type=int, default=6000)
+    ap.add_argument("--min-score", type=int, default=0)
     ap.add_argument("--max-score", type=int, default=150)
     ap.add_argument("--pieces", default="6,7")
     ap.add_argument("--seed", type=int, default=1)
@@ -70,7 +72,7 @@ def main(argv=None):
     pieces = {int(x) for x in a.pieces.split(",")}
     seen, kept = set(), []
     for path in a.shards:
-        for key, fen in positions(path, pieces, a.max_score):
+        for key, fen in positions(path, pieces, a.max_score, a.min_score):
             if key in seen:
                 continue
             seen.add(key)
@@ -82,7 +84,7 @@ def main(argv=None):
     with open(a.out, "w") as fh:
         for fen in kept:
             fh.write(f"{fen} w - - 0 1\n")
-    print(f"{len(kept)} positions of {len(seen)} candidates, pieces {sorted(pieces)}, |score| <= {a.max_score}", file=sys.stderr)
+    print(f"{len(kept)} positions of {len(seen)} candidates, pieces {sorted(pieces)}, {a.min_score} <= |score| <= {a.max_score}", file=sys.stderr)
     return 0
 
 
