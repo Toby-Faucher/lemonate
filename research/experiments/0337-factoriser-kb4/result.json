@@ -1,0 +1,22 @@
+{
+  "status": "inconclusive",
+  "baseline_commit": "d870327",
+  "candidate_commit": "6034d73",
+  "reason": "stopped by hand after seed 1 of 4 (ramp-down): K=4 king buckets with the factoriser, trained for 5 epochs because the factoriser trainer is 3.9x slower, against a 10-epoch main net: -7.7 +/- 22.2 (blocks) in 1000 games per side, +1.4% CPU per node; a 5-epoch net against a 10-epoch one is not a test of the factoriser",
+  "sprt": {
+    "games": 2000,
+    "elo": -7.7,
+    "elo_err": 25.4,
+    "verdict": "not an SPRT: 1000 games each against one anchor, one seed of four"
+  },
+  "external_ab": {
+    "anchor": 2700,
+    "games_each": 1000,
+    "runs": [
+      {"seed": 20270301, "difference": -7.7, "error95": 25.4}
+    ],
+    "net14v768sf2": {"wins": 387, "losses": 310, "draws": 303, "elo": 26.8, "error95": 18.0},
+    "net14v768kb4f": {"wins": 373, "losses": 318, "draws": 309, "elo": 19.1, "error95": 17.9},
+    "difference_by_opening_blocks": {"elo": -7.7, "error95": 22.2, "openings": 500}
+  }
+}
