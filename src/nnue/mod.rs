@@ -579,6 +579,8 @@ const fn head_bucket_bytes(h: u64) -> u64 {
 #[derive(Clone)]
 #[repr(C, align(64))]
 pub struct Head {
+    /// `l1_weights` rearranged for [`simd::l1`] (see [`simd::L1Chunks`]).
+    l1_chunks: [simd::L1Chunks; BUCKETS],
     l1_weights: [[[i8; HIDDEN]; L1]; BUCKETS],
     l1_bias: [[i32; L1]; BUCKETS],
     l2_weights: [[[i8; L1]; L2]; BUCKETS],
@@ -596,7 +598,7 @@ impl Head {
     fn forward(&self, simd: Simd, us: &Row, them: &Row, bucket: usize) -> i32 {
         let mut x = simd::Bytes([0; HIDDEN]);
         simd::pairwise(simd, us, them, &mut x);
-        let z1 = simd::l1(simd, &x, &self.l1_weights[bucket], &self.l1_bias[bucket]);
+        let z1 = simd::l1(simd, &x, &self.l1_chunks[bucket], &self.l1_bias[bucket]);
         let h1 = z1.map(crelu);
         let z2 = simd::l2(simd, &h1, &self.l2_pairs[bucket], &self.l2_bias[bucket]);
         let h2 = z2.map(crelu);
@@ -625,6 +627,7 @@ impl Head {
             for row in head.l1_weights[b].iter_mut() {
                 read_i8s(&mut rest, row);
             }
+            simd::l1_chunks(&head.l1_weights[b], &mut head.l1_chunks[b]);
             read_i32s(&mut rest, &mut head.l1_bias[b]);
             for row in head.l2_weights[b].iter_mut() {
                 read_i8s(&mut rest, row);
@@ -2767,14 +2770,19 @@ mod tests {
                 x.0 = [Q_ACT as u8; HIDDEN];
             }
             let bias: [i32; L1] = std::array::from_fn(|_| rng.next() as i32 >> 8);
-            let want = simd::l1(Simd::Scalar, &x, &w, &bias);
+            let plain: [i32; L1] = std::array::from_fn(|j| {
+                let sum = |(&x, &w): (&u8, &i8)| i32::from(x) * i32::from(w);
+                bias[j] + x.0.iter().zip(&w[j]).map(sum).sum::<i32>()
+            });
+            let mut w1 = [[0; simd::CHUNK * L1]; simd::CHUNKS];
+            simd::l1_chunks(&w, &mut w1);
             for simd in kernels() {
                 let mut y = simd::Bytes([0; HIDDEN]);
                 simd::pairwise(simd, &us, &them, &mut y);
                 if round % 3 == 0 {
                     assert!(x.0 == y.0, "{simd:?}: pairwise products differ");
                 }
-                assert_eq!(simd::l1(simd, &x, &w, &bias), want, "{simd:?}: L1 differs");
+                assert_eq!(simd::l1(simd, &x, &w1, &bias), plain, "{simd:?}: L1 differs");
                 let h: [u8; L1] = std::array::from_fn(|i| x.0[i * 7 % HIDDEN]);
                 let w2: [[i8; L1]; L2] =
                     std::array::from_fn(|j| w[j % L1][..L1].try_into().unwrap());
