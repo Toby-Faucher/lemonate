@@ -92,6 +92,9 @@ impl ScoredMove {
 /// the killer/history tables (killer moves are copied out at construction,
 /// history scores are folded into `score` eagerly), so the search loop can
 /// freely use `&mut` board and tables while iterating.
+///
+/// It is 3 KB, so the search makes an [`empty`](Self::empty) one in place and
+/// [`fill`](Self::fill)s it there: returning a filled one copied all of it at every node.
 pub struct MoveOrderer {
     /// Scored moves: only as many slots as there are moves are ever written.
     moves: ScoredMoves,
@@ -122,19 +125,42 @@ impl MoveOrderer {
         history: &HistoryTable,
         continuations: &[&PieceToScores],
     ) -> Self {
-        debug_assert!(moves.len() <= MAX_MOVES);
-        let mut orderer = Self {
+        let mut orderer = Self::empty();
+        orderer.fill(board, moves, hash_move, killers, history, continuations);
+        orderer
+    }
+
+    /// An orderer without moves. Writes nothing to the buffer.
+    #[inline(always)]
+    pub fn empty() -> Self {
+        Self {
             moves: ScoredMoves::new(),
             current: 0,
-            hash_move,
-            killers,
-        };
+            hash_move: None,
+            killers: [None; KILLERS_PER_PLY],
+        }
+    }
+
+    /// Take over `moves` and score them (arguments as for [`new`](Self::new)).
+    pub fn fill(
+        &mut self,
+        board: &Board,
+        moves: &[Move],
+        hash_move: Option<Move>,
+        killers: [Option<Move>; KILLERS_PER_PLY],
+        history: &HistoryTable,
+        continuations: &[&PieceToScores],
+    ) {
+        debug_assert!(moves.len() <= MAX_MOVES);
+        self.moves.clear();
+        self.current = 0;
+        self.hash_move = hash_move;
+        self.killers = killers;
         for mv in moves.iter().take(MAX_MOVES) {
-            let pushed = orderer.moves.push(ScoredMove::new(*mv, 0));
+            let pushed = self.moves.push(ScoredMove::new(*mv, 0));
             debug_assert!(pushed);
         }
-        orderer.score_moves(board, history, continuations);
-        orderer
+        self.score_moves(board, history, continuations);
     }
 
     /// Score all moves for ordering.

@@ -16,6 +16,7 @@
 //! returns, to measure or test a lower one on a faster CPU.
 
 use super::{HIDDEN, L1, L2, PAIR_SHIFT, QA};
+use std::mem::MaybeUninit;
 
 /// One accumulator, or one feature weight row.
 pub type Row = [i16; HIDDEN];
@@ -226,9 +227,14 @@ fn screlu_dot_scalar(x: &Row, w: &[i16]) -> i32 {
 /// The dense head's input from the side to move's accumulator `us` and the other one, `them`:
 /// for each, `(a * b + 256) >> PAIR_SHIFT` with `a = clamp(x[i], 0, QA)` and
 /// `b = clamp(x[i + HIDDEN / 2], 0, QA)` for `i` in `0..HIDDEN / 2` (the product / 512, rounded
-/// to nearest, at most 127); `us`'s products first.
+/// to nearest, at most 127); `us`'s products first. Fills `out` and returns it.
 #[inline]
-pub fn pairwise(simd: Simd, us: &Row, them: &Row, out: &mut Bytes) {
+pub fn pairwise<'a>(
+    simd: Simd,
+    us: &Row,
+    them: &Row,
+    out: &'a mut MaybeUninit<Bytes>,
+) -> &'a mut Bytes {
     match simd {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the CPU has SSE4.1 and SSSE3 (`Simd::detect`).
@@ -238,10 +244,13 @@ pub fn pairwise(simd: Simd, us: &Row, them: &Row, out: &mut Bytes) {
         Simd::Avx2 | Simd::AvxVnni => unsafe { x86::pairwise(us, them, out) },
         _ => pairwise_scalar(us, them, out),
     }
+    // SAFETY: every kernel writes all `HIDDEN` bytes.
+    unsafe { out.assume_init_mut() }
 }
 
-fn pairwise_scalar(us: &Row, them: &Row, out: &mut Bytes) {
+fn pairwise_scalar(us: &Row, them: &Row, out: &mut MaybeUninit<Bytes>) {
     const HALF: usize = HIDDEN / 2;
+    let out = out.write(Bytes([0; HIDDEN]));
     for (p, acc) in [us, them].into_iter().enumerate() {
         for i in 0..HALF {
             let a = i32::from(acc[i]).clamp(0, QA);
@@ -410,7 +419,7 @@ mod x86 {
         screlu_pair_vnni<>(us: &Row, them: &Row, w: &[i16; 2 * HIDDEN]) -> (i32, i32),
         screlu_pair_vnni_body);
     entry!("avx2", target_feature = "avx2",
-        pairwise<>(us: &Row, them: &Row, out: &mut Bytes),
+        pairwise<>(us: &Row, them: &Row, out: &mut MaybeUninit<Bytes>),
         pairwise_body);
     entry!("avx2", target_feature = "avx2",
         l1_avx2<>(x: &Bytes, w: &L1Chunks, bias: &[i32; L1]) -> [i32; L1],
@@ -435,7 +444,7 @@ mod x86 {
         screlu_pair_sse<>(us: &Row, them: &Row, w: &[i16; 2 * HIDDEN]) -> (i32, i32),
         screlu_pair_sse_body);
     entry!("ssse3,sse4.1", all(target_feature = "ssse3", target_feature = "sse4.1"),
-        pairwise_sse<>(us: &Row, them: &Row, out: &mut Bytes),
+        pairwise_sse<>(us: &Row, them: &Row, out: &mut MaybeUninit<Bytes>),
         pairwise_sse_body);
     entry!("ssse3,sse4.1", all(target_feature = "ssse3", target_feature = "sse4.1"),
         l1_sse<>(x: &Bytes, w: &L1Chunks, bias: &[i32; L1]) -> [i32; L1],
@@ -673,7 +682,7 @@ mod x86 {
     }
 
     #[inline(always)]
-    unsafe fn pairwise_body(us: &Row, them: &Row, out: &mut Bytes) {
+    unsafe fn pairwise_body(us: &Row, them: &Row, out: &mut MaybeUninit<Bytes>) {
         const HALF: usize = HIDDEN / 2;
         // SAFETY: every load is register `reg < REGS` of a row and every store 32 bytes at
         // `p * HALF + k * PAIR_STEP + 32 <= HIDDEN`; the caller has AVX2.
@@ -696,7 +705,10 @@ mod x86 {
                     let packed =
                         _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi16(p0, p1));
                     _mm256_storeu_si256(
-                        out.0.as_mut_ptr().add(p * HALF + k * PAIR_STEP).cast(),
+                        out.as_mut_ptr()
+                            .cast::<u8>()
+                            .add(p * HALF + k * PAIR_STEP)
+                            .cast(),
                         packed,
                     );
                 }
@@ -782,11 +794,7 @@ mod x86 {
     /// lane, times the chunk's weights. `VNNI` picks `vpdpbusd` or `vpmaddubsw` + `vpmaddwd`
     /// (by 1) + `vpaddd`.
     #[inline(always)]
-    unsafe fn l1_body<const VNNI: bool>(
-        x: &Bytes,
-        w: &L1Chunks,
-        bias: &[i32; L1],
-    ) -> [i32; L1] {
+    unsafe fn l1_body<const VNNI: bool>(x: &Bytes, w: &L1Chunks, bias: &[i32; L1]) -> [i32; L1] {
         let mut out = [0i32; L1];
         // SAFETY: the loads of `x` are 32 bytes at `r * BYTE_LANES + 32 <= HIDDEN`; the weight
         // loads are the `L1_REGS` registers of row `c < CHUNKS`, and the bias loads and stores
@@ -1054,7 +1062,7 @@ mod x86 {
     }
 
     #[inline(always)]
-    unsafe fn pairwise_sse_body(us: &Row, them: &Row, out: &mut Bytes) {
+    unsafe fn pairwise_sse_body(us: &Row, them: &Row, out: &mut MaybeUninit<Bytes>) {
         const HALF: usize = HIDDEN / 2;
         // SAFETY: every load is register `reg < REGS_SSE` of a row and every store 16 bytes at
         // `p * HALF + k * PAIR_STEP_SSE + 16 <= HIDDEN`; the caller has SSSE3.
@@ -1072,7 +1080,10 @@ mod x86 {
                     let p1 = _mm_mulhrs_epi16(_mm_slli_epi16::<6>(a1), b1);
                     // No lane interleave at 128 bits: `packuswb` keeps the order.
                     _mm_storeu_si128(
-                        out.0.as_mut_ptr().add(p * HALF + k * PAIR_STEP_SSE).cast(),
+                        out.as_mut_ptr()
+                            .cast::<u8>()
+                            .add(p * HALF + k * PAIR_STEP_SSE)
+                            .cast(),
                         _mm_packus_epi16(p0, p1),
                     );
                 }

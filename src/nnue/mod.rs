@@ -28,6 +28,7 @@ use crate::board::{Move, MoveType, NO_ROOK};
 use crate::{Bitboard, Board, Color, Piece, PieceType, Square};
 use simd::{MAX_ROWS, Row, Simd};
 use std::io::Read;
+use std::mem::MaybeUninit;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, RwLock};
 
@@ -596,9 +597,9 @@ impl Head {
     /// accumulator `us` and the other one, `them`.
     #[inline]
     fn forward(&self, simd: Simd, us: &Row, them: &Row, bucket: usize) -> i32 {
-        let mut x = simd::Bytes([0; HIDDEN]);
-        simd::pairwise(simd, us, them, &mut x);
-        let z1 = simd::l1(simd, &x, &self.l1_chunks[bucket], &self.l1_bias[bucket]);
+        let mut x = MaybeUninit::uninit();
+        let x = simd::pairwise(simd, us, them, &mut x);
+        let z1 = simd::l1(simd, x, &self.l1_chunks[bucket], &self.l1_bias[bucket]);
         let h1 = z1.map(crelu);
         let z2 = simd::l2(simd, &h1, &self.l2_pairs[bucket], &self.l2_bias[bucket]);
         let h2 = z2.map(crelu);
@@ -2828,8 +2829,8 @@ mod tests {
         let mut rng = Rng(0x5eed);
         for round in 0..200 {
             let (us, them) = (rng.row(), rng.row());
-            let mut x = simd::Bytes([0; HIDDEN]);
-            simd::pairwise(Simd::Scalar, &us, &them, &mut x);
+            let mut x = MaybeUninit::uninit();
+            let x = simd::pairwise(Simd::Scalar, &us, &them, &mut x);
             assert!(x.0.iter().all(|&v| i32::from(v) <= Q_ACT));
             let mut w = [[0i8; HIDDEN]; L1];
             for (j, row) in w.iter_mut().enumerate() {
@@ -2858,12 +2859,12 @@ mod tests {
             let mut w1 = [[0; simd::CHUNK * L1]; simd::CHUNKS];
             simd::l1_chunks(&w, &mut w1);
             for simd in kernels() {
-                let mut y = simd::Bytes([0; HIDDEN]);
-                simd::pairwise(simd, &us, &them, &mut y);
+                let mut y = MaybeUninit::uninit();
+                let y = simd::pairwise(simd, &us, &them, &mut y);
                 if round % 3 == 0 {
                     assert!(x.0 == y.0, "{simd:?}: pairwise products differ");
                 }
-                assert_eq!(simd::l1(simd, &x, &w1, &bias), plain, "{simd:?}: L1 differs");
+                assert_eq!(simd::l1(simd, x, &w1, &bias), plain, "{simd:?}: L1 differs");
                 let h: [u8; L1] = std::array::from_fn(|i| x.0[i * 7 % HIDDEN]);
                 let w2: [[i8; L1]; L2] =
                     std::array::from_fn(|j| w[j % L1][..L1].try_into().unwrap());
@@ -2900,7 +2901,11 @@ mod tests {
                 let mut board = Board::from_fen(fen).unwrap();
                 for mv in board.generate_legal_moves() {
                     let undo = board.do_move(mv);
-                    assert_eq!(sorted.evaluate(&board), file.evaluate(&board), "{fen} {mv:?}");
+                    assert_eq!(
+                        sorted.evaluate(&board),
+                        file.evaluate(&board),
+                        "{fen} {mv:?}"
+                    );
                     board.undo_move(mv, undo);
                 }
                 let sums = |net: &Network| {

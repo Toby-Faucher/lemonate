@@ -1253,7 +1253,8 @@ impl SearchEngine {
         // The rest of the moves are generated and ordered only once the hash move (if searched
         // first) has failed to cut. The orderer is a stack buffer (no heap allocation) holding
         // copies of the moves and killers, so the loop can use &mut tables.
-        let mut orderer: Option<MoveOrderer> = None;
+        let mut orderer = MoveOrderer::empty();
+        let mut ordered = false;
         let mut pending_hash = hash_first;
 
         // Enforce UCI `searchmoves` restriction at the root.
@@ -1288,7 +1289,7 @@ impl SearchEngine {
             let mv = if let Some(hm) = pending_hash.take() {
                 hm
             } else {
-                if orderer.is_none() {
+                if !ordered {
                     if !generated {
                         self.generate_moves(board, ply);
                         generated = true;
@@ -1301,22 +1302,23 @@ impl SearchEngine {
                         .pawn_history
                         .row(self.pawn_bucket[ply as usize] as usize);
                     let rows = [one, two, pawn];
-                    orderer = Some(MoveOrderer::new(
+                    orderer.fill(
                         board,
                         &self.move_buffers[ply as usize],
                         hash_move,
                         killer_moves,
                         &self.history,
                         &rows,
-                    ));
+                    );
+                    ordered = true;
                 }
-                match orderer.as_mut().and_then(|o| o.next(board)) {
+                match orderer.next(board) {
                     Some(mv) => mv,
                     None => break,
                 }
             };
             // The orderer still ranks the hash move first; it was already searched.
-            if orderer.is_some() && hash_first == Some(mv) {
+            if ordered && hash_first == Some(mv) {
                 continue;
             }
             // Root restriction (pre-scanned above): skipped moves don't count.
