@@ -3500,4 +3500,43 @@ mod tests {
             r.score
         );
     }
+
+    #[test]
+    fn an_interrupted_iteration_plays_the_better_move_it_found() {
+        // Wherever the choice changes from one depth to the next, a search stopped one node
+        // before the end of the deeper iteration has already found the new move.
+        let mut changes = 0;
+        for fen in [
+            "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1",
+            "r1b1k2r/ppppnppp/2n2q2/2b5/3NP3/2P1B3/PP3PPP/RN1QKB1R w KQkq - 0 1",
+        ] {
+            let board = Board::from_fen(fen).unwrap();
+            let search = |limits| SearchEngine::new().search(&board, limits);
+            let mut shallow = search(SearchLimits::depth(1));
+            for depth in 2..=9 {
+                let full = search(SearchLimits::depth(depth));
+                if full.best_move != shallow.best_move {
+                    changes += 1;
+                    let limit = full.stats.total_nodes() - 1;
+                    let cut = search(SearchLimits::infinite().with_nodes(limit));
+                    assert_eq!(
+                        cut.depth,
+                        depth - 1,
+                        "{fen}: depth {depth} was not cut short"
+                    );
+                    assert_eq!(cut.best_move, full.best_move, "{fen}: depth {depth}");
+                    assert_eq!(
+                        cut.pv.first().copied(),
+                        cut.best_move,
+                        "{fen}: line of depth {depth}"
+                    );
+                }
+                shallow = full;
+            }
+        }
+        assert!(
+            changes > 0,
+            "no position changed its choice, so nothing was tested"
+        );
+    }
 }
