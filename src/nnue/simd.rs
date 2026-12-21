@@ -16,6 +16,7 @@
 //! returns, to measure or test a lower one on a faster CPU.
 
 use super::{HIDDEN, L1, L2, PAIR_SHIFT, QA};
+use std::mem::MaybeUninit;
 
 /// One accumulator, or one feature weight row.
 pub type Row = [i16; HIDDEN];
@@ -226,9 +227,14 @@ fn screlu_dot_scalar(x: &Row, w: &[i16]) -> i32 {
 /// The dense head's input from the side to move's accumulator `us` and the other one, `them`:
 /// for each, `(a * b + 256) >> PAIR_SHIFT` with `a = clamp(x[i], 0, QA)` and
 /// `b = clamp(x[i + HIDDEN / 2], 0, QA)` for `i` in `0..HIDDEN / 2` (the product / 512, rounded
-/// to nearest, at most 127); `us`'s products first.
+/// to nearest, at most 127); `us`'s products first. Fills `out` and returns it.
 #[inline]
-pub fn pairwise(simd: Simd, us: &Row, them: &Row, out: &mut Bytes) {
+pub fn pairwise<'a>(
+    simd: Simd,
+    us: &Row,
+    them: &Row,
+    out: &'a mut MaybeUninit<Bytes>,
+) -> &'a mut Bytes {
     match simd {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the CPU has SSE4.1 and SSSE3 (`Simd::detect`).
@@ -238,10 +244,13 @@ pub fn pairwise(simd: Simd, us: &Row, them: &Row, out: &mut Bytes) {
         Simd::Avx2 | Simd::AvxVnni => unsafe { x86::pairwise(us, them, out) },
         _ => pairwise_scalar(us, them, out),
     }
+    // SAFETY: every kernel writes all `HIDDEN` bytes.
+    unsafe { out.assume_init_mut() }
 }
 
-fn pairwise_scalar(us: &Row, them: &Row, out: &mut Bytes) {
+fn pairwise_scalar(us: &Row, them: &Row, out: &mut MaybeUninit<Bytes>) {
     const HALF: usize = HIDDEN / 2;
+    let out = out.write(Bytes([0; HIDDEN]));
     for (p, acc) in [us, them].into_iter().enumerate() {
         for i in 0..HALF {
             let a = i32::from(acc[i]).clamp(0, QA);
@@ -251,10 +260,32 @@ fn pairwise_scalar(us: &Row, them: &Row, out: &mut Bytes) {
     }
 }
 
-/// The dense head's first layer: `bias[j] + sum(x[i] * w[j][i])` for each of the `L1` neurons,
-/// exact in i32.
+/// Inputs of the dense head's first layer that are multiplied together: the four bytes of one i32
+/// lane of `vpmaddubsw` / `vpdpbusd`.
+pub const CHUNK: usize = 4;
+/// Chunks in the first layer's input.
+pub const CHUNKS: usize = HIDDEN / CHUNK;
+const _: () = assert!(HIDDEN.is_multiple_of(CHUNK * 8) && CHUNKS <= 256);
+
+/// The first layer's weights by input chunk: `w[c][CHUNK * j + k]` is neuron `j`'s weight from
+/// input `CHUNK * c + k`. A chunk whose inputs are all zero is skipped whole, and most are: the
+/// pairwise product of two clamped activations is zero unless both are positive.
+pub type L1Chunks = [[i8; CHUNK * L1]; CHUNKS];
+
+/// `w` (`[L1][HIDDEN]`, the file's order) as [`L1Chunks`], written to `out`.
+pub fn l1_chunks(w: &[[i8; HIDDEN]; L1], out: &mut L1Chunks) {
+    for (c, chunk) in out.iter_mut().enumerate() {
+        for (at, v) in chunk.iter_mut().enumerate() {
+            *v = w[at / CHUNK][CHUNK * c + at % CHUNK];
+        }
+    }
+}
+
+/// The dense head's first layer: `bias[j] + sum(x[i] * w[j][i])` for each of the `L1` neurons
+/// (`w` as [`L1Chunks`]), exact in i32. Only the chunks of `x` with a nonzero byte are read;
+/// every byte of `x` is at most 127.
 #[inline]
-pub fn l1(simd: Simd, x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1] {
+pub fn l1(simd: Simd, x: &Bytes, w: &L1Chunks, bias: &[i32; L1]) -> [i32; L1] {
     match simd {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the CPU has AVX2 and AVX-VNNI (`Simd::detect`).
@@ -269,15 +300,21 @@ pub fn l1(simd: Simd, x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i
     }
 }
 
-fn l1_scalar(x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1] {
-    std::array::from_fn(|j| {
-        bias[j]
-            + x.0
+fn l1_scalar(x: &Bytes, w: &L1Chunks, bias: &[i32; L1]) -> [i32; L1] {
+    let mut out = *bias;
+    for (x, w) in x.0.as_chunks::<CHUNK>().0.iter().zip(w) {
+        if *x == [0; CHUNK] {
+            continue;
+        }
+        for (o, w) in out.iter_mut().zip(w.as_chunks::<CHUNK>().0) {
+            *o += x
                 .iter()
-                .zip(&w[j])
+                .zip(w)
                 .map(|(&x, &w)| i32::from(x) * i32::from(w))
-                .sum::<i32>()
-    })
+                .sum::<i32>();
+        }
+    }
+    out
 }
 
 /// The dense head's second-layer weights arranged for `vpmaddwd`: `[k][r]` holds, for the
@@ -330,8 +367,9 @@ fn l2_scalar(h: &[u8; L1], w: &L2Pairs, bias: &[i32; L2]) -> [i32; L2] {
 /// kernels are the same algorithms on 128-bit registers (`ssse3,sse4.1`, the x86-64-v2 level).
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{Bytes, HIDDEN, L1, L2, L2Pairs, PAIR_SHIFT, QA, Row};
+    use super::{Bytes, CHUNK, CHUNKS, HIDDEN, L1, L1Chunks, L2, L2Pairs, PAIR_SHIFT, QA, Row};
     use std::arch::x86_64::*;
+    use std::mem::MaybeUninit;
 
     /// i16 lanes in a register.
     const LANES: usize = 16;
@@ -381,16 +419,16 @@ mod x86 {
         screlu_pair_vnni<>(us: &Row, them: &Row, w: &[i16; 2 * HIDDEN]) -> (i32, i32),
         screlu_pair_vnni_body);
     entry!("avx2", target_feature = "avx2",
-        pairwise<>(us: &Row, them: &Row, out: &mut Bytes),
+        pairwise<>(us: &Row, them: &Row, out: &mut MaybeUninit<Bytes>),
         pairwise_body);
     entry!("avx2", target_feature = "avx2",
-        l1_avx2<>(x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1],
+        l1_avx2<>(x: &Bytes, w: &L1Chunks, bias: &[i32; L1]) -> [i32; L1],
         l1_avx2_body);
     entry!("avx2", target_feature = "avx2",
         l2<>(h: &[u8; L1], w: &L2Pairs, bias: &[i32; L2]) -> [i32; L2],
         l2_body);
     entry!("avx2,avxvnni", all(target_feature = "avx2", target_feature = "avxvnni"),
-        l1_vnni<>(x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1],
+        l1_vnni<>(x: &Bytes, w: &L1Chunks, bias: &[i32; L1]) -> [i32; L1],
         l1_vnni_body);
 
     entry!("ssse3,sse4.1", all(target_feature = "ssse3", target_feature = "sse4.1"),
@@ -406,10 +444,10 @@ mod x86 {
         screlu_pair_sse<>(us: &Row, them: &Row, w: &[i16; 2 * HIDDEN]) -> (i32, i32),
         screlu_pair_sse_body);
     entry!("ssse3,sse4.1", all(target_feature = "ssse3", target_feature = "sse4.1"),
-        pairwise_sse<>(us: &Row, them: &Row, out: &mut Bytes),
+        pairwise_sse<>(us: &Row, them: &Row, out: &mut MaybeUninit<Bytes>),
         pairwise_sse_body);
     entry!("ssse3,sse4.1", all(target_feature = "ssse3", target_feature = "sse4.1"),
-        l1_sse<>(x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1],
+        l1_sse<>(x: &Bytes, w: &L1Chunks, bias: &[i32; L1]) -> [i32; L1],
         l1_sse_body);
     entry!("ssse3,sse4.1", all(target_feature = "ssse3", target_feature = "sse4.1"),
         l2_sse<>(h: &[u8; L1], w: &L2Pairs, bias: &[i32; L2]) -> [i32; L2],
@@ -629,9 +667,7 @@ mod x86 {
     const _: () = assert!((HIDDEN / 2).is_multiple_of(PAIR_STEP));
     /// u8 lanes in a register.
     const BYTE_LANES: usize = 32;
-    /// Neurons [`l1_body`] sums together (one `vphaddd` tree).
-    const L1_GROUP: usize = 4;
-    const _: () = assert!(HIDDEN.is_multiple_of(BYTE_LANES) && L1.is_multiple_of(L1_GROUP));
+    const _: () = assert!(HIDDEN.is_multiple_of(BYTE_LANES) && L1.is_multiple_of(8));
 
     /// Register `reg` of `row` clamped to `[0, QA]`.
     #[inline(always)]
@@ -646,7 +682,7 @@ mod x86 {
     }
 
     #[inline(always)]
-    unsafe fn pairwise_body(us: &Row, them: &Row, out: &mut Bytes) {
+    unsafe fn pairwise_body(us: &Row, them: &Row, out: &mut MaybeUninit<Bytes>) {
         const HALF: usize = HIDDEN / 2;
         // SAFETY: every load is register `reg < REGS` of a row and every store 32 bytes at
         // `p * HALF + k * PAIR_STEP + 32 <= HIDDEN`; the caller has AVX2.
@@ -655,9 +691,12 @@ mod x86 {
                 for k in 0..HALF / PAIR_STEP {
                     let reg = k * PAIR_STEP / LANES;
                     let (a0, a1) = (clamped(acc, reg), clamped(acc, reg + 1));
+                    // `b` keeps its negatives: `a` is at least 0, so their products round to 0
+                    // or less, and `vpackuswb` makes those 0.
+                    let qa = _mm256_set1_epi16(QA as i16);
                     let (b0, b1) = (
-                        clamped(acc, reg + HALF / LANES),
-                        clamped(acc, reg + HALF / LANES + 1),
+                        _mm256_min_epi16(load(acc, reg + HALF / LANES), qa),
+                        _mm256_min_epi16(load(acc, reg + HALF / LANES + 1), qa),
                     );
                     // `vpmulhrsw` gives ((a << 6) * b + 2^14) >> 15 = (a * b + 256) >> 9:
                     // a << 6 <= 16,320 fits i16 and the product is exact in its i32.
@@ -669,7 +708,10 @@ mod x86 {
                     let packed =
                         _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi16(p0, p1));
                     _mm256_storeu_si256(
-                        out.0.as_mut_ptr().add(p * HALF + k * PAIR_STEP).cast(),
+                        out.as_mut_ptr()
+                            .cast::<u8>()
+                            .add(p * HALF + k * PAIR_STEP)
+                            .cast(),
                         packed,
                     );
                 }
@@ -677,58 +719,143 @@ mod x86 {
         }
     }
 
-    /// The `L1` sums of [`super::l1`]: each group of four neurons keeps one i32 register per
-    /// neuron over the input, then one `vphaddd` tree gives the four totals. `VNNI` picks
-    /// `vpdpbusd` or `vpmaddubsw` + `vpmaddwd` (by 1) + `vpaddd`.
-    #[inline(always)]
-    unsafe fn l1_body<const VNNI: bool>(
-        x: &Bytes,
-        w: &[[i8; HIDDEN]; L1],
-        bias: &[i32; L1],
-    ) -> [i32; L1] {
-        let mut out = [0i32; L1];
-        // SAFETY: every load is 32 bytes at `r * BYTE_LANES + 32 <= HIDDEN` of a row of
-        // `HIDDEN` bytes, and every 16-byte bias load and store at `g + 4 <= L1`; the caller has
-        // AVX2 (and AVX-VNNI when `VNNI`).
-        unsafe {
-            let ones = _mm256_set1_epi16(1);
-            for g in (0..L1).step_by(L1_GROUP) {
-                let mut s = [_mm256_setzero_si256(); L1_GROUP];
-                for r in 0..HIDDEN / BYTE_LANES {
-                    let xv = _mm256_load_si256(x.0.as_ptr().add(r * BYTE_LANES).cast());
-                    for (k, s) in s.iter_mut().enumerate() {
-                        let wv = _mm256_loadu_si256(w[g + k].as_ptr().add(r * BYTE_LANES).cast());
-                        *s = if VNNI {
-                            _mm256_dpbusd_avx_epi32(*s, xv, wv)
-                        } else {
-                            _mm256_add_epi32(
-                                *s,
-                                _mm256_madd_epi16(_mm256_maddubs_epi16(xv, wv), ones),
-                            )
-                        };
-                    }
+    /// `SET_BITS[m]`: the positions of the bits set in `m`, lowest first, one per byte (the
+    /// bytes past the last are zero).
+    static SET_BITS: [u64; 256] = {
+        let mut table = [0u64; 256];
+        let mut m = 0;
+        while m < 256 {
+            let (mut bit, mut n) = (0, 0);
+            while bit < 8 {
+                if m >> bit & 1 == 1 {
+                    table[m] |= bit << (8 * n);
+                    n += 1;
                 }
-                // Per 128-bit lane: [s0, s1, s2, s3] partial sums, then the two lanes added.
-                let s01 = _mm256_hadd_epi32(s[0], s[1]);
-                let s23 = _mm256_hadd_epi32(s[2], s[3]);
-                let s = _mm256_hadd_epi32(s01, s23);
-                let sum =
-                    _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
-                let sum = _mm_add_epi32(sum, _mm_loadu_si128(bias.as_ptr().add(g).cast()));
-                _mm_storeu_si128(out.as_mut_ptr().add(g).cast(), sum);
+                bit += 1;
+            }
+            m += 1;
+        }
+        table
+    };
+
+    /// The indices of the chunks of an input that are not all zero. Room for one whole 8-byte
+    /// write past the last.
+    struct NonZero {
+        index: [MaybeUninit<u8>; CHUNKS + 8],
+        len: usize,
+    }
+
+    impl NonZero {
+        #[inline(always)]
+        fn new() -> Self {
+            NonZero {
+                index: [const { MaybeUninit::uninit() }; CHUNKS + 8],
+                len: 0,
+            }
+        }
+
+        /// Adds the chunks `8 * group + bit` for the bits set in `mask` (8 bits), without a branch.
+        #[inline(always)]
+        fn push(&mut self, group: usize, mask: usize) {
+            debug_assert!(group < CHUNKS / 8 && mask < 256 && self.len <= 8 * group);
+            // Every byte is at most `8 * group + 7 < 256`, so the bytes do not carry.
+            let bytes = SET_BITS[mask & 255] + (8 * group) as u64 * 0x0101_0101_0101_0101;
+            // SAFETY: `len <= 8 * group < CHUNKS`, so the 8 bytes end inside `index`.
+            unsafe {
+                self.index
+                    .as_mut_ptr()
+                    .add(self.len)
+                    .cast::<[u8; 8]>()
+                    .write(bytes.to_le_bytes());
+            }
+            self.len += mask.count_ones() as usize;
+        }
+
+        #[inline(always)]
+        fn as_slice(&self) -> &[u8] {
+            // SAFETY: the first `len` bytes were written by `push`.
+            unsafe { std::slice::from_raw_parts(self.index.as_ptr().cast(), self.len) }
+        }
+    }
+
+    /// The four bytes of chunk `c` as one i32.
+    #[inline(always)]
+    fn chunk(x: &Bytes, c: u8) -> i32 {
+        let c = usize::from(c);
+        debug_assert!(c < CHUNKS);
+        // SAFETY: `c < CHUNKS` (`NonZero` holds no other), so the bytes are inside `x`.
+        i32::from_ne_bytes(unsafe { x.0.as_ptr().add(CHUNK * c).cast::<[u8; 4]>().read() })
+    }
+
+    /// Chunks added per iteration of [`l1_body`], each into sums of its own: `vpdpbusd` has a
+    /// latency of 5 cycles and two can start per cycle.
+    const L1_UNROLL: usize = 4;
+    /// 256-bit registers holding the `L1` sums.
+    const L1_REGS: usize = L1 / 8;
+
+    /// The `L1` sums of [`super::l1`]: per nonzero chunk of the input its four bytes in every
+    /// lane, times the chunk's weights. `VNNI` picks `vpdpbusd` or `vpmaddubsw` + `vpmaddwd`
+    /// (by 1) + `vpaddd`.
+    #[inline(always)]
+    unsafe fn l1_body<const VNNI: bool>(x: &Bytes, w: &L1Chunks, bias: &[i32; L1]) -> [i32; L1] {
+        let mut out = [0i32; L1];
+        // SAFETY: the loads of `x` are 32 bytes at `r * BYTE_LANES + 32 <= HIDDEN`; the weight
+        // loads are the `L1_REGS` registers of row `c < CHUNKS`, and the bias loads and stores
+        // the `L1_REGS` registers of `L1` i32; the caller has AVX2 (and AVX-VNNI when `VNNI`).
+        unsafe {
+            let mut nz = NonZero::new();
+            for r in 0..HIDDEN / BYTE_LANES {
+                // Every byte is at most 127, so a chunk is positive as an i32 unless it is zero.
+                let xv = _mm256_load_si256(x.0.as_ptr().add(r * BYTE_LANES).cast());
+                let positive = _mm256_cmpgt_epi32(xv, _mm256_setzero_si256());
+                let mask = _mm256_movemask_ps(_mm256_castsi256_ps(positive));
+                nz.push(r, mask as usize);
+            }
+            let ones = _mm256_set1_epi16(1);
+            let add = |sums: &mut [__m256i; L1_REGS], c: u8| {
+                let xv = _mm256_set1_epi32(chunk(x, c));
+                let row = w.as_ptr().add(usize::from(c)).cast::<__m256i>();
+                for (k, s) in sums.iter_mut().enumerate() {
+                    let wv = _mm256_loadu_si256(row.add(k));
+                    *s = if VNNI {
+                        _mm256_dpbusd_avx_epi32(*s, xv, wv)
+                    } else {
+                        _mm256_add_epi32(*s, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, wv), ones))
+                    };
+                }
+            };
+            let mut sums = [[_mm256_setzero_si256(); L1_REGS]; L1_UNROLL];
+            for (k, s) in sums[0].iter_mut().enumerate() {
+                *s = _mm256_loadu_si256(bias.as_ptr().add(8 * k).cast());
+            }
+            let (fours, rest) = nz.as_slice().as_chunks::<L1_UNROLL>();
+            for four in fours {
+                for (sums, &c) in sums.iter_mut().zip(four) {
+                    add(sums, c);
+                }
+            }
+            for (sums, &c) in sums.iter_mut().zip(rest) {
+                add(sums, c);
+            }
+            let [first, others @ ..] = sums;
+            for (k, mut s) in first.into_iter().enumerate() {
+                for o in &others {
+                    s = _mm256_add_epi32(s, o[k]);
+                }
+                _mm256_storeu_si256(out.as_mut_ptr().add(8 * k).cast(), s);
             }
         }
         out
     }
 
     #[inline(always)]
-    unsafe fn l1_avx2_body(x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1] {
+    unsafe fn l1_avx2_body(x: &Bytes, w: &L1Chunks, bias: &[i32; L1]) -> [i32; L1] {
         // SAFETY: the caller has AVX2.
         unsafe { l1_body::<false>(x, w, bias) }
     }
 
     #[inline(always)]
-    unsafe fn l1_vnni_body(x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1] {
+    unsafe fn l1_vnni_body(x: &Bytes, w: &L1Chunks, bias: &[i32; L1]) -> [i32; L1] {
         // SAFETY: the caller has AVX2 and AVX-VNNI.
         unsafe { l1_body::<true>(x, w, bias) }
     }
@@ -938,7 +1065,7 @@ mod x86 {
     }
 
     #[inline(always)]
-    unsafe fn pairwise_sse_body(us: &Row, them: &Row, out: &mut Bytes) {
+    unsafe fn pairwise_sse_body(us: &Row, them: &Row, out: &mut MaybeUninit<Bytes>) {
         const HALF: usize = HIDDEN / 2;
         // SAFETY: every load is register `reg < REGS_SSE` of a row and every store 16 bytes at
         // `p * HALF + k * PAIR_STEP_SSE + 16 <= HIDDEN`; the caller has SSSE3.
@@ -948,15 +1075,20 @@ mod x86 {
                     let reg = k * PAIR_STEP_SSE / LANES_SSE;
                     let a0 = clamp_sse(load_sse(acc, reg));
                     let a1 = clamp_sse(load_sse(acc, reg + 1));
-                    let b0 = clamp_sse(load_sse(acc, reg + HALF / LANES_SSE));
-                    let b1 = clamp_sse(load_sse(acc, reg + HALF / LANES_SSE + 1));
+                    // Negative `b`s end as 0, as in [`pairwise_body`].
+                    let qa = _mm_set1_epi16(QA as i16);
+                    let b0 = _mm_min_epi16(load_sse(acc, reg + HALF / LANES_SSE), qa);
+                    let b1 = _mm_min_epi16(load_sse(acc, reg + HALF / LANES_SSE + 1), qa);
                     // `pmulhrsw` as in [`pairwise_body`]: ((a << 6) * b + 2^14) >> 15.
                     const _: () = assert!(PAIR_SHIFT == 9);
                     let p0 = _mm_mulhrs_epi16(_mm_slli_epi16::<6>(a0), b0);
                     let p1 = _mm_mulhrs_epi16(_mm_slli_epi16::<6>(a1), b1);
                     // No lane interleave at 128 bits: `packuswb` keeps the order.
                     _mm_storeu_si128(
-                        out.0.as_mut_ptr().add(p * HALF + k * PAIR_STEP_SSE).cast(),
+                        out.as_mut_ptr()
+                            .cast::<u8>()
+                            .add(p * HALF + k * PAIR_STEP_SSE)
+                            .cast(),
                         _mm_packus_epi16(p0, p1),
                     );
                 }
@@ -964,30 +1096,36 @@ mod x86 {
         }
     }
 
-    /// [`l1_body`] on 128-bit registers: per group of four neurons one i32 register each over
-    /// the input (`pmaddubsw` + `pmaddwd` by 1 + `paddd`), then one `phaddd` tree.
+    /// [`l1_body`] on 128-bit registers (`pmaddubsw` + `pmaddwd` by 1 + `paddd`).
     #[inline(always)]
-    unsafe fn l1_sse_body(x: &Bytes, w: &[[i8; HIDDEN]; L1], bias: &[i32; L1]) -> [i32; L1] {
+    unsafe fn l1_sse_body(x: &Bytes, w: &L1Chunks, bias: &[i32; L1]) -> [i32; L1] {
+        const REGS: usize = L1 / 4;
         let mut out = [0i32; L1];
-        // SAFETY: every load is 16 bytes at `r * BYTE_LANES_SSE + 16 <= HIDDEN` of a row of
-        // `HIDDEN` bytes (`x` is 64-aligned), and every bias load and store 16 bytes at
-        // `g + 4 <= L1`; the caller has SSSE3.
+        // SAFETY: the loads of `x` are 16 bytes at `r * BYTE_LANES_SSE + 16 <= HIDDEN` (`x` is
+        // 64-aligned); the weight loads are the `REGS` registers of row `c < CHUNKS`, and the
+        // bias loads and stores the `REGS` registers of `L1` i32; the caller has SSSE3.
         unsafe {
+            let mut nz = NonZero::new();
+            let mask = |r: usize| {
+                let xv = _mm_load_si128(x.0.as_ptr().add(r * BYTE_LANES_SSE).cast());
+                _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(xv, _mm_setzero_si128()))) as usize
+            };
+            for g in 0..CHUNKS / 8 {
+                nz.push(g, mask(2 * g) | mask(2 * g + 1) << 4);
+            }
             let ones = _mm_set1_epi16(1);
-            for g in (0..L1).step_by(L1_GROUP) {
-                let mut s = [_mm_setzero_si128(); L1_GROUP];
-                for r in 0..HIDDEN / BYTE_LANES_SSE {
-                    let xv = _mm_load_si128(x.0.as_ptr().add(r * BYTE_LANES_SSE).cast());
-                    for (k, s) in s.iter_mut().enumerate() {
-                        let wv = _mm_loadu_si128(w[g + k].as_ptr().add(r * BYTE_LANES_SSE).cast());
-                        *s = _mm_add_epi32(*s, _mm_madd_epi16(_mm_maddubs_epi16(xv, wv), ones));
-                    }
+            let mut sums: [__m128i; REGS] =
+                std::array::from_fn(|k| _mm_loadu_si128(bias.as_ptr().add(4 * k).cast()));
+            for &c in nz.as_slice() {
+                let xv = _mm_set1_epi32(chunk(x, c));
+                let row = w.as_ptr().add(usize::from(c)).cast::<__m128i>();
+                for (k, s) in sums.iter_mut().enumerate() {
+                    let wv = _mm_loadu_si128(row.add(k));
+                    *s = _mm_add_epi32(*s, _mm_madd_epi16(_mm_maddubs_epi16(xv, wv), ones));
                 }
-                let s01 = _mm_hadd_epi32(s[0], s[1]);
-                let s23 = _mm_hadd_epi32(s[2], s[3]);
-                let sum = _mm_hadd_epi32(s01, s23);
-                let sum = _mm_add_epi32(sum, _mm_loadu_si128(bias.as_ptr().add(g).cast()));
-                _mm_storeu_si128(out.as_mut_ptr().add(g).cast(), sum);
+            }
+            for (k, s) in sums.into_iter().enumerate() {
+                _mm_storeu_si128(out.as_mut_ptr().add(4 * k).cast(), s);
             }
         }
         out
