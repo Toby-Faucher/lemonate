@@ -1094,16 +1094,24 @@ impl SearchEngine {
                 && board.is_legal_generated(hm, &mut self.move_buffers[ply as usize])
         });
         let mut generated = false;
+        let in_check = board.is_in_check();
         if hash_first.is_none() {
-            if let Some(score) = self.generate_moves(board, ply) {
-                return score;
+            // The pruning below cuts most nodes without a hash move before any move is needed,
+            // so there it is enough to know that this is no stalemate.
+            if hash_move.is_none() && !in_check && ply > 0 {
+                if !board.has_legal_move(&mut self.move_buffers[ply as usize]) {
+                    return 0;
+                }
+            } else {
+                if let Some(score) = self.generate_moves(board, ply) {
+                    return score;
+                }
+                generated = true;
             }
-            generated = true;
         }
 
         // Static evaluation for pruning decisions. Every use is guarded by `!in_check`, so it is
         // not computed in check (`NO_EVAL`), and an eval stored with the TT entry is reused.
-        let in_check = board.is_in_check();
         let raw_eval = if in_check {
             NO_EVAL
         } else {
