@@ -658,9 +658,7 @@ mod x86 {
     const _: () = assert!((HIDDEN / 2).is_multiple_of(PAIR_STEP));
     /// u8 lanes in a register.
     const BYTE_LANES: usize = 32;
-    /// Neurons [`l1_body`] sums together (one `vphaddd` tree).
-    const L1_GROUP: usize = 4;
-    const _: () = assert!(HIDDEN.is_multiple_of(BYTE_LANES) && L1.is_multiple_of(L1_GROUP));
+    const _: () = assert!(HIDDEN.is_multiple_of(BYTE_LANES) && L1.is_multiple_of(8));
 
     /// Register `reg` of `row` clamped to `[0, QA]`.
     #[inline(always)]

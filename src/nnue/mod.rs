@@ -627,7 +627,6 @@ impl Head {
             for row in head.l1_weights[b].iter_mut() {
                 read_i8s(&mut rest, row);
             }
-            simd::l1_chunks(&head.l1_weights[b], &mut head.l1_chunks[b]);
             read_i32s(&mut rest, &mut head.l1_bias[b]);
             for row in head.l2_weights[b].iter_mut() {
                 read_i8s(&mut rest, row);
@@ -637,7 +636,15 @@ impl Head {
             read_i8s(&mut rest, &mut head.out_weights[b]);
             read_i32s(&mut rest, std::slice::from_mut(&mut head.out_bias[b]));
         }
+        head.arrange_l1();
         head
+    }
+
+    /// Fills `l1_chunks` from `l1_weights`.
+    fn arrange_l1(&mut self) {
+        for (w, out) in self.l1_weights.iter().zip(&mut self.l1_chunks) {
+            simd::l1_chunks(w, out);
+        }
     }
 }
 
@@ -674,6 +681,23 @@ fn dot_u8_i8(x: &[u8], w: &[i8]) -> i32 {
         .sum()
 }
 
+/// Positions whose hidden activations set the neuron order (see [`Network::sort_neurons`]):
+/// openings, middlegames and endings, quiet and sharp.
+const ORDER_FENS: [&str; 12] = [
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4",
+    "rnbqkb1r/pp2pppp/3p1n2/8/3NP3/2N5/PPP2PPP/R1BQKB1R b KQkq - 2 5",
+    "r2q1rk1/pp2ppbp/2np1np1/2pP4/4P1b1/2N1BN2/PPP1BPPP/R2Q1RK1 b - - 0 9",
+    "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+    "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 b - - 0 1",
+    "2r2rk1/pb2qppp/1p2pn2/8/2PP4/P2B4/1BQ2PPP/3R1RK1 w - - 0 18",
+    "3r2k1/pp3ppp/2p5/8/3P4/2P2N2/PP3PPP/6K1 b - - 0 1",
+    "2r3k1/5pp1/p3p2p/1p1bP3/3P4/P3BP2/1P4PP/2R3K1 w - - 0 28",
+    "8/5pk1/6p1/8/8/6P1/5PK1/3R4 b - - 0 1",
+    "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+];
+
 /// The quantised network. File layout: see [`NetHeader`]. Smaller or older nets are widened on
 /// load, exactly: zero-padded hidden neurons add nothing, and a one-bucket net's output layer
 /// is copied into every bucket. The feature weights have room for the largest input feature
@@ -692,8 +716,65 @@ pub struct Network {
 }
 
 impl Network {
-    /// Parse a net file (v2 or v3 with header, or headerless v1).
+    /// Parse a net file (v2, v3 or v4 with header, or headerless v1).
     pub fn from_bytes(bytes: &[u8]) -> Result<Box<Network>, NetError> {
+        let mut net = Self::in_file_order(bytes)?;
+        net.sort_neurons();
+        Ok(net)
+    }
+
+    /// Reorders the hidden neurons of a dense-head net, busiest first. The evaluation stays the
+    /// same bit for bit (a sum in another order); the first head layer gets faster, because it
+    /// skips every group of [`simd::CHUNK`] neighbouring inputs that are all zero
+    /// ([`simd::l1`]), and rarely active neurons that sit together leave more such groups. How
+    /// often each pairwise product is nonzero is counted on [`ORDER_FENS`] and the positions one
+    /// move after them; a few hundred positions rank the neurons as well as thousands do.
+    fn sort_neurons(&mut self) {
+        const HALF: usize = HIDDEN / 2;
+        if self.head.is_none() {
+            return;
+        }
+        let mut active = [0u32; HALF];
+        let mut count = |board: &Board| {
+            for acc in &self.refresh(board).v {
+                let (a, b) = acc.split_at(HALF);
+                for (n, (&a, &b)) in active.iter_mut().zip(a.iter().zip(b)) {
+                    let product = i32::from(a).clamp(0, QA) * i32::from(b).clamp(0, QA);
+                    *n += u32::from(product >= 1 << (PAIR_SHIFT - 1));
+                }
+            }
+        };
+        for fen in ORDER_FENS {
+            let mut board = Board::from_fen(fen).expect("ORDER_FENS are valid");
+            count(&board);
+            for mv in board.generate_legal_moves() {
+                let undo = board.do_move(mv);
+                count(&board);
+                board.undo_move(mv, undo);
+            }
+        }
+        // Neuron `i` moves with its partner `i + HALF`, on both sides of the head's input.
+        let mut order: [usize; HALF] = std::array::from_fn(|i| i);
+        order.sort_by_key(|&i| std::cmp::Reverse(active[i]));
+        let from: [usize; HIDDEN] = std::array::from_fn(|i| order[i % HALF] + i / HALF * HALF);
+        fn reorder<T: Copy>(row: &mut [T; HIDDEN], from: &[usize; HIDDEN]) {
+            let old = *row;
+            *row = std::array::from_fn(|i| old[from[i]]);
+        }
+        for row in &mut self.feature_weights[..self.arch.inputs()] {
+            reorder(row, &from);
+        }
+        reorder(&mut self.feature_bias, &from);
+        if let Some(head) = &mut self.head {
+            for row in head.l1_weights.iter_mut().flatten() {
+                reorder(row, &from);
+            }
+            head.arrange_l1();
+        }
+    }
+
+    /// [`from_bytes`](Self::from_bytes) with the hidden neurons in the file's order.
+    fn in_file_order(bytes: &[u8]) -> Result<Box<Network>, NetError> {
         let (header, payload) = NetHeader::parse(bytes)?;
         let arch = header.arch();
         let hidden = usize::from(header.hidden);
@@ -2799,6 +2880,35 @@ mod tests {
                     plain,
                     "{simd:?}: L2 differs"
                 );
+            }
+        }
+    }
+
+    /// Loading a dense-head net reorders its hidden neurons: every accumulator is the file's,
+    /// permuted, and every evaluation the same.
+    #[test]
+    fn sorting_the_neurons_keeps_every_evaluation() {
+        let mut nets = vec![random_v4_bytes(1, 11), random_v4_bytes(4, 12)];
+        if SHIPPED_NET_FITS {
+            nets.push(NET_BYTES.to_vec());
+        }
+        for bytes in nets {
+            let file = Network::in_file_order(&bytes).unwrap();
+            let sorted = Network::from_bytes(&bytes).unwrap();
+            assert_ne!(file.feature_bias, sorted.feature_bias, "nothing moved");
+            for fen in ORDER_FENS.iter().chain(&INCREMENTAL_FENS) {
+                let mut board = Board::from_fen(fen).unwrap();
+                for mv in board.generate_legal_moves() {
+                    let undo = board.do_move(mv);
+                    assert_eq!(sorted.evaluate(&board), file.evaluate(&board), "{fen} {mv:?}");
+                    board.undo_move(mv, undo);
+                }
+                let sums = |net: &Network| {
+                    let mut v = net.refresh(&board).v;
+                    v.iter_mut().for_each(|side| side.sort_unstable());
+                    v
+                };
+                assert_eq!(sums(&sorted), sums(&file), "{fen}");
             }
         }
     }
