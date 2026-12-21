@@ -35,16 +35,21 @@ const _: () = assert!(MAX_HISTORY_SCORE <= i16::MAX as i32);
 /// Maximum history score before scaling.
 pub const MAX_HISTORY_SCORE: i32 = 16384;
 
-/// History bonus for the cutoff move: `HISTORY_BONUS_MUL * depth^2 / 32` (depth^2 by default).
+/// Depth at which the history bonus and penalty stop growing.
+const HISTORY_MAX_DEPTH: i32 = 10;
+
+/// History bonus for the cutoff move: `HISTORY_BONUS_MUL` per ply of depth, up to
+/// `HISTORY_MAX_DEPTH`. Linear, so that the many shallow cutoffs move a score far enough on the
+/// `MAX_HISTORY_SCORE` scale to matter to the late move reductions (`HIST_LMR_DIV`).
 #[inline]
 fn history_bonus(depth: i32) -> i32 {
-    tp!(HISTORY_BONUS_MUL) * depth * depth / 32
+    tp!(HISTORY_BONUS_MUL) * depth.min(HISTORY_MAX_DEPTH)
 }
 
-/// History penalty for the quiets tried before it: `HISTORY_MALUS_MUL * depth^2 / 32`.
+/// History penalty for the quiets tried before it: `HISTORY_MALUS_MUL` per ply, likewise.
 #[inline]
 fn history_malus(depth: i32) -> i32 {
-    tp!(HISTORY_MALUS_MUL) * depth * depth / 32
+    tp!(HISTORY_MALUS_MUL) * depth.min(HISTORY_MAX_DEPTH)
 }
 
 /// History table for quiet move ordering.
@@ -383,7 +388,7 @@ mod tests {
             "Score should be positive after cutoff: {}",
             score
         );
-        assert_eq!(score, history_bonus(5)); // HISTORY_BONUS_MUL * 5 * 5 / 32
+        assert_eq!(score, history_bonus(5)); // HISTORY_BONUS_MUL * 5
     }
 
     #[test]

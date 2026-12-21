@@ -69,7 +69,7 @@ tunables! {
     /// LMR: extra plies of reduction on a line at or past `DISC_LMR_THRESHOLD` discrepancies.
     DISC_LMR_EXTRA = 1, 0, 3, 0.5;
     /// LMR: a quiet move's combined history score worth one ply less reduction.
-    HIST_LMR_DIV = 16384, 4096, 49152, 2000.0;
+    HIST_LMR_DIV = 8192, 2048, 49152, 800.0;
     /// Null move: base reduction (plus `depth / NULL_MOVE_DEPTH_DIV`).
     NULL_MOVE_REDUCTION = 3, 1, 5, 0.5;
     /// Null move: the reduction grows by one ply every this many plies of depth.
@@ -98,10 +98,10 @@ tunables! {
     SINGULAR_BETA_MARGIN = 32, 8, 80, 3.0;
     /// Singular extensions: extend twice when the alternatives fail this far below that beta.
     DOUBLE_EXT_MARGIN = 20, 0, 60, 3.0;
-    /// History: bonus for the cutoff move is `mul * depth^2 / 32`.
-    HISTORY_BONUS_MUL = 29, 8, 96, 3.0;
-    /// History: penalty for quiets tried before the cutoff is `mul * depth^2 / 32`.
-    HISTORY_MALUS_MUL = 31, 8, 96, 3.0;
+    /// History: bonus for the cutoff move is `mul * min(depth, 10)`.
+    HISTORY_BONUS_MUL = 200, 20, 600, 20.0;
+    /// History: penalty for quiets tried before the cutoff is `mul * min(depth, 10)`.
+    HISTORY_MALUS_MUL = 200, 20, 600, 20.0;
     /// Quiescence delta pruning: slack added to the captured piece's value.
     QS_DELTA_MARGIN = 230, 50, 400, 12.0;
     /// Material scaling of the static eval: constant term of the scale, out of 1024.
