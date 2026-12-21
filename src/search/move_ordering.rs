@@ -23,20 +23,55 @@ use super::killer_moves::KILLERS_PER_PLY;
 /// Maximum moves in any legal position (fixed buffer size).
 pub const MAX_MOVES: usize = 256;
 
-/// Score constants for move ordering.
+/// Score constants for move ordering. They fit [`Key`]'s 23 bits with everything added to them.
 pub mod scores {
     /// Hash move from transposition table.
-    pub const HASH_MOVE: i32 = 100_000_000;
+    pub const HASH_MOVE: i32 = 1_000_000;
     /// Good capture base score.
-    pub const GOOD_CAPTURE: i32 = 50_000_000;
-    /// Killer move bonus.
-    pub const KILLER_PRIMARY: i32 = 40_000_000;
-    pub const KILLER_SECONDARY: i32 = 39_000_000;
+    pub const GOOD_CAPTURE: i32 = 500_000;
+    /// Killer move bonus: above every quiet score.
+    pub const KILLER_PRIMARY: i32 = 400_000;
+    pub const KILLER_SECONDARY: i32 = 390_000;
     /// Base score for quiet moves (history added to this).
     pub const QUIET_BASE: i32 = 0;
-    /// Bad capture penalty.
-    pub const BAD_CAPTURE: i32 = -50_000_000;
+    /// Bad capture penalty: below every quiet score.
+    pub const BAD_CAPTURE: i32 = -500_000;
 }
+
+/// What the orderer sorts by, one `i32` per move: the score in the top 23 bits, then a bit that is
+/// set while a capture's score is provisional (its SEE has not been computed), then 255 less the
+/// move's index. The largest key is the move to try next: the highest score, the earliest of
+/// equal ones. One integer holds all of it so that finding it is a plain maximum, which the
+/// compiler vectorises.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Key(i32);
+
+impl Key {
+    const PROVISIONAL: i32 = 1 << 8;
+
+    #[inline(always)]
+    fn new(score: i32, provisional: bool, index: usize) -> Self {
+        debug_assert!(score.abs() < 1 << 22 && index < MAX_MOVES);
+        Key(score << 9 | i32::from(provisional) << 8 | (255 - index as i32))
+    }
+
+    #[inline(always)]
+    fn index(self) -> usize {
+        (255 - (self.0 & 255)) as usize
+    }
+
+    #[inline(always)]
+    fn is_provisional(self) -> bool {
+        self.0 & Self::PROVISIONAL != 0
+    }
+
+    /// The same score for the move now at `index`.
+    #[inline(always)]
+    fn at(self, index: usize) -> Self {
+        Key(self.0 & !255 | (255 - index as i32))
+    }
+}
+const _: () = assert!(MAX_MOVES == 256);
 
 /// Piece values for SEE (Static Exchange Evaluation).
 /// Using standard centipawn values.
@@ -71,18 +106,11 @@ pub type ScoredMoves = FixedList<ScoredMove, MAX_MOVES>;
 pub struct ScoredMove {
     pub mv: Move,
     pub score: i32,
-    /// True for captures whose SEE has not been computed yet.
-    /// `score` holds an upper bound (GOOD_CAPTURE + MVV-LVA) until then.
-    pub needs_see: bool,
 }
 
 impl ScoredMove {
     pub fn new(mv: Move, score: i32) -> Self {
-        Self {
-            mv,
-            score,
-            needs_see: false,
-        }
+        Self { mv, score }
     }
 }
 
@@ -96,14 +124,12 @@ impl ScoredMove {
 /// It is 3 KB, so the search makes an [`empty`](Self::empty) one in place and
 /// [`fill`](Self::fill)s it there: returning a filled one copied all of it at every node.
 pub struct MoveOrderer {
-    /// Scored moves: only as many slots as there are moves are ever written.
-    moves: ScoredMoves,
+    /// The moves: only as many slots as there are moves are ever written, here and in `keys`.
+    moves: FixedList<Move, MAX_MOVES>,
+    /// `keys[i]` ranks `moves[i]`.
+    keys: FixedList<Key, MAX_MOVES>,
     /// Current index in the move list.
     current: usize,
-    /// Hash move to prioritize.
-    hash_move: Option<Move>,
-    /// Killer moves copied out for this ply.
-    killers: [Option<Move>; KILLERS_PER_PLY],
 }
 
 impl MoveOrderer {
@@ -134,10 +160,9 @@ impl MoveOrderer {
     #[inline(always)]
     pub fn empty() -> Self {
         Self {
-            moves: ScoredMoves::new(),
+            moves: FixedList::new(),
+            keys: FixedList::new(),
             current: 0,
-            hash_move: None,
-            killers: [None; KILLERS_PER_PLY],
         }
     }
 
@@ -153,73 +178,42 @@ impl MoveOrderer {
     ) {
         debug_assert!(moves.len() <= MAX_MOVES);
         self.moves.clear();
+        self.keys.clear();
         self.current = 0;
-        self.hash_move = hash_move;
-        self.killers = killers;
-        for mv in moves.iter().take(MAX_MOVES) {
-            let pushed = self.moves.push(ScoredMove::new(*mv, 0));
-            debug_assert!(pushed);
-        }
-        self.score_moves(board, history, continuations);
-    }
-
-    /// Score all moves for ordering.
-    fn score_moves(
-        &mut self,
-        board: &Board,
-        history: &HistoryTable,
-        continuations: &[&PieceToScores],
-    ) {
         let color = board.side_to_move();
-        let killers = self.killers;
-        let hash_move = self.hash_move;
-        let moves = self.moves.as_mut_slice();
-
-        for sm in moves.iter_mut() {
-            let mv = sm.mv;
-
-            // Hash move gets highest priority.
-            if let Some(hash_mv) = &hash_move
-                && mv == *hash_mv
-            {
-                sm.score = scores::HASH_MOVE;
-                continue;
-            }
-
-            // Captures are scored by SEE or MVV-LVA.
-            // SEE is computed lazily in next(): the provisional score is an
-            // upper bound (all good captures keep it), so selection order is
-            // identical to eager scoring while most SEEs are never run.
-            if let Some(captured) = mv.captured {
-                sm.score =
-                    scores::GOOD_CAPTURE + mvv_lva_score(mv.piece.piece_type, captured.piece_type);
-                sm.needs_see = true;
-                continue;
-            }
-
-            // Promotions are valuable.
-            if let MoveType::Promotion(promo_type) = mv.move_type {
-                sm.score = scores::GOOD_CAPTURE + SEE_PIECE_VALUES[promo_type as usize];
-                continue;
-            }
-
-            // Killer moves get priority for quiet moves.
-            if let Some(slot) = killer_slot(&killers, &mv) {
-                sm.score = if slot == 0 {
+        for (i, mv) in moves.iter().take(MAX_MOVES).enumerate() {
+            let mut provisional = false;
+            let score = if hash_move.as_ref() == Some(mv) {
+                // Hash move gets highest priority.
+                scores::HASH_MOVE
+            } else if let Some(captured) = mv.captured {
+                // Captures are scored by SEE or MVV-LVA.
+                // SEE is computed lazily in next(): the provisional score is an
+                // upper bound (all good captures keep it), so selection order is
+                // identical to eager scoring while most SEEs are never run.
+                provisional = true;
+                scores::GOOD_CAPTURE + mvv_lva_score(mv.piece.piece_type, captured.piece_type)
+            } else if let MoveType::Promotion(promo_type) = mv.move_type {
+                // Promotions are valuable.
+                scores::GOOD_CAPTURE + SEE_PIECE_VALUES[promo_type as usize]
+            } else if let Some(slot) = killer_slot(&killers, mv) {
+                // Killer moves get priority for quiet moves.
+                if slot == 0 {
                     scores::KILLER_PRIMARY
                 } else {
                     scores::KILLER_SECONDARY
-                };
-                continue;
-            }
-
-            // Quiet moves use history heuristic.
-            let key = PieceTo::of(&mv);
-            let cont: i32 = continuations
-                .iter()
-                .map(|row| row[key.index()] as i32)
-                .sum();
-            sm.score = scores::QUIET_BASE + history.get(color, &mv) + cont;
+                }
+            } else {
+                // Quiet moves use history heuristic.
+                let key = PieceTo::of(mv);
+                let cont: i32 = continuations
+                    .iter()
+                    .map(|row| row[key.index()] as i32)
+                    .sum();
+                scores::QUIET_BASE + history.get(color, mv) + cont
+            };
+            let pushed = self.moves.push(*mv) && self.keys.push(Key::new(score, provisional, i));
+            debug_assert!(pushed);
         }
     }
 
@@ -233,27 +227,16 @@ impl MoveOrderer {
     pub fn next(&mut self, board: &Board) -> Option<Move> {
         let current = self.current;
         let moves = self.moves.as_mut_slice();
-        if current >= moves.len() {
-            return None;
-        }
+        let keys = self.keys.as_mut_slice();
         loop {
-            // Find the best move from current position onwards.
-            let mut best_idx = current;
-            let mut best_score = moves[current].score;
-
-            for (i, sm) in moves.iter().enumerate().skip(current + 1) {
-                if sm.score > best_score {
-                    best_score = sm.score;
-                    best_idx = i;
-                }
-            }
+            let best = keys.get(current..)?.iter().copied().max()?;
+            let index = best.index();
+            let mv = moves[index];
 
             // Resolve a provisional capture score via SEE, then rescan.
-            if moves[best_idx].needs_see {
-                let mv = moves[best_idx].mv;
+            if best.is_provisional() {
                 let see_score = see(board, &mv);
-                moves[best_idx].needs_see = false;
-                moves[best_idx].score = if see_score >= 0 {
+                let score = if see_score >= 0 {
                     // Good capture: base score + MVV-LVA for ordering among good captures.
                     scores::GOOD_CAPTURE
                         + mvv_lva_score(mv.piece.piece_type, mv.captured.unwrap().piece_type)
@@ -261,12 +244,15 @@ impl MoveOrderer {
                     // Bad capture: negative score.
                     scores::BAD_CAPTURE + see_score
                 };
+                keys[index] = Key::new(score, false, index);
                 continue;
             }
 
             // Swap best move to current position.
-            moves.swap(current, best_idx);
-            let mv = moves[current].mv;
+            moves[index] = moves[current];
+            keys[index] = keys[current].at(index);
+            moves[current] = mv;
+            keys[current] = best.at(current);
             self.current += 1;
 
             return Some(mv);
