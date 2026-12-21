@@ -138,8 +138,12 @@ const TIME_FRACTION: f64 = 0.05;
 /// Maximum fraction of remaining time for hard limit.
 const MAX_TIME_FRACTION: f64 = 0.25;
 
-/// Soft limit as fraction of hard limit.
+/// Soft limit as fraction of the time budgeted for the move.
 const SOFT_LIMIT_FRACTION: f64 = 0.6;
+
+/// Game clock: hard limit as a multiple of the time budgeted for the move, so that a search
+/// whose soft limit was raised is not cut short by the budget.
+const HARD_LIMIT_SCALE: f64 = 2.0;
 
 /// Consecutive iterations with the same best move before the soft limit shrinks.
 const STABLE_ITERATIONS: u32 = 4;
@@ -155,6 +159,14 @@ const SCORE_DROP_CP: i32 = 30;
 
 /// Soft limit multiplier when the score dropped by at least `SCORE_DROP_CP`.
 const SCORE_DROP_SCALE: f64 = 1.4;
+
+/// Shallowest iteration whose node share scales the soft limit; the shares are noise before.
+const NODE_SHARE_MIN_DEPTH: u8 = 8;
+
+/// Soft limit multiplier from the best move's share of the root nodes:
+/// `NODE_SHARE_BASE - NODE_SHARE_SLOPE * share`.
+const NODE_SHARE_BASE: f64 = 2.0;
+const NODE_SHARE_SLOPE: f64 = 1.35;
 
 /// Minimum time to allocate (1 millisecond).
 const MIN_TIME_MS: u64 = 1;
@@ -711,7 +723,7 @@ impl TimeManager {
     /// - Base time = remaining / moves_to_go
     /// - Add a fraction of the increment
     /// - Soft limit = base time * SOFT_LIMIT_FRACTION
-    /// - Hard limit = min(base time, remaining * MAX_TIME_FRACTION)
+    /// - Hard limit = min(base time * HARD_LIMIT_SCALE, remaining * MAX_TIME_FRACTION)
     ///
     /// # Arguments
     /// * `remaining` - Time remaining on clock
@@ -737,10 +749,13 @@ impl TimeManager {
 
         // Hard limit: don't use more than MAX_TIME_FRACTION of remaining time.
         let max_time_ms = remaining_ms * MAX_TIME_FRACTION;
-        let hard_limit_ms = with_increment_ms.min(max_time_ms).max(MIN_TIME_MS as f64);
+        let budget_ms = with_increment_ms.min(max_time_ms).max(MIN_TIME_MS as f64);
+        let hard_limit_ms = (budget_ms * HARD_LIMIT_SCALE)
+            .min(max_time_ms)
+            .max(MIN_TIME_MS as f64);
 
-        // Soft limit: fraction of hard limit.
-        let soft_limit_ms = (hard_limit_ms * SOFT_LIMIT_FRACTION).max(MIN_TIME_MS as f64);
+        // Soft limit: fraction of the budget.
+        let soft_limit_ms = (budget_ms * SOFT_LIMIT_FRACTION).max(MIN_TIME_MS as f64);
 
         (
             Duration::from_millis(soft_limit_ms as u64),
@@ -814,16 +829,32 @@ impl TimeManager {
     ///
     /// Always derived from the base soft limit and never above the hard limit, so
     /// repeated calls do not compound.
-    pub fn adjust_after_iteration(&mut self, stable_iters: u32, changed: bool, score_drop: i32) {
+    pub fn adjust_after_iteration(
+        &mut self,
+        stable_iters: u32,
+        changed: bool,
+        score_drop: i32,
+        node_scale: f64,
+    ) {
         if !self.dynamic_soft {
             return;
         }
 
-        let scale = Self::dynamic_scale(stable_iters, changed, score_drop);
+        let scale = Self::dynamic_scale(stable_iters, changed, score_drop) * node_scale;
         let scaled = self.base_soft_limit.mul_f64(scale);
         self.soft_limit = scaled
             .min(self.hard_limit)
             .max(Duration::from_millis(MIN_TIME_MS).min(self.hard_limit));
+    }
+
+    /// Multiplier for the soft limit from the share (0 to 1) of this search's root nodes that
+    /// went under the best move. Refuting the alternatives cheaply means the move is clear and
+    /// the search can stop sooner; a move the others came close to is worth more time.
+    pub fn node_share_scale(depth: u8, share: f64) -> f64 {
+        if depth < NODE_SHARE_MIN_DEPTH {
+            return 1.0;
+        }
+        NODE_SHARE_BASE - NODE_SHARE_SLOPE * share
     }
 
     /// Get the soft time limit.
@@ -1239,20 +1270,42 @@ mod tests {
         let base_soft = base.soft_limit();
 
         let mut stable = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        stable.adjust_after_iteration(4, false, 0);
+        stable.adjust_after_iteration(4, false, 0, 1.0);
         assert!(stable.soft_limit() < base_soft);
 
         let mut few = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        few.adjust_after_iteration(3, false, 0);
+        few.adjust_after_iteration(3, false, 0, 1.0);
         assert_eq!(few.soft_limit(), base_soft);
 
         let mut changed = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        changed.adjust_after_iteration(1, true, 0);
+        changed.adjust_after_iteration(1, true, 0, 1.0);
         assert!(changed.soft_limit() > base_soft);
 
         let mut dropped = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        dropped.adjust_after_iteration(2, false, SCORE_DROP_CP);
+        dropped.adjust_after_iteration(2, false, SCORE_DROP_CP, 1.0);
         assert!(dropped.soft_limit() > base_soft);
+    }
+
+    #[test]
+    fn a_contested_best_move_gets_more_time_than_a_clear_one() {
+        assert_eq!(
+            TimeManager::node_share_scale(NODE_SHARE_MIN_DEPTH - 1, 0.1),
+            1.0
+        );
+        let clear = TimeManager::node_share_scale(NODE_SHARE_MIN_DEPTH, 0.95);
+        let contested = TimeManager::node_share_scale(NODE_SHARE_MIN_DEPTH, 0.3);
+        assert!(
+            0.0 < clear && clear < 1.0 && contested > 1.0,
+            "{clear} {contested}"
+        );
+
+        let soft_after = |scale| {
+            let mut tm = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
+            tm.adjust_after_iteration(2, false, 0, scale);
+            tm.soft_limit()
+        };
+        assert!(soft_after(clear) < soft_after(1.0));
+        assert!(soft_after(contested) > soft_after(1.0));
     }
 
     #[test]
@@ -1260,13 +1313,13 @@ mod tests {
         let mut tm = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
         let base_soft = tm.soft_limit();
         tm.hard_limit = base_soft + Duration::from_millis(1);
-        tm.adjust_after_iteration(1, true, 100);
+        tm.adjust_after_iteration(1, true, 100, 1.0);
         assert_eq!(tm.soft_limit(), tm.hard_limit());
 
         let mut tm = TimeManager::new(&SearchLimits::game_clock(60_000, 0, None));
-        tm.adjust_after_iteration(1, true, 0);
+        tm.adjust_after_iteration(1, true, 0, 1.0);
         let once = tm.soft_limit();
-        tm.adjust_after_iteration(1, true, 0);
+        tm.adjust_after_iteration(1, true, 0, 1.0);
         assert_eq!(tm.soft_limit(), once);
     }
 
@@ -1280,9 +1333,9 @@ mod tests {
         ] {
             let mut tm = TimeManager::new(&limits);
             let soft = tm.soft_limit();
-            tm.adjust_after_iteration(1, true, 100);
+            tm.adjust_after_iteration(1, true, 100, 1.0);
             assert_eq!(tm.soft_limit(), soft);
-            tm.adjust_after_iteration(10, false, 0);
+            tm.adjust_after_iteration(10, false, 0, 1.0);
             assert_eq!(tm.soft_limit(), soft);
         }
     }
