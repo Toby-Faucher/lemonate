@@ -691,9 +691,12 @@ mod x86 {
                 for k in 0..HALF / PAIR_STEP {
                     let reg = k * PAIR_STEP / LANES;
                     let (a0, a1) = (clamped(acc, reg), clamped(acc, reg + 1));
+                    // `b` keeps its negatives: `a` is at least 0, so their products round to 0
+                    // or less, and `vpackuswb` makes those 0.
+                    let qa = _mm256_set1_epi16(QA as i16);
                     let (b0, b1) = (
-                        clamped(acc, reg + HALF / LANES),
-                        clamped(acc, reg + HALF / LANES + 1),
+                        _mm256_min_epi16(load(acc, reg + HALF / LANES), qa),
+                        _mm256_min_epi16(load(acc, reg + HALF / LANES + 1), qa),
                     );
                     // `vpmulhrsw` gives ((a << 6) * b + 2^14) >> 15 = (a * b + 256) >> 9:
                     // a << 6 <= 16,320 fits i16 and the product is exact in its i32.
@@ -1072,8 +1075,10 @@ mod x86 {
                     let reg = k * PAIR_STEP_SSE / LANES_SSE;
                     let a0 = clamp_sse(load_sse(acc, reg));
                     let a1 = clamp_sse(load_sse(acc, reg + 1));
-                    let b0 = clamp_sse(load_sse(acc, reg + HALF / LANES_SSE));
-                    let b1 = clamp_sse(load_sse(acc, reg + HALF / LANES_SSE + 1));
+                    // Negative `b`s end as 0, as in [`pairwise_body`].
+                    let qa = _mm_set1_epi16(QA as i16);
+                    let b0 = _mm_min_epi16(load_sse(acc, reg + HALF / LANES_SSE), qa);
+                    let b1 = _mm_min_epi16(load_sse(acc, reg + HALF / LANES_SSE + 1), qa);
                     // `pmulhrsw` as in [`pairwise_body`]: ((a << 6) * b + 2^14) >> 15.
                     const _: () = assert!(PAIR_SHIFT == 9);
                     let p0 = _mm_mulhrs_epi16(_mm_slli_epi16::<6>(a0), b0);
