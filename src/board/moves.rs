@@ -121,8 +121,25 @@ impl Board {
         if !ctx.test_all && ctx.pinned.is_empty() {
             // Common case: not in check and nothing pinned, so only king
             // moves and en passant can be illegal. Testing mv.from against
-            // an empty pinned set per move would be pure overhead.
-            for r in 0..buf.len() {
+            // an empty pinned set per move would be pure overhead. The king's
+            // moves are the last ones in the list, so unless an en passant
+            // capture may be among the others, those stay where they are.
+            if self.en_passant_square.is_none() {
+                let king_moves = buf
+                    .iter()
+                    .rev()
+                    .take_while(|mv| mv.piece.piece_type == PieceType::King)
+                    .count();
+                w = buf.len() - king_moves;
+            }
+            debug_assert!(
+                buf[..w]
+                    .iter()
+                    .all(|mv| mv.piece.piece_type != PieceType::King
+                        && mv.move_type != MoveType::EnPassant)
+            );
+            let unchecked = w;
+            for r in unchecked..buf.len() {
                 let mv = buf[r];
                 let needs_test =
                     mv.piece.piece_type == PieceType::King || mv.move_type == MoveType::EnPassant;
