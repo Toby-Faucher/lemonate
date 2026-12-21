@@ -1408,20 +1408,19 @@ impl SearchEngine {
                 continue;
             }
 
+            // Late move pruning: at shallow depth the quiet moves late in the ordering
+            // almost never matter, so skip them (not when in check, giving check, or
+            // when every move so far has been losing to a mate).
+            if lmp_prunable && gives_check == Some(false) {
+                continue;
+            }
+
             // Make the move (unchecked: it comes from this position's
             // legal set, already validated during generation).
             let undo = self.make(board, mv);
             self.played[ply as usize] = Some(PieceTo::of(&mv));
             // Bring the child's TT line in while pruning/reduction bookkeeping runs.
             self.tt_prefetch(board.position_hash());
-
-            // Late move pruning: at shallow depth the quiet moves late in the ordering
-            // almost never matter, so skip them (not when in check, giving check, or
-            // when every move so far has been losing to a mate).
-            if lmp_prunable && gives_check == Some(false) {
-                self.unmake(board, mv, undo);
-                continue;
-            }
 
             // Late move reductions (never for moves that give check).
             let reduction = if lmr_applies && gives_check == Some(false) {
