@@ -670,8 +670,6 @@ mod tests {
         *state
     }
 
-    /// The incrementally updated hash must always equal the hash computed from scratch, through
-    /// random sequences of make_move/unmake_move, do_move/undo_move and null moves.
     #[test]
     fn likely_hash_after_is_the_real_hash_for_ordinary_moves() {
         // The en passant square of the second position must leave the hash.
@@ -696,6 +694,8 @@ mod tests {
         }
     }
 
+    /// The incrementally updated hash must always equal the hash computed from scratch, through
+    /// random sequences of make_move/unmake_move, do_move/undo_move and null moves.
     #[test]
     fn incremental_hash_matches_hash_from_scratch() {
         let starts = [
