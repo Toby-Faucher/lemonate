@@ -1094,16 +1094,24 @@ impl SearchEngine {
                 && board.is_legal_generated(hm, &mut self.move_buffers[ply as usize])
         });
         let mut generated = false;
+        let in_check = board.is_in_check();
         if hash_first.is_none() {
-            if let Some(score) = self.generate_moves(board, ply) {
-                return score;
+            // The pruning below cuts most nodes without a hash move before any move is needed,
+            // so there it is enough to know that this is no stalemate.
+            if hash_move.is_none() && !in_check && ply > 0 {
+                if !board.has_legal_move(&mut self.move_buffers[ply as usize]) {
+                    return 0;
+                }
+            } else {
+                if let Some(score) = self.generate_moves(board, ply) {
+                    return score;
+                }
+                generated = true;
             }
-            generated = true;
         }
 
         // Static evaluation for pruning decisions. Every use is guarded by `!in_check`, so it is
         // not computed in check (`NO_EVAL`), and an eval stored with the TT entry is reused.
-        let in_check = board.is_in_check();
         let raw_eval = if in_check {
             NO_EVAL
         } else {
@@ -1351,7 +1359,9 @@ impl SearchEngine {
                 && move_count > 1
                 && depth <= SEE_PRUNE_MAX_DEPTH
                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
-                && see(board, &mv) < -tp!(SEE_PRUNE_MARGIN) * depth
+                && orderer
+                    .losing_see()
+                    .is_some_and(|see| see < -tp!(SEE_PRUNE_MARGIN) * depth)
             {
                 continue;
             }
@@ -1408,20 +1418,20 @@ impl SearchEngine {
                 continue;
             }
 
-            // Make the move (unchecked: it comes from this position's
-            // legal set, already validated during generation).
-            let undo = self.make(board, mv);
-            self.played[ply as usize] = Some(PieceTo::of(&mv));
-            // Bring the child's TT line in while pruning/reduction bookkeeping runs.
-            self.tt_prefetch(board.position_hash());
-
             // Late move pruning: at shallow depth the quiet moves late in the ordering
             // almost never matter, so skip them (not when in check, giving check, or
             // when every move so far has been losing to a mate).
             if lmp_prunable && gives_check == Some(false) {
-                self.unmake(board, mv, undo);
                 continue;
             }
+
+            // Bring the child's TT line in while the move is made.
+            self.tt_prefetch(board.likely_hash_after(mv));
+
+            // Make the move (unchecked: it comes from this position's
+            // legal set, already validated during generation).
+            let undo = self.make(board, mv);
+            self.played[ply as usize] = Some(PieceTo::of(&mv));
 
             // Late move reductions (never for moves that give check).
             let reduction = if lmr_applies && gives_check == Some(false) {
@@ -1774,9 +1784,9 @@ impl SearchEngine {
                 }
             }
 
+            self.tt_prefetch(board.likely_hash_after(mv));
             // Make the move (unchecked: from this position's legal set).
             let undo = self.make(board, mv);
-            self.tt_prefetch(board.position_hash());
             let score = -self.quiescence(board, -beta, -alpha, ply + 1);
             self.unmake(board, mv, undo);
 

@@ -14,7 +14,7 @@ use crate::Board;
 use crate::bitboard::Bitboard;
 use crate::board::{Move, MoveType};
 use crate::magic::ATTACK_TABLE;
-use crate::types::{Color, PieceType, Square};
+use crate::types::{Color, Piece, PieceType, Square};
 
 use super::fixed_list::FixedList;
 use super::history::{HistoryTable, PieceTo, PieceToScores};
@@ -58,6 +58,11 @@ impl Key {
     #[inline(always)]
     fn index(self) -> usize {
         (255 - (self.0 & 255)) as usize
+    }
+
+    #[inline(always)]
+    fn score(self) -> i32 {
+        self.0 >> 9
     }
 
     #[inline(always)]
@@ -235,7 +240,7 @@ impl MoveOrderer {
 
             // Resolve a provisional capture score via SEE, then rescan.
             if best.is_provisional() {
-                let see_score = see(board, &mv);
+                let see_score = if cannot_lose(&mv) { 0 } else { see(board, &mv) };
                 let score = if see_score >= 0 {
                     // Good capture: base score + MVV-LVA for ordering among good captures.
                     scores::GOOD_CAPTURE
@@ -257,6 +262,15 @@ impl MoveOrderer {
 
             return Some(mv);
         }
+    }
+
+    /// The SEE of the move [`next`](Self::next) just returned if that is a losing capture (it
+    /// was ranked by it), `None` for every other move.
+    #[inline]
+    pub fn losing_see(&self) -> Option<i32> {
+        // Half way between the quiet moves and the losing captures: neither comes near it.
+        let score = self.keys.as_slice()[self.current - 1].score();
+        (score < scores::BAD_CAPTURE / 2).then(|| score - scores::BAD_CAPTURE)
     }
 
     /// Check if there are more moves to try.
@@ -463,7 +477,17 @@ pub fn see(board: &Board, mv: &Move) -> i32 {
 /// Fast approximation of SEE for move ordering.
 #[inline]
 pub fn is_good_capture(board: &Board, mv: &Move) -> bool {
-    see(board, mv) >= 0
+    cannot_lose(mv) || see(board, mv) >= 0
+}
+
+/// True if capture `mv` takes a piece worth at least the capturing one: whatever recaptures, the
+/// exchange cannot come out behind, so its SEE is known to be 0 or more. Not for promotions,
+/// which put a different piece at risk.
+#[inline]
+fn cannot_lose(mv: &Move) -> bool {
+    let value = |piece: Piece| SEE_PIECE_VALUES[piece.piece_type as usize];
+    !matches!(mv.move_type, MoveType::Promotion(_))
+        && mv.captured.is_some_and(|c| value(c) >= value(mv.piece))
 }
 
 /// Score captures for quiescence search into `list` (cleared first).
@@ -1050,5 +1074,32 @@ mod tests {
 
         // Hash move should be first.
         assert_eq!(orderer.next(&board), Some(quiet));
+    }
+
+    #[test]
+    fn a_capture_of_an_equal_or_bigger_piece_never_has_a_negative_see() {
+        // `cannot_lose` stands in for the SEE in the ordering, so the two must agree.
+        let mut skipped = 0;
+        for fen in [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r1b1k2r/ppppnppp/2n2q2/2b5/3NP3/2P1B3/PP3PPP/RN1QKB1R w KQkq - 0 1",
+            "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "4k3/8/3p4/r3N3/8/8/8/4K3 b - - 0 1",
+            "8/8/8/K1pP3r/8/8/8/4k3 w - c6 0 1",
+        ] {
+            let mut board = Board::from_fen(fen).unwrap();
+            for first in board.generate_legal_moves() {
+                let undo = board.do_move(first);
+                for mv in board.generate_legal_moves() {
+                    if cannot_lose(&mv) {
+                        skipped += 1;
+                        assert!(see(&board, &mv) >= 0, "{fen}: {first:?}, {mv:?}");
+                    }
+                }
+                board.undo_move(first, undo);
+            }
+        }
+        assert!(skipped > 100, "only {skipped} captures tried");
     }
 }

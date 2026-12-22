@@ -673,6 +673,30 @@ mod tests {
     /// The incrementally updated hash must always equal the hash computed from scratch, through
     /// random sequences of make_move/unmake_move, do_move/undo_move and null moves.
     #[test]
+    fn likely_hash_after_is_the_real_hash_for_ordinary_moves() {
+        // The en passant square of the second position must leave the hash.
+        for fen in [
+            "4k3/pp3ppp/2n2n2/3p4/3P4/2N2N2/PP3PPP/4K3 w - - 0 1",
+            "4k3/8/8/2pP4/8/8/8/4K2R w - c6 0 1",
+            "4k3/8/2n5/3p4/8/2N5/8/3QK3 w - - 0 1",
+        ] {
+            let mut board = Board::from_fen(fen).unwrap();
+            let mut checked = 0;
+            for mv in board.generate_legal_moves() {
+                if mv.move_type != MoveType::Normal {
+                    continue;
+                }
+                let likely = board.likely_hash_after(mv);
+                let undo = board.do_move(mv);
+                assert_eq!(likely, board.position_hash(), "{fen}: {mv:?}");
+                board.undo_move(mv, undo);
+                checked += 1;
+            }
+            assert!(checked >= 5, "{fen}: only {checked} moves");
+        }
+    }
+
+    #[test]
     fn incremental_hash_matches_hash_from_scratch() {
         let starts = [
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
