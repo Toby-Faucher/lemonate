@@ -14,7 +14,7 @@ use crate::Board;
 use crate::bitboard::Bitboard;
 use crate::board::{Move, MoveType};
 use crate::magic::ATTACK_TABLE;
-use crate::types::{Color, PieceType, Square};
+use crate::types::{Color, Piece, PieceType, Square};
 
 use super::fixed_list::FixedList;
 use super::history::{HistoryTable, PieceTo, PieceToScores};
@@ -58,6 +58,11 @@ impl Key {
     #[inline(always)]
     fn index(self) -> usize {
         (255 - (self.0 & 255)) as usize
+    }
+
+    #[inline(always)]
+    fn score(self) -> i32 {
+        self.0 >> 9
     }
 
     #[inline(always)]
@@ -235,7 +240,7 @@ impl MoveOrderer {
 
             // Resolve a provisional capture score via SEE, then rescan.
             if best.is_provisional() {
-                let see_score = see(board, &mv);
+                let see_score = if cannot_lose(&mv) { 0 } else { see(board, &mv) };
                 let score = if see_score >= 0 {
                     // Good capture: base score + MVV-LVA for ordering among good captures.
                     scores::GOOD_CAPTURE
@@ -257,6 +262,15 @@ impl MoveOrderer {
 
             return Some(mv);
         }
+    }
+
+    /// The SEE of the move [`next`](Self::next) just returned if that is a losing capture (it
+    /// was ranked by it), `None` for every other move.
+    #[inline]
+    pub fn losing_see(&self) -> Option<i32> {
+        // Half way between the quiet moves and the losing captures: neither comes near it.
+        let score = self.keys.as_slice()[self.current - 1].score();
+        (score < scores::BAD_CAPTURE / 2).then(|| score - scores::BAD_CAPTURE)
     }
 
     /// Check if there are more moves to try.
@@ -463,7 +477,17 @@ pub fn see(board: &Board, mv: &Move) -> i32 {
 /// Fast approximation of SEE for move ordering.
 #[inline]
 pub fn is_good_capture(board: &Board, mv: &Move) -> bool {
-    see(board, mv) >= 0
+    cannot_lose(mv) || see(board, mv) >= 0
+}
+
+/// True if capture `mv` takes a piece worth at least the capturing one: whatever recaptures, the
+/// exchange cannot come out behind, so its SEE is known to be 0 or more. Not for promotions,
+/// which put a different piece at risk.
+#[inline]
+fn cannot_lose(mv: &Move) -> bool {
+    let value = |piece: Piece| SEE_PIECE_VALUES[piece.piece_type as usize];
+    !matches!(mv.move_type, MoveType::Promotion(_))
+        && mv.captured.is_some_and(|c| value(c) >= value(mv.piece))
 }
 
 /// Score captures for quiescence search into `list` (cleared first).

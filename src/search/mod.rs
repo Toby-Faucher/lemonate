@@ -1359,7 +1359,9 @@ impl SearchEngine {
                 && move_count > 1
                 && depth <= SEE_PRUNE_MAX_DEPTH
                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
-                && see(board, &mv) < -tp!(SEE_PRUNE_MARGIN) * depth
+                && orderer
+                    .losing_see()
+                    .is_some_and(|see| see < -tp!(SEE_PRUNE_MARGIN) * depth)
             {
                 continue;
             }
