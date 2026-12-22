@@ -1,0 +1,113 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index ee4e6cd..5896e84 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -341,6 +341,14 @@ pub struct SearchEngine {
+     /// Probe WDL in the search at nodes with at most this many pieces; 0 = never (no tables,
+     /// or the root itself was resolved by the tables).
+     tb_max_pieces: u32,
++    /// The root move to search first: the last finished iteration's choice, or the move that has
++    /// since raised alpha at the root. The root's TT entry cannot stand in for it: a failed-low
++    /// search stores whichever move had the highest upper bound there.
++    root_hint: Option<Move>,
++    /// The last root move of the running iteration to raise alpha, with its score and line. A
++    /// move searched before it (the previous choice comes first) is proven no better, so when
++    /// the clock cuts the iteration short this is the move to play.
++    root_raise: Option<PvLine>,
+ }
+ 
+ impl SearchEngine {
+@@ -375,6 +383,8 @@ impl SearchEngine {
+             prev_lines: Vec::new(),
+             syzygy: None,
+             tb_max_pieces: 0,
++            root_hint: None,
++            root_raise: None,
+         }
+     }
+ 
+@@ -594,6 +604,8 @@ impl SearchEngine {
+         // Helpers with a stagger above the cap still search the cap.
+         let start_depth = start_depth.clamp(1, max_depth);
+ 
++        self.root_hint = None;
++
+         // Best-move stability and score trend, for scaling the soft time limit.
+         let mut stable_iters = 0u32;
+ 
+@@ -607,6 +619,8 @@ impl SearchEngine {
+ 
+             // Reset PV lengths for this iteration.
+             self.pv_len = [0; PV_SIZE];
++            self.root_hint = result.best_move;
++            self.root_raise = None;
+ 
+             // Search at this depth.
+             // Aspiration window from the previous iteration's score once the
+@@ -630,7 +644,17 @@ impl SearchEngine {
+             // interrupted iteration is dropped, except a first one that finished at least one root
+             // move: its score and move are real, and the search has nothing better. One that
+             // finished none has no score (-INFINITY).
++            // A later one still gives its move when a root move raised alpha: the previous choice
++            // is searched first, so a new move was found better than it at this depth. The depth
++            // and statistics stay those of the last finished iteration.
+             if self.should_stop_now() && (depth > 1 || self.pv_first_move().is_none()) {
++                if result.depth > 0
++                    && let Some(line) = self.root_raise.take()
++                {
++                    result.best_move = line.pv.first().copied();
++                    result.score = line.score;
++                    result.pv = line.pv;
++                }
+                 break;
+             }
+ 
+@@ -753,6 +777,7 @@ impl SearchEngine {
+                 })
+                 .map(|l| l.score);
+             self.root_moves = Some(rest);
++            self.root_hint = None;
+             self.pv_len = [0; PV_SIZE];
+             let (score, mv) = match previous_score {
+                 Some(s) if depth >= ASPIRATION_MIN_DEPTH && !is_mate_score(s) => {
+@@ -884,6 +909,19 @@ impl SearchEngine {
+         self.info_sink.is_some() && self.time_manager.elapsed_ms() >= self.info_extras_ms
+     }
+ 
++    /// Root move `mv` raised alpha: keep it for an interrupted iteration and search it first in a
++    /// repeat of this one (see `root_raise`, `root_hint`).
++    #[cold]
++    #[inline(never)]
++    fn record_root_raise(&mut self, mv: Move, score: i32) {
++        self.root_hint = Some(mv);
++        self.root_raise = Some(PvLine {
++            depth: self.stats.depth,
++            score,
++            pv: self.pv[0][..self.pv_len[0] as usize].to_vec(),
++        });
++    }
++
+     /// Report the root move about to be searched (`currmove`), once the extras are due.
+     /// Out of line and cold: it runs only at the root, and keeping it out of `negamax`'s
+     /// move loop keeps that loop's code as it was.
+@@ -1035,6 +1073,10 @@ impl SearchEngine {
+             }
+         }
+ 
++        if ply == 0 && self.root_hint.is_some() {
++            hash_move = self.root_hint;
++        }
++
+         // Syzygy WDL probe: exact for a position just after a capture or pawn move (the 50-move
+         // count at 0) without castling rights. A win or loss cuts when it settles the window;
+         // a draw always does. At a PV node that does not cut, a win is a floor for the score
+@@ -1510,6 +1552,9 @@ impl SearchEngine {
+                 if score > alpha {
+                     self.stats.alpha_improvements += 1;
+                     alpha = score;
++                    if ply == 0 {
++                        self.record_root_raise(mv, score);
++                    }
+ 
+                     // Beta cutoff.
+                     if score >= beta {

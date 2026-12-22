@@ -341,6 +341,14 @@ pub struct SearchEngine {
     /// Probe WDL in the search at nodes with at most this many pieces; 0 = never (no tables,
     /// or the root itself was resolved by the tables).
     tb_max_pieces: u32,
+    /// The root move to search first: the last finished iteration's choice, or the move that has
+    /// since raised alpha at the root. The root's TT entry cannot stand in for it: a failed-low
+    /// search stores whichever move had the highest upper bound there.
+    root_hint: Option<Move>,
+    /// The last root move of the running iteration to raise alpha, with its score and line. A
+    /// move searched before it (the previous choice comes first) is proven no better, so when
+    /// the clock cuts the iteration short this is the move to play.
+    root_raise: Option<PvLine>,
 }
 
 impl SearchEngine {
@@ -375,6 +383,8 @@ impl SearchEngine {
             prev_lines: Vec::new(),
             syzygy: None,
             tb_max_pieces: 0,
+            root_hint: None,
+            root_raise: None,
         }
     }
 
@@ -594,6 +604,8 @@ impl SearchEngine {
         // Helpers with a stagger above the cap still search the cap.
         let start_depth = start_depth.clamp(1, max_depth);
 
+        self.root_hint = None;
+
         // Best-move stability and score trend, for scaling the soft time limit.
         let mut stable_iters = 0u32;
 
@@ -607,6 +619,8 @@ impl SearchEngine {
 
             // Reset PV lengths for this iteration.
             self.pv_len = [0; PV_SIZE];
+            self.root_hint = result.best_move;
+            self.root_raise = None;
 
             // Search at this depth.
             // Aspiration window from the previous iteration's score once the
@@ -630,7 +644,17 @@ impl SearchEngine {
             // interrupted iteration is dropped, except a first one that finished at least one root
             // move: its score and move are real, and the search has nothing better. One that
             // finished none has no score (-INFINITY).
+            // A later one still gives its move when a root move raised alpha: the previous choice
+            // is searched first, so a new move was found better than it at this depth. The depth
+            // and statistics stay those of the last finished iteration.
             if self.should_stop_now() && (depth > 1 || self.pv_first_move().is_none()) {
+                if result.depth > 0
+                    && let Some(line) = self.root_raise.take()
+                {
+                    result.best_move = line.pv.first().copied();
+                    result.score = line.score;
+                    result.pv = line.pv;
+                }
                 break;
             }
 
@@ -753,6 +777,7 @@ impl SearchEngine {
                 })
                 .map(|l| l.score);
             self.root_moves = Some(rest);
+            self.root_hint = None;
             self.pv_len = [0; PV_SIZE];
             let (score, mv) = match previous_score {
                 Some(s) if depth >= ASPIRATION_MIN_DEPTH && !is_mate_score(s) => {
@@ -882,6 +907,19 @@ impl SearchEngine {
     /// [`INFO_EXTRAS_MS`]. Reads the clock, so it is called only at the root.
     fn info_extras_due(&self) -> bool {
         self.info_sink.is_some() && self.time_manager.elapsed_ms() >= self.info_extras_ms
+    }
+
+    /// Root move `mv` raised alpha: keep it for an interrupted iteration and search it first in a
+    /// repeat of this one (see `root_raise`, `root_hint`).
+    #[cold]
+    #[inline(never)]
+    fn record_root_raise(&mut self, mv: Move, score: i32) {
+        self.root_hint = Some(mv);
+        self.root_raise = Some(PvLine {
+            depth: self.stats.depth,
+            score,
+            pv: self.pv[0][..self.pv_len[0] as usize].to_vec(),
+        });
     }
 
     /// Report the root move about to be searched (`currmove`), once the extras are due.
@@ -1033,6 +1071,10 @@ impl SearchEngine {
                 self.stats.tt_cutoffs += 1;
                 return score;
             }
+        }
+
+        if ply == 0 && self.root_hint.is_some() {
+            hash_move = self.root_hint;
         }
 
         // Syzygy WDL probe: exact for a position just after a capture or pawn move (the 50-move
@@ -1522,6 +1564,9 @@ impl SearchEngine {
                 if score > alpha {
                     self.stats.alpha_improvements += 1;
                     alpha = score;
+                    if ply == 0 {
+                        self.record_root_raise(mv, score);
+                    }
 
                     // Beta cutoff.
                     if score >= beta {
@@ -3463,6 +3508,45 @@ mod tests {
             r.score, 0,
             "the threefold at the horizon scored {}",
             r.score
+        );
+    }
+
+    #[test]
+    fn an_interrupted_iteration_plays_the_better_move_it_found() {
+        // Wherever the choice changes from one depth to the next, a search stopped one node
+        // before the end of the deeper iteration has already found the new move.
+        let mut changes = 0;
+        for fen in [
+            "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1",
+            "r1b1k2r/ppppnppp/2n2q2/2b5/3NP3/2P1B3/PP3PPP/RN1QKB1R w KQkq - 0 1",
+        ] {
+            let board = Board::from_fen(fen).unwrap();
+            let search = |limits| SearchEngine::new().search(&board, limits);
+            let mut shallow = search(SearchLimits::depth(1));
+            for depth in 2..=9 {
+                let full = search(SearchLimits::depth(depth));
+                if full.best_move != shallow.best_move {
+                    changes += 1;
+                    let limit = full.stats.total_nodes() - 1;
+                    let cut = search(SearchLimits::infinite().with_nodes(limit));
+                    assert_eq!(
+                        cut.depth,
+                        depth - 1,
+                        "{fen}: depth {depth} was not cut short"
+                    );
+                    assert_eq!(cut.best_move, full.best_move, "{fen}: depth {depth}");
+                    assert_eq!(
+                        cut.pv.first().copied(),
+                        cut.best_move,
+                        "{fen}: line of depth {depth}"
+                    );
+                }
+                shallow = full;
+            }
+        }
+        assert!(
+            changes > 0,
+            "no position changed its choice, so nothing was tested"
         );
     }
 }
