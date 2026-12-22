@@ -9,7 +9,7 @@ mod make_move;
 pub use make_move::BoardState;
 
 mod zobrist;
-use zobrist::zobrist_piece_hash;
+use zobrist::{zobrist_en_passant_hash, zobrist_piece_hash, zobrist_side_to_move_hash};
 
 mod fen;
 
@@ -105,6 +105,24 @@ impl Board {
         self.position_hash
     }
 
+    /// The hash the position will have after `mv`, for prefetching: right for most moves, and
+    /// wrong (harmless there) when the move castles, promotes, takes en passant, sets an en
+    /// passant square or changes the castling rights.
+    #[inline]
+    pub fn likely_hash_after(&self, mv: Move) -> u64 {
+        let mut hash = self.position_hash
+            ^ zobrist_side_to_move_hash()
+            ^ zobrist_piece_hash(mv.from, mv.piece)
+            ^ zobrist_piece_hash(mv.to, mv.piece);
+        if let Some(captured) = mv.captured {
+            hash ^= zobrist_piece_hash(mv.to, captured);
+        }
+        if let Some(ep) = self.en_passant_square {
+            hash ^= zobrist_en_passant_hash(Some(ep.file()));
+        }
+        hash
+    }
+
     /// The Zobrist hash computed from scratch from the board state. Make/unmake keep
     /// [`Board::position_hash`] up to date incrementally; tests compare the two.
     pub fn hash_from_scratch(&self) -> u64 {
@@ -115,11 +133,11 @@ impl Board {
             }
         }
         if self.side_to_move == Color::Black {
-            hash ^= zobrist::zobrist_side_to_move_hash();
+            hash ^= zobrist_side_to_move_hash();
         }
         hash ^= self.castling_rights_hash();
         if let Some(ep) = self.en_passant_square {
-            hash ^= zobrist::zobrist_en_passant_hash(Some(ep.file()));
+            hash ^= zobrist_en_passant_hash(Some(ep.file()));
         }
         hash
     }

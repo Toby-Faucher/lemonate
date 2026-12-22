@@ -1075,4 +1075,31 @@ mod tests {
         // Hash move should be first.
         assert_eq!(orderer.next(&board), Some(quiet));
     }
+
+    #[test]
+    fn a_capture_of_an_equal_or_bigger_piece_never_has_a_negative_see() {
+        // `cannot_lose` stands in for the SEE in the ordering, so the two must agree.
+        let mut skipped = 0;
+        for fen in [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r1b1k2r/ppppnppp/2n2q2/2b5/3NP3/2P1B3/PP3PPP/RN1QKB1R w KQkq - 0 1",
+            "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "4k3/8/3p4/r3N3/8/8/8/4K3 b - - 0 1",
+            "8/8/8/K1pP3r/8/8/8/4k3 w - c6 0 1",
+        ] {
+            let mut board = Board::from_fen(fen).unwrap();
+            for first in board.generate_legal_moves() {
+                let undo = board.do_move(first);
+                for mv in board.generate_legal_moves() {
+                    if cannot_lose(&mv) {
+                        skipped += 1;
+                        assert!(see(&board, &mv) >= 0, "{fen}: {first:?}, {mv:?}");
+                    }
+                }
+                board.undo_move(first, undo);
+            }
+        }
+        assert!(skipped > 100, "only {skipped} captures tried");
+    }
 }

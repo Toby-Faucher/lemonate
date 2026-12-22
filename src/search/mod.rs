@@ -1425,12 +1425,13 @@ impl SearchEngine {
                 continue;
             }
 
+            // Bring the child's TT line in while the move is made.
+            self.tt_prefetch(board.likely_hash_after(mv));
+
             // Make the move (unchecked: it comes from this position's
             // legal set, already validated during generation).
             let undo = self.make(board, mv);
             self.played[ply as usize] = Some(PieceTo::of(&mv));
-            // Bring the child's TT line in while pruning/reduction bookkeeping runs.
-            self.tt_prefetch(board.position_hash());
 
             // Late move reductions (never for moves that give check).
             let reduction = if lmr_applies && gives_check == Some(false) {
@@ -1783,9 +1784,9 @@ impl SearchEngine {
                 }
             }
 
+            self.tt_prefetch(board.likely_hash_after(mv));
             // Make the move (unchecked: from this position's legal set).
             let undo = self.make(board, mv);
-            self.tt_prefetch(board.position_hash());
             let score = -self.quiescence(board, -beta, -alpha, ply + 1);
             self.unmake(board, mv, undo);
 
