@@ -1427,8 +1427,13 @@ impl SearchEngine {
             // A non-PV move on a line that has strayed from the first-choice move often is a
             // worse bet than the table assumes: reduce it a little more.
             let strayed = !is_pv && discrepancies >= tp!(DISC_LMR_THRESHOLD) as u8;
+            let history = if lmr_applies {
+                self.quiet_history_score(ply, &mv)
+            } else {
+                0
+            };
             let lmr_reduction = if lmr_applies {
-                self.late_move_reduction(depth, move_count, &mv, ply)
+                self.late_move_reduction(depth, move_count, history)
                     + i32::from(!improving)
                     + if strayed { tp!(DISC_LMR_EXTRA) } else { 0 }
             } else {
@@ -1447,6 +1452,12 @@ impl SearchEngine {
                 && !is_tactical
                 && move_count > (tp!(LMP_BASE) + depth * depth) as usize
                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32);
+            // History pruning: a quiet move that has kept failing here and after these moves is
+            // not worth even a reduced search near the leaves.
+            let history_prunable = !is_pv
+                && depth <= tp!(HIST_PRUNE_MAX_DEPTH)
+                && history < -tp!(HIST_PRUNE_MARGIN) * depth
+                && best_score > -(MATE_SCORE - MAX_DEPTH as i32);
             let gives_check =
                 (futility_prunable || lmp_prunable || lmr_applies).then(|| board.gives_check(&mv));
             if futility_prunable && gives_check == Some(false) {
@@ -1463,7 +1474,7 @@ impl SearchEngine {
             // Late move pruning: at shallow depth the quiet moves late in the ordering
             // almost never matter, so skip them (not when in check, giving check, or
             // when every move so far has been losing to a mate).
-            if lmp_prunable && gives_check == Some(false) {
+            if (lmp_prunable || history_prunable) && gives_check == Some(false) {
                 continue;
             }
 
@@ -1994,7 +2005,7 @@ impl SearchEngine {
     ///
     /// # Returns
     /// The reduction amount in whole plies; the caller adds the `!improving` ply.
-    fn late_move_reduction(&self, depth: i32, move_count: usize, mv: &Move, ply: u8) -> i32 {
+    fn late_move_reduction(&self, depth: i32, move_count: usize, history: i32) -> i32 {
         // Table lookup with the identical formula (depth/move_count clamped
         // to the table range; legal move counts never exceed 218).
         let d = depth.clamp(0, 128) as usize;
@@ -2002,7 +2013,7 @@ impl SearchEngine {
         // In 1/1024 ply: the table less one ply per HIST_LMR_DIV of the quiet move's history
         // (more reduction for negative history), rounded down only at the end. With no history
         // it is exactly the whole-ply table. Never below 0, never past the table's own cap.
-        let fine = lmr_lookup(d, m) - self.quiet_history_score(ply, mv) * 1024 / tp!(HIST_LMR_DIV);
+        let fine = lmr_lookup(d, m) - history * 1024 / tp!(HIST_LMR_DIV);
         (fine >> 10).clamp(0, (depth - 1).max(1))
     }
 
@@ -3402,7 +3413,10 @@ mod tests {
         let table = |m: usize| lmr_lookup(depth as usize, m) >> 10;
         let reductions = |e: &SearchEngine| -> Vec<(i32, i32)> {
             (4..60)
-                .map(|m| (e.late_move_reduction(depth, m, &mv, 0), table(m)))
+                .map(|m| {
+                    let history = e.quiet_history_score(0, &mv);
+                    (e.late_move_reduction(depth, m, history), table(m))
+                })
                 .collect()
         };
 

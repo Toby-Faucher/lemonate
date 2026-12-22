@@ -70,6 +70,11 @@ tunables! {
     DISC_LMR_EXTRA = 1, 0, 3, 0.5;
     /// LMR: a quiet move's combined history score worth one ply less reduction.
     HIST_LMR_DIV = 8192, 2048, 49152, 800.0;
+    /// History pruning: a quiet move is skipped when its combined history score is below
+    /// `-margin * depth`.
+    HIST_PRUNE_MARGIN = 2500, 500, 10000, 250.0;
+    /// History pruning: deepest node where it applies.
+    HIST_PRUNE_MAX_DEPTH = 4, 1, 8, 0.5;
     /// Null move: base reduction (plus `depth / NULL_MOVE_DEPTH_DIV`).
     NULL_MOVE_REDUCTION = 3, 1, 5, 0.5;
     /// Null move: the reduction grows by one ply every this many plies of depth.
