@@ -349,6 +349,8 @@ pub struct SearchEngine {
     /// move searched before it (the previous choice comes first) is proven no better, so when
     /// the clock cuts the iteration short this is the move to play.
     root_raise: Option<PvLine>,
+    /// Nodes spent under each root move so far in this search, over all iterations.
+    root_effort: Vec<(Move, u64)>,
 }
 
 impl SearchEngine {
@@ -385,6 +387,7 @@ impl SearchEngine {
             tb_max_pieces: 0,
             root_hint: None,
             root_raise: None,
+            root_effort: Vec::new(),
         }
     }
 
@@ -605,6 +608,7 @@ impl SearchEngine {
         let start_depth = start_depth.clamp(1, max_depth);
 
         self.root_hint = None;
+        self.root_effort.clear();
 
         // Best-move stability and score trend, for scaling the soft time limit.
         let mut stable_iters = 0u32;
@@ -667,8 +671,15 @@ impl SearchEngine {
                 } else {
                     result.score - score
                 };
+                let node_scale = match best_move {
+                    // The other MultiPV lines search the root again, which blurs the shares.
+                    Some(mv) if self.multipv == 1 => {
+                        TimeManager::node_share_scale(depth, self.root_share(mv))
+                    }
+                    _ => 1.0,
+                };
                 self.time_manager
-                    .adjust_after_iteration(stable_iters, changed, drop);
+                    .adjust_after_iteration(stable_iters, changed, drop, node_scale);
             } else {
                 stable_iters = 1;
             }
@@ -920,6 +931,27 @@ impl SearchEngine {
             score,
             pv: self.pv[0][..self.pv_len[0] as usize].to_vec(),
         });
+    }
+
+    /// Add `nodes` to the count of root move `mv`.
+    #[cold]
+    #[inline(never)]
+    fn record_root_effort(&mut self, mv: Move, nodes: u64) {
+        match self.root_effort.iter_mut().find(|(m, _)| *m == mv) {
+            Some((_, n)) => *n += nodes,
+            None => self.root_effort.push((mv, nodes)),
+        }
+    }
+
+    /// The share (0 to 1) of this search's root nodes that went under root move `mv`.
+    fn root_share(&self, mv: Move) -> f64 {
+        let total: u64 = self.root_effort.iter().map(|(_, n)| n).sum();
+        let own = self
+            .root_effort
+            .iter()
+            .find(|(m, _)| *m == mv)
+            .map_or(0, |(_, n)| *n);
+        own as f64 / total.max(1) as f64
     }
 
     /// Report the root move about to be searched (`currmove`), once the extras are due.
@@ -1472,6 +1504,7 @@ impl SearchEngine {
 
             // Make the move (unchecked: it comes from this position's
             // legal set, already validated during generation).
+            let nodes_before = self.stats.nodes + self.stats.qnodes;
             let undo = self.make(board, mv);
             self.played[ply as usize] = Some(PieceTo::of(&mv));
 
@@ -1526,6 +1559,8 @@ impl SearchEngine {
 
             // Check for time out; a root move is a boundary worth a fresh look at the clock.
             let timed_out = if ply == 0 {
+                let spent = self.stats.nodes + self.stats.qnodes - nodes_before;
+                self.record_root_effort(mv, spent);
                 self.should_stop_now()
             } else {
                 self.should_stop()

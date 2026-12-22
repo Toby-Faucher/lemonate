@@ -1,0 +1,15 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index ee4e6cd..7ae06e1 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1130,7 +1130,10 @@ impl SearchEngine {
+             && static_eval > self.eval_stack[ply as usize - 2];
+ 
+         // Reverse futility pruning: static eval far above beta at shallow depth.
++        // Not in a singular verification: the eval includes the excluded move's prospects, so it
++        // cannot show that another move holds the score.
+         if !is_pv
++            && excluded.is_none()
+             && !in_check
+             && (1..=tp!(REVERSE_FUTILITY_MAX_DEPTH)).contains(&depth)
+             && beta.abs() < MATE_SCORE - MAX_DEPTH as i32

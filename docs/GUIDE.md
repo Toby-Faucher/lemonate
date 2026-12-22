@@ -461,11 +461,17 @@ For `go wtime ... btime ...` the engine budgets this move as:
 
 ```text
 base = remaining / 30 + remaining * 0.05   (+ 0.9 * increment)
-hard limit = min(base, 25% of remaining)     // never exceed
-soft limit = 60% of the hard limit           // don't start a new depth after this
+budget     = min(base, 25% of remaining)
+hard limit = min(2 * budget, 25% of remaining)   // never exceed
+soft limit = 60% of the budget * scale           // don't start a new depth after this
 ```
 
 The soft limit is checked between iterations; the hard limit stops a search in progress.
+
+`scale` is set again after every iteration. It is lower when the best move has stayed the same, and
+higher when the best move just changed or its score dropped. From depth 8 it also follows the best
+move's share of the root nodes: when nearly all the nodes went under one move, the others were easy
+to refute and the engine moves sooner; when the others took a lot of nodes too, it thinks longer.
 
 ### Lazy SMP (several threads)
 
