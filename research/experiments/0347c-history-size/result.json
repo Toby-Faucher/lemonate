@@ -1,0 +1,53 @@
+{
+  "baseline_commit": "cf48a3a463f7c22050c0843e31660539b8c3f282",
+  "candidate_commit": "6f434633b2a2a578255d211d2bdfd2f302b9c01d",
+  "config_hash": "bench-sprt",
+  "gate": {
+    "preflight": "skipped",
+    "build": "pass",
+    "test": "skipped",
+    "perft": "skipped",
+    "sprt": "fail"
+  },
+  "sprt": {
+    "games": 1000,
+    "wins": 294,
+    "losses": 203,
+    "draws": 503,
+    "elo": 31.7,
+    "elo_err": 11.87,
+    "llr": 6.762923950434393,
+    "verdict": "inconclusive",
+    "penta": [
+      8,
+      78,
+      239,
+      165,
+      10
+    ],
+    "nelo": 57.87,
+    "nelo_err": 21.53,
+    "wall_s": 1903,
+    "machine": "bawn",
+    "tool": "fastchess",
+    "model": "logistic",
+    "tc": "10+0.1",
+    "bounds": [
+      0,
+      10
+    ],
+    "alpha": 1e-06,
+    "beta": 1e-06,
+    "game_cap": 16000,
+    "budget": 1000,
+    "depth": {
+      "games": 1000,
+      "cand": 16.188,
+      "base": 16.13,
+      "delta": 0.058,
+      "delta_err": 0.031
+    }
+  },
+  "status": "inconclusive",
+  "reason": "fixed-length sizing of 0347 (#341), 1000 games set in advance: use this number for the gain, not the +72.8 of the SPRT that stopped at 218 games"
+}

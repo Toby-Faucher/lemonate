@@ -1,0 +1,67 @@
+diff --git a/src/search/history.rs b/src/search/history.rs
+index 656b100..1efb2f4 100644
+--- a/src/search/history.rs
++++ b/src/search/history.rs
+@@ -35,16 +35,21 @@ const _: () = assert!(MAX_HISTORY_SCORE <= i16::MAX as i32);
+ /// Maximum history score before scaling.
+ pub const MAX_HISTORY_SCORE: i32 = 16384;
+ 
+-/// History bonus for the cutoff move: `HISTORY_BONUS_MUL * depth^2 / 32` (depth^2 by default).
++/// Depth at which the history bonus and penalty stop growing.
++const HISTORY_MAX_DEPTH: i32 = 10;
++
++/// History bonus for the cutoff move: `HISTORY_BONUS_MUL` per ply of depth, up to
++/// `HISTORY_MAX_DEPTH`. Linear, so that the many shallow cutoffs move a score far enough on the
++/// `MAX_HISTORY_SCORE` scale to matter to the late move reductions (`HIST_LMR_DIV`).
+ #[inline]
+ fn history_bonus(depth: i32) -> i32 {
+-    tp!(HISTORY_BONUS_MUL) * depth * depth / 32
++    tp!(HISTORY_BONUS_MUL) * depth.min(HISTORY_MAX_DEPTH)
+ }
+ 
+-/// History penalty for the quiets tried before it: `HISTORY_MALUS_MUL * depth^2 / 32`.
++/// History penalty for the quiets tried before it: `HISTORY_MALUS_MUL` per ply, likewise.
+ #[inline]
+ fn history_malus(depth: i32) -> i32 {
+-    tp!(HISTORY_MALUS_MUL) * depth * depth / 32
++    tp!(HISTORY_MALUS_MUL) * depth.min(HISTORY_MAX_DEPTH)
+ }
+ 
+ /// History table for quiet move ordering.
+@@ -383,7 +388,7 @@ mod tests {
+             "Score should be positive after cutoff: {}",
+             score
+         );
+-        assert_eq!(score, history_bonus(5)); // HISTORY_BONUS_MUL * 5 * 5 / 32
++        assert_eq!(score, history_bonus(5)); // HISTORY_BONUS_MUL * 5
+     }
+ 
+     #[test]
+diff --git a/src/search/params.rs b/src/search/params.rs
+index 218b00f..3fd56f5 100644
+--- a/src/search/params.rs
++++ b/src/search/params.rs
+@@ -69,7 +69,7 @@ tunables! {
+     /// LMR: extra plies of reduction on a line at or past `DISC_LMR_THRESHOLD` discrepancies.
+     DISC_LMR_EXTRA = 1, 0, 3, 0.5;
+     /// LMR: a quiet move's combined history score worth one ply less reduction.
+-    HIST_LMR_DIV = 16384, 4096, 49152, 2000.0;
++    HIST_LMR_DIV = 8192, 2048, 49152, 800.0;
+     /// Null move: base reduction (plus `depth / NULL_MOVE_DEPTH_DIV`).
+     NULL_MOVE_REDUCTION = 3, 1, 5, 0.5;
+     /// Null move: the reduction grows by one ply every this many plies of depth.
+@@ -98,10 +98,10 @@ tunables! {
+     SINGULAR_BETA_MARGIN = 32, 8, 80, 3.0;
+     /// Singular extensions: extend twice when the alternatives fail this far below that beta.
+     DOUBLE_EXT_MARGIN = 20, 0, 60, 3.0;
+-    /// History: bonus for the cutoff move is `mul * depth^2 / 32`.
+-    HISTORY_BONUS_MUL = 29, 8, 96, 3.0;
+-    /// History: penalty for quiets tried before the cutoff is `mul * depth^2 / 32`.
+-    HISTORY_MALUS_MUL = 31, 8, 96, 3.0;
++    /// History: bonus for the cutoff move is `mul * min(depth, 10)`.
++    HISTORY_BONUS_MUL = 200, 20, 600, 20.0;
++    /// History: penalty for quiets tried before the cutoff is `mul * min(depth, 10)`.
++    HISTORY_MALUS_MUL = 200, 20, 600, 20.0;
+     /// Quiescence delta pruning: slack added to the captured piece's value.
+     QS_DELTA_MARGIN = 230, 50, 400, 12.0;
+     /// Material scaling of the static eval: constant term of the scale, out of 1024.
