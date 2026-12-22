@@ -1,0 +1,15 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 5a143e3..b7b81c3 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1599,7 +1599,9 @@ impl SearchEngine {
+                 stored_score,
+                 depth as u8,
+                 entry_type,
+-                best_move,
++                // When every move failed low, the "best" one is only the one with the loosest
++                // bound: no better guess than none (the store keeps an older move, if any).
++                best_move.filter(|_| entry_type != EntryType::UpperBound),
+                 tt_eval,
+             );
+         }
