@@ -935,6 +935,11 @@ Seed 1 read flat, the 2-seed pool +11.8: the 4-seed pool is the figure. Doubling
 shards gave (+21.5, exp 0333): diminishing returns; 32 more converted shards and the other binpack files are unused. Same
 architecture, same speed. `nets/NOTICE.md` (ODbL) is unchanged in substance.
 
+## GPU trainer (2026-12-28)
+
+[`gpu/`](gpu/README.md) trains the v4 net with PyTorch on exported shards of the same data (`nnue-trainer --export-shards`), for
+Kaggle's free GPUs. The CPU trainer still writes the net file, from the `.f32` the GPU trainer makes.
+
 ## Visited-position screen (2026-12-17)
 
 `visited-screen` scores nets on positions from real games, labelled with Stockfish, and checks the score against measured Elo. It ranks our nine nets better than the fixed validation file but not clearly enough to gate SPRTs; method, numbers and verdict in [`visited-screen.md`](visited-screen.md).
