@@ -193,6 +193,29 @@ jobs:
           bash -n bench/hooks/pre-push
           bash -n research/nnue/train.sh
 
+  gpu-trainer:
+    name: GPU trainer (on the CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install && rustc --version
+      - name: The CPU trainer, the shard export and the engine's evaluations
+        run: cargo build --release --bin nnue-trainer --bin visited-screen
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: PyTorch (CPU build)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/venv/bin/pip" install -q numpy==2.5.5 zstandard==0.26.0
+      - name: Against the CPU trainer and the engine
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" research/nnue/gpu/test_train.py
+          "$RUNNER_TEMP/venv/bin/python" -m py_compile research/nnue/gpu/*.py
+
   caltrop:
     name: caltrop
     runs-on: ubuntu-latest
