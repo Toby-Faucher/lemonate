@@ -59,7 +59,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The shipped width, the other two are Cargo features (HIDDEN in src/nnue/mod.rs). The
+          # The shipped width, the others are Cargo features (HIDDEN in src/nnue/mod.rs). The
           # kernels' lane counts depend on the width, so each build needs its own run.
           - width: 768
             features: ""
@@ -67,6 +67,8 @@ jobs:
             features: hidden-640
           - width: 512
             features: hidden-512
+          - width: 1024
+            features: hidden-1024
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain

@@ -68,13 +68,22 @@ class GpuTrainer(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not a packed shard"):
             shards.unpack(b"x" * 64)
 
+    def test_same_weights_with_king_buckets_and_a_factoriser(self):
+        for name, arch in (("kb4", ["--king-buckets", 4]), ("kb4f", ["--king-buckets", 4, "--factoriser"])):
+            with self.subTest(name):
+                self.same_weights(name, arch)
+
     def test_same_weights_as_the_cpu_trainer(self):
+        self.same_weights("plain", [])
+
+    def same_weights(self, name, arch):
         # With every position in one batch the order does not matter, so the two must agree step for step.
-        args = ["--epochs", 10, "--batch", 100000]
-        _, cpu_log = tool("nnue-trainer", *RUN, *args, "--threads", 2, "--out", self.dir / "cpu.nnue")
-        got, log = self.train("gpu", *args)
-        want = np.fromfile(self.dir / "cpu.f32", "<f4")
-        start = np.fromfile(self.dir / "raw/init.f32", "<f4")
+        args = ["--epochs", 10, "--batch", 100000, *arch]
+        tool("nnue-trainer", *RUN, *arch, "--stream", "--export-shards", self.dir / name, "--shards", 1)
+        _, cpu_log = tool("nnue-trainer", *RUN, *args, "--threads", 2, "--out", self.dir / f"{name}-cpu.nnue")
+        got, log = self.train(f"{name}-gpu", *args, "--init", self.dir / name / "init.f32")
+        want = np.fromfile(self.dir / f"{name}-cpu.f32", "<f4")
+        start = np.fromfile(self.dir / name / "init.f32", "<f4")
         self.assertGreater(np.abs(want - start).max(), 5e-3)
         # Adam turns the rounding of a gradient near zero into part of a step, so a few weights may differ more.
         self.assertLess(np.quantile(np.abs(got - want), 0.999), 1e-6)
@@ -84,7 +93,7 @@ class GpuTrainer(unittest.TestCase):
         np.testing.assert_allclose(figures(log), figures(cpu_log), atol=3e-6)
 
     def test_the_engine_evaluates_the_net_like_the_quantised_trainer_net(self):
-        weights, _ = self.train("quant", "--epochs", 3, "--batch", 64)
+        weights, _ = self.train("quant", "--epochs", 3, "--batch", 64)  # plain; the factorised form is folded by the Rust side
         tool("nnue-trainer", "--arch", "v4", "--init", self.dir / "quant.f32", "--epochs", 0, "--out", self.dir / "quant.nnue")
         data = self.dir / "all.bin"
         data.write_bytes(b"".join(p.read_bytes() for p in sorted(DATA.glob("*.bin"))))
@@ -111,7 +120,7 @@ class GpuTrainer(unittest.TestCase):
 def quantised_evals(net, columns):
     """The engine's integer arithmetic (`lemonate::nnue::Head`) on the trainer's weights and features."""
     q = lambda p, scale: torch.floor(p.detach().double().abs() * scale + 0.5).mul(p.detach().sign()).long()
-    x, bucket, _ = train.decode(*train.to_device(columns, "cpu"), 0.25)
+    x, _, bucket, _ = train.decode(*train.to_device(columns, "cpu"), 0.25)
     acc = (x.long() @ q(net.ft, 255) + q(net.ft_bias, 255)).clamp(0, 255)
     lo, hi = acc.split(net.hidden // 2, 1)
     h = torch.cat(((lo * hi + 256) >> 9).chunk(2), 1)

@@ -41,10 +41,17 @@ Different:
    loss and the weights stay in 32).
 3. At exactly 0 and 1 the clipped ReLU passes the gradient here and not there.
 
-Tests: ten steps from the same start with every position in one batch give the CPU trainer's weights and losses; the engine
+`--king-buckets 4 --factoriser` and `--hidden N` are the CPU trainer's flags and build width; give it the same ones when it writes the
+net. A random start (no `--init`) has the CPU trainer's distribution, not its draws.
+
+Tests: ten steps from the same start with every position in one batch give the CPU trainer's weights and losses, with king
+buckets and a factoriser too; the engine
 evaluates the converted net exactly like the trainer's weights in integer arithmetic; a stopped and resumed run gives the same
 weights as a whole one. By hand (2026-12-28): net 14v768sf2's weights score val 0.007012 | val_result 0.068741 on its own
 validation games, the figures of its training log.
+
+Speed on one Kaggle T4 (2026-12-28, 3M positions): width 768 about 535k positions/s in fp32 and 855k with amp, width 1024 about
+690k and 1536 about 490k with amp. A Kaggle session has two T4s and trains one net on each.
 
 ## Why not bullet
 
