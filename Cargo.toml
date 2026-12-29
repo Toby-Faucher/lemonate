@@ -30,6 +30,8 @@ tune = []
 hidden-640 = []
 # HIDDEN = 512: the width of nets 10e to 14h (a v4 net must match the build's width exactly).
 hidden-512 = []
+# HIDDEN = 1024: a wider net to train and test (exp 0351); no shipped net has this width.
+hidden-1024 = []
 
 [dependencies]
 

@@ -39,11 +39,21 @@ pub const MAX_KING_BUCKETS: usize = 4;
 /// Hidden neurons per side: 768 (net 14v), or 512 with the `hidden-512` feature (nets 10e to 14h) or 640 with the
 /// `hidden-640` feature. The SIMD kernels need a multiple of 128 (16 AVX2 lanes x 8-register tiles), the trainer's
 /// of 64. A v3 net narrower than `HIDDEN` loads zero-padded; a v4 net must match exactly.
-#[cfg(not(any(feature = "hidden-512", feature = "hidden-640")))]
+#[cfg(not(any(
+    feature = "hidden-512",
+    feature = "hidden-640",
+    feature = "hidden-1024"
+)))]
 pub const HIDDEN: usize = 768;
 /// See the 768 default above.
 #[cfg(all(feature = "hidden-640", not(feature = "hidden-512")))]
 pub const HIDDEN: usize = 640;
+/// See the 768 default above.
+#[cfg(all(
+    feature = "hidden-1024",
+    not(any(feature = "hidden-512", feature = "hidden-640"))
+))]
+pub const HIDDEN: usize = 1024;
 /// See the 768 default above.
 #[cfg(feature = "hidden-512")]
 pub const HIDDEN: usize = 512;
@@ -1565,14 +1575,22 @@ mod tests {
 
     /// The shipped net is 768 wide: a `hidden-512` or `hidden-640` build cannot load it, so the tests
     /// that need it are ignored there and the kernel and header tests still run.
-    const SHIPPED_NET_FITS: bool = !cfg!(any(feature = "hidden-512", feature = "hidden-640"));
+    const SHIPPED_NET_FITS: bool = !cfg!(any(
+        feature = "hidden-512",
+        feature = "hidden-640",
+        feature = "hidden-1024"
+    ));
 
     /// The accumulators add and subtract i16 rows with wrapping arithmetic, which gives the
     /// right answer only when the true sum fits i16. Check that it does for every position the
     /// piece limits allow, for every neuron of the embedded net.
     #[test]
     #[cfg_attr(
-        any(feature = "hidden-512", feature = "hidden-640"),
+        any(
+            feature = "hidden-512",
+            feature = "hidden-640",
+            feature = "hidden-1024"
+        ),
         ignore = "needs the shipped 768-wide net"
     )]
     fn accumulators_cannot_overflow_i16() {
@@ -1593,7 +1611,11 @@ mod tests {
     /// of those in i32: neither step may overflow, whatever the accumulators hold.
     #[test]
     #[cfg_attr(
-        any(feature = "hidden-512", feature = "hidden-640"),
+        any(
+            feature = "hidden-512",
+            feature = "hidden-640",
+            feature = "hidden-1024"
+        ),
         ignore = "needs the shipped 768-wide net"
     )]
     fn output_layer_cannot_overflow() {
@@ -1883,7 +1905,11 @@ mod tests {
 
     #[test]
     #[cfg_attr(
-        any(feature = "hidden-512", feature = "hidden-640"),
+        any(
+            feature = "hidden-512",
+            feature = "hidden-640",
+            feature = "hidden-1024"
+        ),
         ignore = "needs the shipped 768-wide net"
     )]
     fn evaluation_is_colour_symmetric() {
@@ -1909,7 +1935,11 @@ mod tests {
     /// captures, castling, en passant and promotions, and after taking moves back.
     #[test]
     #[cfg_attr(
-        any(feature = "hidden-512", feature = "hidden-640"),
+        any(
+            feature = "hidden-512",
+            feature = "hidden-640",
+            feature = "hidden-1024"
+        ),
         ignore = "needs the shipped 768-wide net"
     )]
     fn incremental_matches_refresh() {
@@ -2172,7 +2202,11 @@ mod tests {
     /// (so the comparison is not empty).
     #[test]
     #[cfg_attr(
-        any(feature = "hidden-512", feature = "hidden-640"),
+        any(
+            feature = "hidden-512",
+            feature = "hidden-640",
+            feature = "hidden-1024"
+        ),
         ignore = "needs the shipped 768-wide net"
     )]
     fn v3_evaluation_is_mirror_symmetric() {
@@ -2379,7 +2413,11 @@ mod tests {
     /// Whatever net ships (v1, v2 or v3) parses, matches this build and has valid output rows.
     #[test]
     #[cfg_attr(
-        any(feature = "hidden-512", feature = "hidden-640"),
+        any(
+            feature = "hidden-512",
+            feature = "hidden-640",
+            feature = "hidden-1024"
+        ),
         ignore = "needs the shipped 768-wide net"
     )]
     fn shipped_net_loads_and_every_row_is_valid() {
@@ -3001,7 +3039,11 @@ mod tests {
 
     #[test]
     #[cfg_attr(
-        any(feature = "hidden-512", feature = "hidden-640"),
+        any(
+            feature = "hidden-512",
+            feature = "hidden-640",
+            feature = "hidden-1024"
+        ),
         ignore = "needs the shipped 768-wide net"
     )]
     fn a_net_file_loads_to_the_same_net_as_its_bytes() {
@@ -3083,7 +3125,11 @@ mod tests {
     /// `EvalFile` tests in `tests/uci.rs` do it in a process of their own.)
     #[test]
     #[cfg_attr(
-        any(feature = "hidden-512", feature = "hidden-640"),
+        any(
+            feature = "hidden-512",
+            feature = "hidden-640",
+            feature = "hidden-1024"
+        ),
         ignore = "needs the shipped 768-wide net"
     )]
     fn a_failed_net_load_keeps_the_active_net() {

@@ -67,7 +67,11 @@ fn castling_rights_or_too_many_pieces_are_not_probed() {
 /// within the 50-move rule.
 #[test]
 #[cfg_attr(
-    any(feature = "hidden-512", feature = "hidden-640"),
+    any(
+        feature = "hidden-512",
+        feature = "hidden-640",
+        feature = "hidden-1024"
+    ),
     ignore = "needs the shipped 768-wide net"
 )]
 fn the_root_keeps_only_winning_moves() {
@@ -88,7 +92,11 @@ fn the_root_keeps_only_winning_moves() {
 
 #[test]
 #[cfg_attr(
-    any(feature = "hidden-512", feature = "hidden-640"),
+    any(
+        feature = "hidden-512",
+        feature = "hidden-640",
+        feature = "hidden-1024"
+    ),
     ignore = "needs the shipped 768-wide net"
 )]
 fn the_search_probes_only_with_tables_set() {

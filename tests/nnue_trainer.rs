@@ -16,10 +16,28 @@ use std::process::Command;
 /// from then on they pin the default run against the recipe flags. Regenerated again when `HIDDEN` went
 /// from 256 to 384 (net 10d), to 512 (net 10e) and to 768 (net 14v768): the width is part of every written file
 /// (the `hidden-512` and `hidden-640` builds have their own values, below).
-#[cfg(not(any(feature = "hidden-512", feature = "hidden-640")))]
+#[cfg(not(any(
+    feature = "hidden-512",
+    feature = "hidden-640",
+    feature = "hidden-1024"
+)))]
 const REFERENCE_NET_HASH: u64 = 0xdea1_933a_2a02_a344;
-#[cfg(not(any(feature = "hidden-512", feature = "hidden-640")))]
+#[cfg(not(any(
+    feature = "hidden-512",
+    feature = "hidden-640",
+    feature = "hidden-1024"
+)))]
 const REFERENCE_F32_HASH: u64 = 0x290d_ef11_ca1e_4743;
+#[cfg(all(
+    feature = "hidden-1024",
+    not(any(feature = "hidden-512", feature = "hidden-640"))
+))]
+const REFERENCE_NET_HASH: u64 = 0xbb6f_4df6_bd19_81cd;
+#[cfg(all(
+    feature = "hidden-1024",
+    not(any(feature = "hidden-512", feature = "hidden-640"))
+))]
+const REFERENCE_F32_HASH: u64 = 0x21ad_1af9_f6e4_1f35;
 #[cfg(feature = "hidden-512")]
 const REFERENCE_NET_HASH: u64 = 0x1e32_714d_5164_4f93;
 #[cfg(feature = "hidden-512")]
@@ -568,7 +586,11 @@ fn val_file_is_a_fixed_held_out_set_with_a_reproducible_loss() {
 #[test]
 // datagen plays with the embedded net, which a `hidden-512` or `hidden-640` build cannot load.
 #[cfg_attr(
-    any(feature = "hidden-512", feature = "hidden-640"),
+    any(
+        feature = "hidden-512",
+        feature = "hidden-640",
+        feature = "hidden-1024"
+    ),
     ignore = "needs the shipped 768-wide net"
 )]
 fn val_file_from_a_datagen_seed_is_accepted() {
