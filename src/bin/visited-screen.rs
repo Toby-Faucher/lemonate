@@ -8,6 +8,7 @@
 //! ```text
 //! visited-screen sample --out FILE.bin [--per-game 8] [--seed 1] [--min-ply 4] PGN...   (- reads stdin)
 //! visited-screen score [--threads 2] --data FILE.bin [--data FILE.bin ...] NET.nnue...
+//! visited-screen evals --data FILE.bin NET.nnue      (one evaluation per record, in centipawns)
 //! visited-screen correlate --elo ELO.tsv --scores LABEL=SCORES.tsv ... [--baseline LABEL.metric]
 //!     [--draws 20000] [--seed 1] [--pair-gap 15]
 //! ```
@@ -44,6 +45,7 @@ use std::path::{Path, PathBuf};
 const USAGE: &str = "usage:
   visited-screen sample --out FILE.bin [--per-game 8] [--seed 1] [--min-ply 4] PGN...   (- reads stdin)
   visited-screen score [--threads 2] --data FILE.bin [--data FILE.bin ...] NET.nnue...
+  visited-screen evals --data FILE.bin NET.nnue
   visited-screen correlate --elo ELO.tsv --scores LABEL=SCORES.tsv ... [--baseline LABEL.metric] [--draws 20000] [--seed 1] [--pair-gap 15]";
 
 /// Scale of the net's output: win probability = sigmoid(centipawns / SCALE).
@@ -56,6 +58,7 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         Some("sample") => sample_cmd(&args[1..]),
         Some("score") => score_cmd(&args[1..]),
+        Some("evals") => evals_cmd(&args[1..]),
         Some("correlate") => correlate_cmd(&args[1..]),
         _ => Err(USAGE.to_string()),
     };
@@ -687,6 +690,29 @@ fn score_net(evals: &[i32], records: &[ChessBoard]) -> Scores {
 
 const SCORE_HEADER: &str = "net\tn\tn_result\tcal_scale\tval_lo\tval_result_lo\tll_result_lo\tll_cal_lo\tmse_label_lo\trho_label_hi\tdll_result\tdll_se";
 
+fn load_net(path: &Path) -> Result<Box<Network>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Network::from_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `evals`: the engine's evaluation of every record, one per line, to check another program's
+/// arithmetic against (`research/nnue/gpu/test_train.py`).
+fn evals_cmd(args: &[String]) -> Result<(), String> {
+    let [flag, data, net] = args else {
+        return Err(USAGE.to_string());
+    };
+    if flag != "--data" {
+        return Err(USAGE.to_string());
+    }
+    let records = read_records(Path::new(data))?;
+    let rows = evaluate_all(&[load_net(Path::new(net))?], &records, 1)?;
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    for eval in &rows[0] {
+        writeln!(out, "{eval}").map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())
+}
+
 fn score_cmd(args: &[String]) -> Result<(), String> {
     let (mut threads, mut data, mut nets) = (2usize, Vec::new(), Vec::new());
     let mut it = args.iter();
@@ -701,12 +727,10 @@ fn score_cmd(args: &[String]) -> Result<(), String> {
     if data.is_empty() || nets.is_empty() {
         return Err(USAGE.to_string());
     }
-    let mut loaded = Vec::new();
-    for path in &nets {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let net = Network::from_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        loaded.push(net);
-    }
+    let loaded = nets
+        .iter()
+        .map(|path| load_net(path))
+        .collect::<Result<Vec<_>, _>>()?;
     let name = |p: &Path| {
         p.file_stem().map_or_else(
             || p.display().to_string(),

@@ -1028,3 +1028,68 @@ fn stream_with_a_val_file_matches_the_in_memory_run() {
     assert!(log.contains("is one of the training files"), "{log}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `--export-shards` writes every training position of the run once, over parts as in one go, and the
+/// validation set and starting weights of the run itself.
+#[test]
+fn exported_shards_are_the_runs_data() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/trainer-tiny");
+    let export = |name: &str, extra: &[&str]| {
+        let dir = scratch(name);
+        let output = Command::new(env!("CARGO_BIN_EXE_nnue-trainer"))
+            .args(["--data", data.to_str().unwrap(), "--stream"])
+            .args(["--validation", "0.05", "--seed", "3"])
+            .args(["--export-shards", dir.to_str().unwrap(), "--shards", "3"])
+            .args(extra)
+            .output()
+            .expect("run nnue-trainer");
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{log}");
+        (dir, String::from_utf8(output.stdout).unwrap())
+    };
+    let records = |bytes: &[u8]| -> Vec<Vec<u8>> { bytes.chunks(32).map(<[u8]>::to_vec).collect() };
+    let (whole, _) = export("export-whole", &[]);
+    let (part, printed) = export("export-part", &["--shard-range", "1..3"]);
+    assert!(!part.join("shard-000.bin").exists());
+    assert_eq!(printed.lines().count(), 3, "{printed}");
+
+    let mut got = records(&std::fs::read(whole.join("val.bin")).unwrap());
+    let n_val = got.len();
+    assert!(n_val > 0);
+    for i in 0..3 {
+        let name = format!("shard-{i:03}.bin");
+        let shard = std::fs::read(whole.join(&name)).unwrap();
+        assert!(shard.len() > 32 * 300, "{name}: {} bytes", shard.len());
+        if i > 0 {
+            assert_eq!(std::fs::read(part.join(&name)).unwrap(), shard, "{name}");
+        }
+        got.extend(records(&shard));
+    }
+    let mut want = Vec::new();
+    for f in std::fs::read_dir(&data).unwrap() {
+        let f = f.unwrap().path();
+        if f.extension().is_some_and(|x| x == "bin") {
+            want.extend(records(&std::fs::read(f).unwrap()));
+        }
+    }
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+
+    // The weights a run with this data and seed starts from: one epoch at a rate too small to move them.
+    let (_, trained) = train("export-init", &["--epochs", "1", "--lr", "1e-30"]);
+    let floats = |bytes: &[u8]| -> Vec<f32> {
+        let (words, rest) = bytes.as_chunks::<4>();
+        assert!(rest.is_empty());
+        words.iter().map(|w| f32::from_le_bytes(*w)).collect()
+    };
+    let (init, trained) = (
+        floats(&std::fs::read(whole.join("init.f32")).unwrap()),
+        floats(&trained),
+    );
+    assert_eq!(init.len(), trained.len());
+    let moved = init.iter().zip(&trained).map(|(a, b)| (a - b).abs());
+    assert!(moved.fold(0.0, f32::max) < 1e-20);
+    std::fs::remove_dir_all(whole).unwrap();
+    std::fs::remove_dir_all(part).unwrap();
+}

@@ -288,6 +288,19 @@ impl Stream {
         Ok(val)
     }
 
+    /// Calls `each` for every training position, in file order.
+    pub fn each_training(&mut self, mut each: impl FnMut(&ChessBoard)) -> Result<(), String> {
+        for unit in &self.units {
+            let mut held = HeldOut::new(&self.val_games, unit.file);
+            self.reader.read(unit, |cb| {
+                if !held.holds(cb) {
+                    each(cb);
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     /// One epoch: calls `batch_fn` with consecutive batches of at most `batch` positions that
     /// together hold every training position once, in an order that is a function of `rng` and
     /// the data alone. Errors name the file when the data changed since the scan.
