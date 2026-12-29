@@ -54,9 +54,14 @@
 //!   0 over the whole run (by the share of the training samples seen), instead of the default
 //!   `step` schedule (x0.3 at 50%, 75% and 90% of the epochs).
 //!
+//! - `--stream --export-shards DIR --shards N [--shard-range A..B]`: train nothing; write the run's
+//!   training data as N randomly mixed files with its validation set and starting weights, for the
+//!   GPU trainer (see the `export` module).
+//!
 //! Every run logs the validation loss against the blended target (`val`, the quantity trained
 //! on) and against the game result alone (`val_result`).
 
+mod export;
 mod kernels;
 mod stream;
 
@@ -129,6 +134,8 @@ struct Config {
     init_ft: Option<PathBuf>,
     /// `--quant-report`: an EPD file to compare the float and the quantised net on.
     quant_report: Option<PathBuf>,
+    /// `--export-shards`: write the data for the GPU trainer instead of training.
+    export: Option<export::Export>,
 }
 
 /// The learning-rate schedule: `Step` is the long-standing default (per epoch), the others are
@@ -183,6 +190,7 @@ impl Default for Config {
             head: false,
             init_ft: None,
             quant_report: None,
+            export: None,
         }
     }
 }
@@ -193,7 +201,8 @@ const USAGE: &str = "usage: nnue-trainer --data DIR [--data DIR ...] --out FILE 
 [--val FILE.bin] [--dedupe] [--sam-rho 0] [--arch v2|v3|v4] [--king-buckets 1|2|4] \
 [--init-ft FILE.f32] [--factoriser] [--quant-report FILE.epd (with --epochs 0)] \
 [--lr-schedule step|cosine|linear] \
-[--stream [--shuffle-buffer 50000000] [--stream-chunk 65536]]
+[--stream [--shuffle-buffer 50000000] [--stream-chunk 65536] \
+[--export-shards DIR --shards N [--shard-range A..B] (instead of --out)]]
        nnue-trainer --data DIR [--data DIR ...] --stats [--limit N]";
 
 fn parse_args() -> Result<Config, String> {
@@ -207,6 +216,9 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
     let mut stream_only: Option<&str> = None;
     let mut arch_name = String::from("v2");
     let mut king_buckets: Option<u8> = None;
+    let mut export_dir: Option<PathBuf> = None;
+    let mut shards: Option<usize> = None;
+    let mut shard_range: Option<Range<usize>> = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -271,6 +283,11 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
                 cfg.lr_schedule = LrSchedule::parse(v)
                     .ok_or_else(|| format!("--lr-schedule {v} must be step, cosine or linear"))?
             }
+            "--export-shards" => export_dir = Some(PathBuf::from(v)),
+            "--shards" => shards = Some(v.parse().map_err(|_| bad.clone())?),
+            "--shard-range" => {
+                shard_range = Some(export::parse_range(v).ok_or_else(|| bad.clone())?)
+            }
             "--king-buckets" => king_buckets = Some(v.parse().map_err(|_| bad.clone())?),
             "--shuffle-buffer" => {
                 cfg.shuffle_buffer = v.parse().map_err(|_| bad.clone())?;
@@ -283,6 +300,24 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
+    cfg.export = match (export_dir, shards) {
+        (Some(dir), Some(shards)) => {
+            let range = shard_range.unwrap_or(0..shards);
+            if range.is_empty() || range.end > shards {
+                return Err(format!(
+                    "--shard-range {range:?} is not within --shards {shards}"
+                ));
+            }
+            if !cfg.stream || cfg.val_file.is_some() || !cfg.out.as_os_str().is_empty() {
+                return Err(
+                    "--export-shards needs --stream and takes neither --val nor --out".into(),
+                );
+            }
+            Some(export::Export { dir, shards, range })
+        }
+        (None, None) if shard_range.is_none() => None,
+        _ => return Err("--export-shards and --shards go together".into()),
+    };
     // `--epochs 0 --init FILE` only writes the starting net: it reads no data.
     let export_only =
         !cfg.stats && cfg.epochs == 0 && (cfg.init.is_some() || cfg.init_ft.is_some());
@@ -350,7 +385,7 @@ fn parse_from(args: &[String]) -> Result<Config, String> {
             ));
         }
     }
-    if !cfg.stats && cfg.out.as_os_str().is_empty() {
+    if !cfg.stats && cfg.export.is_none() && cfg.out.as_os_str().is_empty() {
         return Err("--out is required (or --stats)".into());
     }
     if cfg.val_file.is_some() && validation_given {
@@ -2550,6 +2585,10 @@ fn stream_main(cfg: &Config) {
     }
 
     let p = starting_weights(cfg, &mut rng);
+    if let Some(export) = &cfg.export {
+        export_run(export, cfg.seed, &mut stream, &val, &p).unwrap_or_else(|e| die(e));
+        return;
+    }
     log_recipe(cfg);
     let trained = run_epochs(
         cfg,
@@ -2579,6 +2618,30 @@ fn stream_main(cfg: &Config) {
         t0.elapsed().as_secs_f64(),
         cfg.out.display()
     );
+}
+
+/// `--export-shards`: writes the validation set, the starting weights `p` and the shards, and prints
+/// each file's records and content hash (`all` is every training position; over a whole export the
+/// shards add up to it).
+fn export_run(
+    export: &export::Export,
+    seed: u64,
+    stream: &mut stream::Stream,
+    val: &[ChessBoard],
+    p: &[f32],
+) -> Result<(), String> {
+    let dir = &export.dir;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    export::write_records(&dir.join("val.bin"), val)?;
+    let raw: Vec<u8> = p.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let init = dir.join("init.f32");
+    std::fs::write(&init, raw).map_err(|e| format!("{}: {e}", init.display()))?;
+    let (all, tallies) = export::write_shards(stream, export, seed)?;
+    println!("all {} {:016x}", all.records, all.sum);
+    for (i, t) in export.range.clone().zip(tallies) {
+        println!("shard-{i:03} {} {:016x}", t.records, t.sum);
+    }
+    Ok(())
 }
 
 /// Trains `p` for `cfg.epochs` epochs and returns the weights to export. `on_epoch` gets the
