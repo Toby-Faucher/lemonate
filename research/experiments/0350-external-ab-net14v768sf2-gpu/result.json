@@ -1,0 +1,71 @@
+{
+  "status": "accepted",
+  "baseline_commit": "639e907",
+  "candidate_commit": "001ff7a",
+  "reason": "external A/B (four runs of 1000 games each): net 14v768sf2 trained again on a Kaggle T4 with the same data and recipe is +9.2 +/- 13.1 Elo above main 639e907 (net 14v768sf2 from the CPU) against Stockfish 15.1 at UCI_Elo 2700 (+9.2 +/- 11.0 by opening blocks), pass mark -8.0; val 0.007050, pass mark 0.007082. The GPU trainer can replace the CPU trainer; the net itself is not shipped",
+  "sprt": {
+    "games": 8000,
+    "elo": 9.2,
+    "elo_err": 13.1,
+    "verdict": "not an SPRT: 4000 games each against one anchor"
+  },
+  "validation": {
+    "net14v768sf2": 0.007012,
+    "gpu_amp": 0.00705,
+    "gpu_fp32": 0.007038,
+    "mark": 0.007082
+  },
+  "external_ab": {
+    "anchor": 2700,
+    "games_each": 4000,
+    "runs": [
+      {
+        "seed": 20270401,
+        "difference": 13.9,
+        "error95": 25.9,
+        "blocks": 13.9,
+        "blocks_error95": 21.9
+      },
+      {
+        "seed": 20270402,
+        "difference": 4.6,
+        "error95": 26.3,
+        "blocks": 4.6,
+        "blocks_error95": 22.9
+      },
+      {
+        "seed": 20270403,
+        "difference": 2.7,
+        "error95": 26.3,
+        "blocks": 2.7,
+        "blocks_error95": 21.2
+      },
+      {
+        "seed": 20270404,
+        "difference": 15.5,
+        "error95": 26.4,
+        "blocks": 15.5,
+        "blocks_error95": 22.4
+      }
+    ],
+    "net14v768sf2": {
+      "wins": 1978,
+      "losses": 810,
+      "draws": 1212,
+      "elo": 104.5,
+      "error95": 9.2
+    },
+    "net14v768sf2-gpu": {
+      "wins": 2049,
+      "losses": 785,
+      "draws": 1166,
+      "elo": 113.7,
+      "error95": 9.3
+    },
+    "difference_by_opening_blocks": {
+      "elo": 9.2,
+      "error95": 11.0,
+      "openings": 2000
+    }
+  }
+}

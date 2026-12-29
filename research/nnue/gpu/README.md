@@ -53,6 +53,9 @@ validation games, the figures of its training log.
 Speed on one Kaggle T4 (2026-12-28, 3M positions): width 768 about 535k positions/s in fp32 and 855k with amp, width 1024 about
 690k and 1536 about 490k with amp. A Kaggle session has two T4s and trains one net on each.
 
+Exp 0350 trained net 14v768sf2 again this way: as strong as the CPU's net in 8000 games, 10 epochs of 762M positions in 2.5 hours
+with amp (835k positions/s) against 4.2 hours on bawn. The two exp 0351 and 0352 nets took 3.1 and 3.2 hours, side by side.
+
 ## Why not bullet
 
 bullet (`ba82af5`, 2026-12-23, MIT) can build this net. It has no CPU backend, so nothing could be tested off a GPU. Its loader for
