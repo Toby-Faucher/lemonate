@@ -925,7 +925,8 @@ bucket's input and the shared one, the buckets' inputs start at zero, and the ne
 every bucket, so the file is a plain v3/v4 net with 4 king buckets that today's engine loads at the same nps. Active inputs per
 perspective double (up to 64), so the trainer is slower per position. Tests: the factorised forward equals the folded net's
 (flat and dense, 400 boards), the written file equals the folded plain net's, the gradient check passes with the shared block,
-the shared block is the only random start, and the flag's argument errors. Whether it pays: exp 0337 onwards.
+the shared block is the only random start, and the flag's argument errors. It did not pay at full epochs
+(exp 0352, -4.9 ± 11.3 Elo).
 
 **Net 14v768sf2 ships: 32 binpack shards instead of 16 (2026-12-19, exp 0338).** Net 14v768sf's recipe with shards 0000-0031 of the
 remapped 5000-node binpack import (`sfmap768` + `sfmap768b`, 293,441,616 positions, 38.5% of 762,071,941) instead of the first 16
