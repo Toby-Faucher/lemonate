@@ -294,7 +294,7 @@ pub struct SearchEngine {
     /// The move made at each ply of the searched line, as continuation-history context
     /// (`None` for a null move).
     played: [Option<PieceTo>; PV_SIZE + 2],
-    /// Learnt static-eval corrections per pawn structure.
+    /// Learnt static-eval corrections per pawn structure and per side's pieces.
     correction: CorrectionHistory,
     /// NNUE accumulators along the line being searched.
     nnue: NnueStack,
@@ -1194,7 +1194,7 @@ impl SearchEngine {
                 .unwrap_or_else(|| self.static_eval(board))
         };
         // The raw eval is stored with this node's TT entry so the next visit can skip the
-        // evaluation; pruning uses it corrected by the pawn-structure correction history.
+        // evaluation; pruning uses it corrected by the correction history.
         let tt_eval = (!in_check).then_some(raw_eval);
         let static_eval = if in_check {
             NO_EVAL
@@ -1675,7 +1675,7 @@ impl SearchEngine {
 
             // Learn from a result whose bound points the right way: an exact score, or an
             // upper bound below the eval. Not when a capture was best (the eval of a position
-            // with a capture pending says little about its pawn structure).
+            // with a capture pending says little about its structure).
             let quiet_best = best_move.is_none_or(|m| !self.is_tactical(&m));
             let consistent = entry_type == EntryType::Exact
                 || (entry_type == EntryType::UpperBound && stored_bound < static_eval);
