@@ -1,0 +1,47 @@
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 444193a..038fa1e 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1225,7 +1225,9 @@ impl SearchEngine {
+                     0
+                 };
+             if static_eval - margin >= beta {
+-                return static_eval - margin;
++                // Fail high softly: halfway between the eval and beta. Nothing was searched,
++                // so the parent gets a value pulled toward the bound it asked for.
++                return (static_eval + beta) / 2;
+             }
+         }
+ 
+@@ -2805,7 +2807,7 @@ mod tests {
+     /// depth-2 null-window node far above the eval (too shallow for IIR, null move or ProbCut;
+     /// reverse futility needs the eval above beta), the first move is searched and every later
+     /// move, all quiet, is futility-pruned. The first move's reply node fails high by reverse
+-    /// futility and returns its fail-soft score, about the eval plus that margin: well below
++    /// futility and returns its fail-soft score, about halfway from the eval to alpha: well below
+     /// `static_eval + futility_margin(2)`, the most the pruning vouches each pruned move scores
+     /// (the second move is not reduced). Returns the engine after the search, the node's
+     /// returned score, that pruning bound and the null window's alpha.
+@@ -2843,11 +2845,11 @@ mod tests {
+ 
+     #[test]
+     fn futility_pruned_quiets_leave_the_returned_score_alone() {
+-        let (engine, board, score, bound, _) = search_futility_pruned_node();
++        let (engine, board, score, bound, alpha) = search_futility_pruned_node();
+ 
+         // Only the first move was searched, so the fail-soft score returned to the parent is
+         // that move's score alone, as if the pruned moves did not exist: minus the reply
+-        // node's reverse futility score (at ply 1 it is never `improving`).
++        // node's reverse futility score, halfway between its eval and its beta (-alpha).
+         let first = engine
+             .tt_probe(board.position_hash(), &board)
+             .and_then(|e| e.best_move)
+@@ -2858,7 +2860,7 @@ mod tests {
+         fresh.nnue.reset(&child);
+         let child_raw = fresh.static_eval(&child);
+         let child_eval = fresh.corrected_eval(&child, child_raw);
+-        let expected = -(child_eval - tp!(REVERSE_FUTILITY_MARGIN));
++        let expected = -((child_eval - alpha) / 2);
+ 
+         assert_eq!(
+             score, expected,

@@ -1,0 +1,281 @@
+diff --git a/src/search/history.rs b/src/search/history.rs
+index 1efb2f4..30cc9d8 100644
+--- a/src/search/history.rs
++++ b/src/search/history.rs
+@@ -52,10 +52,13 @@ fn history_malus(depth: i32) -> i32 {
+     tp!(HISTORY_MALUS_MUL) * depth.min(HISTORY_MAX_DEPTH)
+ }
+ 
+-/// History table for quiet move ordering.
++/// Main history for quiet moves, and capture history for captures.
+ pub struct HistoryTable {
+     /// History scores: [color][from_square][to_square]
+     history: [[[i32; 64]; 64]; 2],
++    /// Capture history: how well a capture did, by its [`PieceTo`] and the type of the piece
++    /// taken. Values are clamped to +-`MAX_HISTORY_SCORE` by `gravity`.
++    captures: [[i16; 6]; 12 * 64],
+ }
+ 
+ impl HistoryTable {
+@@ -63,11 +66,13 @@ impl HistoryTable {
+     pub fn new() -> Self {
+         Self {
+             history: [[[0; 64]; 64]; 2],
++            captures: [[0; 6]; 12 * 64],
+         }
+     }
+ 
+     /// Clear all history scores (call at start of new game).
+     pub fn clear(&mut self) {
++        self.captures = [[0; 6]; 12 * 64];
+         for color in &mut self.history {
+             for from in color {
+                 from.fill(0);
+@@ -132,6 +137,9 @@ impl HistoryTable {
+     /// overflow and maintain relevance of recent moves.
+     /// Divides all scores by 2.
+     pub fn age(&mut self) {
++        for score in self.captures.iter_mut().flatten() {
++            *score /= 2;
++        }
+         for color in &mut self.history {
+             for from in color {
+                 for to in from {
+@@ -162,6 +170,31 @@ impl HistoryTable {
+             }
+         }
+     }
++
++    /// The capture history of `mv`; 0 for a move that takes nothing.
++    #[inline]
++    pub fn capture_score(&self, mv: &Move) -> i32 {
++        mv.captured.map_or(0, |taken| {
++            i32::from(self.captures[PieceTo::of(mv).index()][taken.piece_type as usize])
++        })
++    }
++
++    /// After a beta cutoff by `cutoff`: a bonus for it when it is a capture, and a penalty for
++    /// the captures in `failed`, which were searched before it and did not raise alpha.
++    pub fn update_captures(&mut self, cutoff: &Move, failed: &[Move], depth: i32) {
++        self.bump_capture(cutoff, history_bonus(depth));
++        let malus = history_malus(depth);
++        for mv in failed.iter().filter(|m| *m != cutoff) {
++            self.bump_capture(mv, -malus);
++        }
++    }
++
++    fn bump_capture(&mut self, mv: &Move, bonus: i32) {
++        if let Some(taken) = mv.captured {
++            let row = &mut self.captures[PieceTo::of(mv).index()];
++            gravity_i16(&mut row[taken.piece_type as usize], bonus);
++        }
++    }
+ }
+ 
+ /// A moved piece and where it went: the context of continuation history.
+@@ -493,6 +526,46 @@ mod tests {
+         assert_eq!(table.get(Color::White, &mv), 0);
+     }
+ 
++    #[test]
++    fn capture_history_rewards_the_cutoff_and_penalises_the_captures_before_it() {
++        let taking = |from, to, piece, victim| Move {
++            move_type: MoveType::Capture,
++            captured: Some(Piece {
++                piece_type: victim,
++                color: Color::Black,
++            }),
++            ..make_move(from, to, piece)
++        };
++        let good = taking("f3", "e5", PieceType::Knight, PieceType::Pawn);
++        let bad = taking("d1", "d7", PieceType::Queen, PieceType::Pawn);
++        let quiet = make_move("e2", "e4", PieceType::Pawn);
++        let mut table = HistoryTable::new();
++
++        table.update_captures(&good, &[bad], 5);
++        assert_eq!(table.capture_score(&good), history_bonus(5));
++        assert_eq!(table.capture_score(&bad), -history_malus(5));
++        // A quiet cutoff penalises the captures and earns nothing itself.
++        table.update_captures(&quiet, &[good], 5);
++        assert!(table.capture_score(&good) < history_bonus(5));
++        assert_eq!(table.capture_score(&quiet), 0);
++        // The quiet table is another one.
++        assert_eq!(table.get(Color::White, &good), 0);
++
++        for _ in 0..1000 {
++            table.update_captures(&good, &[bad], 20);
++        }
++        let top = table.capture_score(&good);
++        assert!(
++            top <= MAX_HISTORY_SCORE && top > MAX_HISTORY_SCORE / 2,
++            "{top}"
++        );
++        assert!(table.capture_score(&bad) >= -MAX_HISTORY_SCORE);
++        table.age();
++        assert_eq!(table.capture_score(&good), top / 2);
++        table.clear();
++        assert_eq!(table.capture_score(&good), 0);
++    }
++
+     #[test]
+     fn test_history_batch_update() {
+         let mut table = HistoryTable::new();
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 444193a..b322125 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -22,7 +22,7 @@
+ //! │           └── Stand pat + capture search
+ //! ├── TranspositionTable        - Hash table of searched positions
+ //! ├── KillerMoveTable           - Quiet moves causing cutoffs by ply
+-//! ├── HistoryTable              - Success tracking for quiet moves
++//! ├── HistoryTable              - Success tracking for quiet moves and captures
+ //! └── TimeManager               - Time allocation and termination
+ //! ```
+ 
+@@ -168,6 +168,11 @@ const NO_EVAL: i32 = i32::MIN;
+ /// SEE pruning: deepest node at which losing captures are skipped.
+ pub const SEE_PRUNE_MAX_DEPTH: i32 = 5;
+ 
++/// SEE pruning: capture history per centipawn added to the margin. A full history (+-16384) moves
++/// the threshold by about 170 cp either way, so a proven capture may lose more and still be
++/// searched, and a refuted one less.
++const CAPTURE_HISTORY_SEE_DIV: i32 = 96;
++
+ /// Minimum depth at which aspiration windows are used.
+ const ASPIRATION_MIN_DEPTH: u8 = 5;
+ 
+@@ -1365,6 +1370,8 @@ impl SearchEngine {
+         // Sized at MAX_MOVES so the cap can never bind (legal moves <= 218):
+         // behavior is identical to the unbounded Vec.
+         let mut quiets_tried: FixedList<Move, MAX_MOVES> = FixedList::new();
++        // Failed captures, for capture history.
++        let mut captures_tried: FixedList<Move, MAX_MOVES> = FixedList::new();
+ 
+         // Search moves.
+         loop {
+@@ -1426,16 +1433,18 @@ impl SearchEngine {
+             let is_tactical = self.is_tactical(&mv);
+ 
+             // SEE pruning: a capture that loses material by more than a depth-scaled margin
+-            // is not worth searching in a non-PV node. The first move is always searched.
++            // (moved by its capture history) is not worth searching in a non-PV node. The
++            // first move is always searched.
+             if !is_pv
+                 && !in_check
+                 && is_capture
+                 && move_count > 1
+                 && depth <= SEE_PRUNE_MAX_DEPTH
+                 && best_score > -(MATE_SCORE - MAX_DEPTH as i32)
+-                && orderer
+-                    .losing_see()
+-                    .is_some_and(|see| see < -tp!(SEE_PRUNE_MARGIN) * depth)
++                && orderer.losing_see().is_some_and(|see| {
++                    see < -(tp!(SEE_PRUNE_MARGIN) * depth
++                        + self.history.capture_score(&mv) / CAPTURE_HISTORY_SEE_DIV)
++                })
+             {
+                 continue;
+             }
+@@ -1569,9 +1578,13 @@ impl SearchEngine {
+                 return best_score;
+             }
+ 
+-            // Track quiet moves for history updates.
+-            if !is_capture && score <= alpha {
+-                let pushed = quiets_tried.push(mv);
++            // Track the failed moves for history updates.
++            if score <= alpha {
++                let pushed = if is_capture {
++                    captures_tried.push(mv)
++                } else {
++                    quiets_tried.push(mv)
++                };
+                 debug_assert!(pushed);
+             }
+ 
+@@ -1607,6 +1620,9 @@ impl SearchEngine {
+                     if score >= beta {
+                         self.stats.beta_cutoffs += 1;
+ 
++                        self.history
++                            .update_captures(&mv, captures_tried.as_slice(), depth);
++
+                         // Update heuristics for quiet moves.
+                         if !is_capture {
+                             self.update_cutoff_heuristics(
+diff --git a/src/search/move_ordering.rs b/src/search/move_ordering.rs
+index 70c8a43..b5f2d78 100644
+--- a/src/search/move_ordering.rs
++++ b/src/search/move_ordering.rs
+@@ -78,6 +78,11 @@ impl Key {
+ }
+ const _: () = assert!(MAX_MOVES == 256);
+ 
++/// Capture history per unit of the MVV-LVA score among good captures. A victim is 100 apart from
++/// the next, so a full history (+-16384, hence +-256) can put a proven capture of a pawn ahead of
++/// an unproven one of a bishop.
++pub const CAPTURE_HISTORY_ORDER_DIV: i32 = 64;
++
+ /// Piece values for SEE (Static Exchange Evaluation).
+ /// Using standard centipawn values.
+ pub const SEE_PIECE_VALUES: [i32; 6] = [
+@@ -197,7 +202,9 @@ impl MoveOrderer {
+                 // upper bound (all good captures keep it), so selection order is
+                 // identical to eager scoring while most SEEs are never run.
+                 provisional = true;
+-                scores::GOOD_CAPTURE + mvv_lva_score(mv.piece.piece_type, captured.piece_type)
++                scores::GOOD_CAPTURE
++                    + mvv_lva_score(mv.piece.piece_type, captured.piece_type)
++                    + history.capture_score(mv) / CAPTURE_HISTORY_ORDER_DIV
+             } else if let MoveType::Promotion(promo_type) = mv.move_type {
+                 // Promotions are valuable.
+                 scores::GOOD_CAPTURE + SEE_PIECE_VALUES[promo_type as usize]
+@@ -242,9 +249,8 @@ impl MoveOrderer {
+             if best.is_provisional() {
+                 let see_score = if cannot_lose(&mv) { 0 } else { see(board, &mv) };
+                 let score = if see_score >= 0 {
+-                    // Good capture: base score + MVV-LVA for ordering among good captures.
+-                    scores::GOOD_CAPTURE
+-                        + mvv_lva_score(mv.piece.piece_type, mv.captured.unwrap().piece_type)
++                    // Good capture: the provisional score (MVV-LVA and capture history) stands.
++                    best.score()
+                 } else {
+                     // Bad capture: negative score.
+                     scores::BAD_CAPTURE + see_score
+@@ -592,6 +598,35 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn capture_history_orders_good_captures_and_stays_above_the_killers() {
++        // Nc3 and Bf3 can both take the undefended pawn on d5; MVV-LVA alone prefers NxP.
++        let board = Board::from_fen("4k3/8/8/3p4/8/2N2B2/8/4K3 w - - 0 1").unwrap();
++        let nxp = make_capture("c3", "d5", PieceType::Knight, PieceType::Pawn, Color::White);
++        let bxp = make_capture("f3", "d5", PieceType::Bishop, PieceType::Pawn, Color::White);
++        let quiet = make_move("e1", "e2", PieceType::King, Color::White);
++        let mut killers = KillerMoveTable::new();
++        killers.store(0, quiet);
++        let order = |history: &HistoryTable| {
++            let mut orderer = MoveOrderer::new(
++                &board,
++                &[quiet, bxp, nxp],
++                None,
++                killers.get_killers(0),
++                history,
++                &[],
++            );
++            std::iter::from_fn(|| orderer.next(&board)).collect::<Vec<_>>()
++        };
++
++        let mut history = HistoryTable::new();
++        assert_eq!(order(&history), [nxp, bxp, quiet]);
++        for _ in 0..1000 {
++            history.update_captures(&bxp, &[nxp], 20);
++        }
++        assert_eq!(order(&history), [bxp, nxp, quiet]);
++    }
++
+     // ==================== MVV-LVA Tests ====================
+ 
+     #[test]
