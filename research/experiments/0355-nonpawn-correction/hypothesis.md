@@ -26,3 +26,10 @@ H1: the two tables are a gain. H0: they are not, or too small to pay for two mor
 - **Run once.** H0 or the cap ends this form. No tuning of the weights or the cap on a failed result.
 - **Odds** (`bench/sprt.py power`): it passes 5% of the time if the true gain is 0, 36% at +2.5 and 80% at +5. About 7,400 to 8,300
   games, 4 to 4.5 hours; the cap is about 9 hours.
+
+## Checks before the first game
+
+Base `8b6d8d8`, candidate `d96ed5d`. `cargo test --release`, clippy, fmt and caltrop pass. A test shows each table carries its share; with the piece weight set to 0 `bench 12` is the base's 802,750.
+`bench 12`: 802,750 -> 881,220 (+9.8%) nodes. `bench/bench.py compare --no-wait` (its own positions to depth 12, 8 interleaved runs each):
+824,902 -> 879,508 nodes, medians 399 ms and 423 ms (0.484 and 0.481 us per node).
+Outside load during the timing was 2 to 4 CPUs (another VM's builds), so read time differences under a few percent as noise.
