@@ -54,7 +54,8 @@ Speed on one Kaggle T4 (2026-12-28, 3M positions): width 768 about 535k position
 690k and 1536 about 490k with amp. A Kaggle session has two T4s and trains one net on each.
 
 Exp 0350 trained net 14v768sf2 again this way: as strong as the CPU's net in 8000 games, 10 epochs of 762M positions in 2.5 hours
-with amp (835k positions/s) against 4.2 hours on bawn. The two exp 0351 and 0352 nets took 3.1 and 3.2 hours, side by side.
+with amp (835k positions/s) against 4.2 hours on bawn. The two exp 0351 and 0352 nets took 3.1 and 3.2 hours, side by side. Neither shipped: width 1024
+was +6.8 ± 10.9 Elo with the mark at +7.0 and then failed its SPRT (exp 0353), 4 king buckets with a factoriser were -4.9 ± 11.3.
 
 ## Why not bullet
 

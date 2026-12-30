@@ -1,0 +1,71 @@
+{
+  "status": "inconclusive",
+  "baseline_commit": "639e907",
+  "candidate_commit": "2e9c5d7",
+  "reason": "external A/B (four runs of 1000 games each): 4 king buckets with a factoriser are -4.9 +/- 11.3 Elo by opening blocks against main 639e907 (one bucket) against Stockfish 15.1 at UCI_Elo 2700; the pass mark was +7.0, so it does not pass. +0.3% CPU per node, val 0.007023 against 0.007012",
+  "sprt": {
+    "games": 8000,
+    "elo": -4.9,
+    "elo_err": 13.2,
+    "verdict": "not an SPRT: 4000 games each against one anchor"
+  },
+  "validation": {
+    "net14v768sf2": 0.007012,
+    "gpu_768_amp": 0.00705,
+    "net15kb4f": 0.007023
+  },
+  "cpu_per_node_percent": 0.3,
+  "external_ab": {
+    "anchor": 2700,
+    "games_each": 4000,
+    "runs": [
+      {
+        "seed": 20270601,
+        "difference": 0.0,
+        "error95": 26.4,
+        "blocks": 0.0,
+        "blocks_error95": 22.8
+      },
+      {
+        "seed": 20270602,
+        "difference": -14.4,
+        "error95": 26.4,
+        "blocks": -14.4,
+        "blocks_error95": 22.0
+      },
+      {
+        "seed": 20270603,
+        "difference": -11.1,
+        "error95": 25.8,
+        "blocks": -11.1,
+        "blocks_error95": 21.9
+      },
+      {
+        "seed": 20270604,
+        "difference": 5.9,
+        "error95": 26.7,
+        "blocks": 5.9,
+        "blocks_error95": 23.7
+      }
+    ],
+    "net14v768sf2": {
+      "wins": 2046,
+      "losses": 756,
+      "draws": 1198,
+      "elo": 116.2,
+      "error95": 9.3
+    },
+    "net15kb4f": {
+      "wins": 2037,
+      "losses": 798,
+      "draws": 1165,
+      "elo": 111.3,
+      "error95": 9.3
+    },
+    "difference_by_opening_blocks": {
+      "elo": -4.92,
+      "error95": 11.31,
+      "openings": 2000
+    }
+  }
+}

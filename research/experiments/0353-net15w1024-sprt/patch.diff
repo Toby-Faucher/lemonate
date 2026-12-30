@@ -1,0 +1,16 @@
+diff --git a/nets/lemonate-1.nnue b/nets/lemonate-1.nnue
+index 72c342a..4cadb8b 100644
+Binary files a/nets/lemonate-1.nnue and b/nets/lemonate-1.nnue differ
+diff --git a/src/nnue/mod.rs b/src/nnue/mod.rs
+index 9b64078..91a8654 100644
+--- a/src/nnue/mod.rs
++++ b/src/nnue/mod.rs
+@@ -44,7 +44,7 @@ pub const MAX_KING_BUCKETS: usize = 4;
+     feature = "hidden-640",
+     feature = "hidden-1024"
+ )))]
+-pub const HIDDEN: usize = 768;
++pub const HIDDEN: usize = 1024;
+ /// See the 768 default above.
+ #[cfg(all(feature = "hidden-640", not(feature = "hidden-512")))]
+ pub const HIDDEN: usize = 640;
