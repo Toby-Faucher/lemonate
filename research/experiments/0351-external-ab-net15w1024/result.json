@@ -1,0 +1,71 @@
+{
+  "status": "inconclusive",
+  "baseline_commit": "639e907",
+  "candidate_commit": "7f054ac",
+  "reason": "external A/B (four runs of 1000 games each): width 1024 is +6.8 +/- 10.9 Elo by opening blocks above main 639e907 (width 768) against Stockfish 15.1 at UCI_Elo 2700; the pass mark was +7.0, so it does not pass, and zero is inside the interval. +8.5% CPU per node, val 0.006923 against 0.007012",
+  "sprt": {
+    "games": 8000,
+    "elo": 6.8,
+    "elo_err": 13.1,
+    "verdict": "not an SPRT: 4000 games each against one anchor"
+  },
+  "validation": {
+    "net14v768sf2": 0.007012,
+    "gpu_768_amp": 0.00705,
+    "net15w1024": 0.006923
+  },
+  "cpu_per_node_percent": 8.5,
+  "external_ab": {
+    "anchor": 2700,
+    "games_each": 4000,
+    "runs": [
+      {
+        "seed": 20270501,
+        "difference": 13.0,
+        "error95": 26.2,
+        "blocks": 13.0,
+        "blocks_error95": 21.4
+      },
+      {
+        "seed": 20270502,
+        "difference": 15.3,
+        "error95": 26.0,
+        "blocks": 15.3,
+        "blocks_error95": 21.5
+      },
+      {
+        "seed": 20270503,
+        "difference": 2.0,
+        "error95": 26.6,
+        "blocks": 2.0,
+        "blocks_error95": 22.2
+      },
+      {
+        "seed": 20270504,
+        "difference": -3.1,
+        "error95": 26.3,
+        "blocks": -3.1,
+        "blocks_error95": 22.3
+      }
+    ],
+    "net14v768sf2": {
+      "wins": 2033,
+      "losses": 742,
+      "draws": 1225,
+      "elo": 116.3,
+      "error95": 9.2
+    },
+    "net15w1024": {
+      "wins": 2093,
+      "losses": 732,
+      "draws": 1175,
+      "elo": 123.1,
+      "error95": 9.4
+    },
+    "difference_by_opening_blocks": {
+      "elo": 6.83,
+      "error95": 10.91,
+      "openings": 2000
+    }
+  }
+}

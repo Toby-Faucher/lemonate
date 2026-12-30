@@ -3,6 +3,7 @@ import math
 import unittest
 
 import ext_ab
+import ext_ab_pool
 
 LOG = """Finished game 1 (v vs sf2700): 1-0 {White mates}
 Finished game 2 (sf2700 vs v): 1-0 {White mates}
@@ -102,6 +103,28 @@ class Blocks(unittest.TestCase):
         win = ext_ab.opening_scores(self.games({"f1": ("1-0", "0-1"), "f2": ("1-0", "0-1")}))
         with self.assertRaises(ValueError):
             ext_ab.block_difference(win, win)    # a score of 1: no Elo
+
+
+class PoolTest(unittest.TestCase):
+    @staticmethod
+    def side(results):
+        """(log, PGN) of a run: {opening: (result as White, result as Black)}."""
+        log, pgn = [], []
+        for fen, pair in results.items():
+            for (white, black), res in zip((("v", "sf"), ("sf", "v")), pair):
+                log.append(f"Finished game {len(log) + 1} ({white} vs {black}): {res} {{x}}")
+                pgn += ['[Event "e"]', f'[White "{white}"]', f'[Black "{black}"]', f'[Result "{res}"]', f'[FEN "{fen}"]', ""]
+        return "\n".join(log), "\n".join(pgn)
+
+    def test_an_opening_drawn_by_two_seeds_is_two_blocks(self):
+        win, draw, loss = ("1-0", "0-1"), ("1/2-1/2", "1/2-1/2"), ("0-1", "1-0")
+        run = {"base": self.side({"f1": loss, "f2": draw}), "cand": self.side({"f1": draw, "f2": win})}
+        other = {"base": self.side({"f1": loss, "f3": win}), "cand": self.side({"f1": draw, "f3": draw})}
+        r = ext_ab_pool.pool([run, other])
+        self.assertEqual(r["W"], {"base": [2, 4, 2], "cand": [2, 0, 6]})
+        self.assertEqual(r["blocks"][2], 4)
+        # Every game weighs the same, so the blocks give the per-game difference.
+        self.assertAlmostEqual(r["blocks"][0], r["diff"][0])
 
 
 if __name__ == "__main__":
