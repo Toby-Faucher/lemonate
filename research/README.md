@@ -67,6 +67,7 @@ datagen first), prints each side's score and Elo against the anchor and the diff
 Stockfish clock overruns are forgiven by the gauntlet's time margin for both sides. The four games of an opening (two versions, two colours) are not independent, so the tool also prints the difference
 estimated by complete opening blocks (`block_difference`, from the PGNs; the per-game numbers stay the headline), and it
 refuses to score a failed or partial run. Use a fresh `--srand` for each new comparison and the same one for both arms.
+Pool the runs of several seeds with `bench/ext_ab_pool.py OUT.json RUN_DIR ...`: a block is one opening of one seed (exp 0351).
 Experiment 0142 is the first one:
 net 10e against net 11b, +43.2 +/- 26.0 externally where the self-play SPRTs said about +88 together.
 
