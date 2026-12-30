@@ -1,0 +1,721 @@
+diff --git a/docs/GUIDE.md b/docs/GUIDE.md
+index 6bc2e04..aa2d230 100644
+--- a/docs/GUIDE.md
++++ b/docs/GUIDE.md
+@@ -265,9 +265,10 @@ At the top of `negamax` the engine looks the position up:
+   (a **TT cutoff**, only in non-PV nodes).
+ - Otherwise use the stored best move as the **hash move**: search it first.
+ 
+-The table has a fixed size (`Hash` option, default 64 MB, always a power of two so the index is a
+-mask). When two positions land in the same slot the newer one replaces the old one, and entries
+-carry an "age" so stale ones from earlier searches lose. Mate scores are stored relative to the
++The table has a fixed size (`Hash` option, default 64 MB, a power of two of slots so the index
++starts with a mask). Slots come in buckets of three, and a position may be in any slot of its
++bucket. When a bucket is full the new position replaces the one worth least: the shallowest,
++where entries from earlier searches count 8 plies less for each search since (their "age"). Mate scores are stored relative to the
+ position, not the root, then converted back (`adjust_score_for_storage` / `_retrieval`).
+ 
+ ### Move ordering
+diff --git a/src/search/transposition.rs b/src/search/transposition.rs
+index 3719d25..f53545a 100644
+--- a/src/search/transposition.rs
++++ b/src/search/transposition.rs
+@@ -4,8 +4,8 @@
+ //! Uses Zobrist hashing for position identification.
+ //!
+ //! # Implementation Notes
+-//! - Entry size should be power of 2 for efficient indexing
+-//! - Use depth-preferred replacement with age tracking
++//! - The slots come in buckets of `WAYS`: the positions that share an index
++//! - Replacement keeps the positions worth most, by depth and age
+ //! - Handle hash collisions via verification
+ //! - The table shared by Lazy SMP threads ([`SharedTT`]) is lockless: each slot is two atomic
+ //!   words checked against each other, so a torn write reads as a miss (see the comment above
+@@ -31,6 +31,58 @@ const MIN_TABLE_SIZE: usize = 1024;
+ /// mask) unchanged keeps the searched tree identical.
+ const PRIVATE_ENTRY_BYTES: usize = 24;
+ 
++/// Slots in a bucket. A position may be in any slot of its bucket, so a new one does not have to
++/// evict whatever last hashed to the same index.
++const WAYS: usize = 3;
++
++/// Plies of depth an entry loses, in the choice of what to evict, for each search since it was
++/// written.
++const AGE_WEIGHT: i32 = 8;
++
++/// Buckets for `slots` slots (a power of two): the fewest that hold them.
++#[inline]
++fn bucket_count(slots: usize) -> usize {
++    slots.div_ceil(WAYS)
++}
++
++/// The bucket of `hash` in a table sized for `mask + 1` slots: the low bits pick a slot, as they
++/// did with one slot per index, and `WAYS` neighbouring slots make one bucket.
++#[inline]
++fn bucket_of(hash: u64, mask: usize) -> usize {
++    (hash as usize & mask) / WAYS
++}
++
++/// The slot of a bucket that holds `hash`, if any.
++#[inline]
++fn own_slot(slots: &[Packed; WAYS], hash: u64) -> Option<usize> {
++    (0..WAYS).find(|&i| slots[i].hash == hash && !slots[i].is_empty())
++}
++
++/// The slot a search result for `hash` goes into, if it is kept at all. The position's own slot,
++/// unless that holds a deeper result of this search (a shallow aspiration re-search must not
++/// overwrite it); else an empty slot; else the one worth least.
++#[inline]
++fn slot_for_result(slots: &[Packed; WAYS], hash: u64, depth: u8, age: u8) -> Option<usize> {
++    if let Some(i) = own_slot(slots, hash) {
++        return (slots[i].age() != age || depth >= slots[i].depth()).then_some(i);
++    }
++    (0..WAYS).min_by_key(|&i| (!slots[i].is_empty(), slots[i].worth(age)))
++}
++
++/// The slot a quiescence result goes into, if any. Quiescence nodes vastly outnumber interior
++/// nodes and would wipe out the entries the main search relies on, so they only take a slot that
++/// is empty, stale, or itself from quiescence (depth 0).
++#[inline]
++fn slot_for_qs(slots: &[Packed; WAYS], hash: u64, age: u8) -> Option<usize> {
++    let free = |s: Packed| s.is_empty() || s.age() != age || s.depth() == 0;
++    if let Some(i) = own_slot(slots, hash) {
++        return free(slots[i]).then_some(i);
++    }
++    (0..WAYS)
++        .filter(|&i| free(slots[i]))
++        .min_by_key(|&i| (!slots[i].is_empty(), slots[i].worth(age)))
++}
++
+ /// Threshold for considering a score as a mate score.
+ const MATE_THRESHOLD: i32 = MATE_SCORE - 256;
+ 
+@@ -201,9 +253,9 @@ impl CompactEntry {
+ 
+ /// The transposition table storing searched positions.
+ pub struct TranspositionTable {
+-    /// The hash table entries.
+-    entries: LargeBuffer<CompactEntry>,
+-    /// Number of entries (must be power of 2).
++    /// The hash table entries, in buckets.
++    entries: LargeBuffer<[CompactEntry; WAYS]>,
++    /// The slots the `Hash` size is for (a power of two); the buckets hold at least that many.
+     size: usize,
+     /// Mask for efficient index calculation (size - 1).
+     mask: usize,
+@@ -222,7 +274,7 @@ impl TranspositionTable {
+         let size = size.max(MIN_TABLE_SIZE);
+ 
+         Self {
+-            entries: LargeBuffer::new(size, CompactEntry::default),
++            entries: LargeBuffer::new(bucket_count(size), || [CompactEntry::default(); WAYS]),
+             size,
+             mask: size - 1,
+             current_age: 0,
+@@ -231,8 +283,8 @@ impl TranspositionTable {
+ 
+     /// Clear all entries in the table.
+     pub fn clear(&mut self) {
+-        for entry in self.entries.iter_mut() {
+-            *entry = CompactEntry::default();
++        for bucket in self.entries.iter_mut() {
++            *bucket = [CompactEntry::default(); WAYS];
+         }
+         self.current_age = 0;
+     }
+@@ -244,13 +296,13 @@ impl TranspositionTable {
+         self.current_age = self.current_age.wrapping_add(1);
+     }
+ 
+-    /// Get the index for a given hash.
++    /// Get the bucket for a given hash.
+     #[inline]
+     fn index(&self, hash: u64) -> usize {
+-        let index = (hash as usize) & self.mask;
++        let index = bucket_of(hash, self.mask);
+         debug_assert!(
+             (self.mask + 1).is_power_of_two() && index < self.entries.len(),
+-            "TT index {index} outside the table (mask {:#x}, {} entries)",
++            "TT bucket {index} outside the table (mask {:#x}, {} buckets)",
+             self.mask,
+             self.entries.len()
+         );
+@@ -263,24 +315,27 @@ impl TranspositionTable {
+     /// Returns `Some(entry)` if found and hash matches, `None` otherwise.
+     #[inline]
+     pub fn probe(&self, hash: u64, board: &Board) -> Option<TranspositionEntry> {
+-        let slot = self.entries[self.index(hash)].load();
+-        (slot.hash == hash && !slot.is_empty()).then(|| slot.unpack(board))
++        self.entries[self.index(hash)]
++            .iter()
++            .map(CompactEntry::load)
++            .find(|slot| slot.hash == hash && !slot.is_empty())
++            .map(|slot| slot.unpack(board))
+     }
+ 
+-    /// Prefetch the slot `hash` maps to, so its cache line arrives while the caller
+-    /// finishes making the move that produced `hash`.
++    /// Prefetch the bucket `hash` maps to, so its cache lines arrive while the caller
++    /// finishes making the move that produced `hash`. A bucket can straddle two lines.
+     #[inline]
+     pub fn prefetch(&self, hash: u64) {
+-        prefetch_ptr(&self.entries[self.index(hash)]);
++        let bucket = &self.entries[self.index(hash)];
++        prefetch_ptr(&bucket[0]);
++        prefetch_ptr(&bucket[WAYS - 1]);
+     }
+ 
+     /// Store a new entry in the table.
+     ///
+-    /// Uses depth-preferred replacement with age consideration:
+-    /// - Always replace if entry is empty
+-    /// - Always replace if entry is from a previous search (different age)
+-    /// - Replace if new depth >= existing depth
+-    /// - Replace if same position (hash matches)
++    /// A position keeps its own slot unless that holds a deeper result of this search. A new
++    /// position takes an empty slot of its bucket, else the one worth least (its depth, less
++    /// `AGE_WEIGHT` plies for each search since it was written).
+     pub fn store(
+         &mut self,
+         hash: u64,
+@@ -291,61 +346,48 @@ impl TranspositionTable {
+         eval: Option<i32>,
+     ) {
+         let index = self.index(hash);
+-        let slot = &mut self.entries[index];
+-        let existing = slot.load();
+         let current_age = self.current_age & AGE_MASK;
+-
+-        // Determine if we should replace the existing entry.
+-        // Key insight: We must handle hash collisions (different positions mapping
+-        // to same index) differently from same-position updates.
+-        // - Different position (collision): always replace to store our position
+-        // - Same position: only replace if new depth >= existing depth
+-        //   (prevents shallow aspiration re-searches from overwriting deeper results)
+-        let should_replace = existing.is_empty()
+-            || existing.hash != hash  // Different position (hash collision), must replace
+-            || existing.age() != current_age  // Old entry from previous search
+-            || depth >= existing.depth(); // Same position, new search is at least as deep
+-
+-        if should_replace {
+-            // Preserve best move from existing entry if we don't have one
+-            // and it's the same position.
+-            let same = existing.hash == hash;
+-            let packed_move = match pack_move(best_move) {
+-                0 if same => existing.move_bits(),
+-                packed => packed,
+-            };
+-            let eval = existing.keep_eval(hash, eval);
+-            slot.save(
+-                hash,
+-                pack_data(score, depth, entry_type, packed_move, current_age, eval),
+-            );
+-        }
++        let bucket = &mut self.entries[index];
++        let slots: [Packed; WAYS] = std::array::from_fn(|i| bucket[i].load());
++        let Some(i) = slot_for_result(&slots, hash, depth, current_age) else {
++            return;
++        };
++        let existing = slots[i];
++        // Preserve best move from existing entry if we don't have one
++        // and it's the same position.
++        let same = existing.hash == hash;
++        let packed_move = match pack_move(best_move) {
++            0 if same => existing.move_bits(),
++            packed => packed,
++        };
++        let eval = existing.keep_eval(hash, eval);
++        bucket[i].save(
++            hash,
++            pack_data(score, depth, entry_type, packed_move, current_age, eval),
++        );
+     }
+ 
+-    /// Store a quiescence result (depth 0) without evicting search results.
+-    ///
+-    /// Quiescence nodes vastly outnumber interior nodes. With the table's "always replace on a
+-    /// collision" rule they would wipe out the deeper entries the main search relies on, so a
+-    /// quiescence entry only takes a slot that is empty, stale, or itself depth 0.
++    /// Store a quiescence result (depth 0) without evicting search results (see
++    /// `slot_for_qs`).
+     pub fn store_qs(&mut self, hash: u64, score: i32, entry_type: EntryType, eval: Option<i32>) {
+         let index = self.index(hash);
+-        let slot = &mut self.entries[index];
+-        let existing = slot.load();
+         let current_age = self.current_age & AGE_MASK;
+-        let should_replace =
+-            existing.is_empty() || existing.age() != current_age || existing.depth() == 0;
+-        if should_replace {
+-            let packed_move = if existing.hash == hash {
+-                existing.move_bits()
+-            } else {
+-                0
+-            };
+-            let eval = existing.keep_eval(hash, eval);
+-            slot.save(
+-                hash,
+-                pack_data(score, 0, entry_type, packed_move, current_age, eval),
+-            );
+-        }
++        let bucket = &mut self.entries[index];
++        let slots: [Packed; WAYS] = std::array::from_fn(|i| bucket[i].load());
++        let Some(i) = slot_for_qs(&slots, hash, current_age) else {
++            return;
++        };
++        let existing = slots[i];
++        let packed_move = if existing.hash == hash {
++            existing.move_bits()
++        } else {
++            0
++        };
++        let eval = existing.keep_eval(hash, eval);
++        bucket[i].save(
++            hash,
++            pack_data(score, 0, entry_type, packed_move, current_age, eval),
++        );
+     }
+ 
+     /// Adjust mate scores for storage.
+@@ -394,8 +436,11 @@ impl TranspositionTable {
+     /// Samples the first 1000 entries to estimate fill rate.
+     pub fn hashfull(&self) -> u16 {
+         let sample_size = 1000.min(self.size);
+-        let filled = self.entries[..sample_size]
++        let filled = self
++            .entries
+             .iter()
++            .flatten()
++            .take(sample_size)
+             .filter(|e| {
+                 let p = e.load();
+                 !p.is_empty() && p.age() == (self.current_age & AGE_MASK)
+@@ -417,21 +462,21 @@ impl TranspositionTable {
+         let size = size.max(MIN_TABLE_SIZE);
+ 
+         // Free the old table first: both at once could need twice the memory.
+-        self.entries = LargeBuffer::new(1, CompactEntry::default);
+-        self.entries = LargeBuffer::new(size, CompactEntry::default);
++        self.entries = LargeBuffer::new(1, || [CompactEntry::default(); WAYS]);
++        self.entries = LargeBuffer::new(bucket_count(size), || [CompactEntry::default(); WAYS]);
+         self.size = size;
+         self.mask = size - 1;
+         self.current_age = 0;
+     }
+ 
+-    /// Get the number of entries in the table.
++    /// Get the number of entries (slots) in the table.
+     pub fn len(&self) -> usize {
+-        self.size
++        self.entries.len() * WAYS
+     }
+ 
+     /// Check if the table is empty (no entries stored).
+     pub fn is_empty(&self) -> bool {
+-        self.entries.iter().all(|e| e.load().is_empty())
++        self.entries.iter().flatten().all(|e| e.load().is_empty())
+     }
+ 
+     /// Get the current age counter.
+@@ -625,6 +670,13 @@ impl Packed {
+     fn is_empty(self) -> bool {
+         self.hash == 0 && self.depth() == 0
+     }
++    /// How much the entry is worth keeping at search age `age`: its depth, less `AGE_WEIGHT`
++    /// plies for every search since it was written.
++    #[inline]
++    fn worth(self, age: u8) -> i32 {
++        let searches = age.wrapping_sub(self.age()) & AGE_MASK;
++        self.depth() as i32 - AGE_WEIGHT * searches as i32
++    }
+     /// The eval to store for `hash`: the new one, else this entry's when it is the same position
+     /// (used by both tables).
+     #[inline]
+@@ -690,7 +742,7 @@ impl SharedEntry {
+ /// which only cost a little search work. The table size is fixed at construction; resizing
+ /// means building a new table (done while no search is running).
+ pub struct SharedTT {
+-    entries: LargeBuffer<SharedEntry>,
++    entries: LargeBuffer<[SharedEntry; WAYS]>,
+     mask: usize,
+     /// Search age, counted modulo `1 << AGE_BITS`.
+     age: AtomicU8,
+@@ -709,7 +761,9 @@ impl SharedTT {
+         let size = size.max(MIN_TABLE_SIZE);
+ 
+         Self {
+-            entries: LargeBuffer::new(size, SharedEntry::new),
++            entries: LargeBuffer::new(bucket_count(size), || {
++                std::array::from_fn(|_| SharedEntry::new())
++            }),
+             mask: size - 1,
+             age: AtomicU8::new(0),
+         }
+@@ -717,7 +771,7 @@ impl SharedTT {
+ 
+     /// Clear all entries (call when no search is running).
+     pub fn clear(&self) {
+-        for entry in self.entries.iter() {
++        for entry in self.entries.iter().flatten() {
+             entry.save(0, 0);
+         }
+         self.age.store(0, Ordering::Relaxed);
+@@ -736,31 +790,36 @@ impl SharedTT {
+             });
+     }
+ 
+-    /// Get the index for a given hash.
++    /// Get the bucket for a given hash.
+     #[inline]
+     fn index(&self, hash: u64) -> usize {
+-        let index = (hash as usize) & self.mask;
++        let index = bucket_of(hash, self.mask);
+         debug_assert!(
+             (self.mask + 1).is_power_of_two() && index < self.entries.len(),
+-            "TT index {index} outside the table (mask {:#x}, {} entries)",
++            "TT bucket {index} outside the table (mask {:#x}, {} buckets)",
+             self.mask,
+             self.entries.len()
+         );
+         index
+     }
+ 
+-    /// Prefetch the slot `hash` maps to (see [`TranspositionTable::prefetch`]).
++    /// Prefetch the bucket `hash` maps to (see [`TranspositionTable::prefetch`]).
+     #[inline]
+     pub fn prefetch(&self, hash: u64) {
+-        prefetch_ptr(&self.entries[self.index(hash)]);
++        let bucket = &self.entries[self.index(hash)];
++        prefetch_ptr(&bucket[0]);
++        prefetch_ptr(&bucket[WAYS - 1]);
+     }
+ 
+     /// Probe the table for `board`'s position (`hash` is its position hash), returning an owned
+     /// copy of the entry on a full hash match. Never returns torn data.
+     #[inline(never)]
+     pub fn probe(&self, hash: u64, board: &Board) -> Option<TranspositionEntry> {
+-        let slot = self.entries[self.index(hash)].load();
+-        (slot.hash == hash && !slot.is_empty()).then(|| slot.unpack(board))
++        self.entries[self.index(hash)]
++            .iter()
++            .map(SharedEntry::load)
++            .find(|slot| slot.hash == hash && !slot.is_empty())
++            .map(|slot| slot.unpack(board))
+     }
+ 
+     /// Store a new entry, using the same depth-preferred replacement
+@@ -775,58 +834,57 @@ impl SharedTT {
+         best_move: Option<Move>,
+         eval: Option<i32>,
+     ) {
+-        let slot = &self.entries[self.index(hash)];
++        let bucket = &self.entries[self.index(hash)];
+         let current_age = self.age.load(Ordering::Relaxed);
+-        let existing = slot.load();
+-
+-        let should_replace = existing.is_empty()
+-            || existing.hash != hash
+-            || existing.age() != current_age
+-            || depth >= existing.depth();
+-
+-        if should_replace {
+-            let same = existing.hash == hash;
+-            let best_move = match pack_move(best_move) {
+-                0 if same => existing.move_bits(),
+-                packed => packed,
+-            };
+-            let eval = existing.keep_eval(hash, eval);
+-            slot.save(
+-                hash,
+-                pack_data(score, depth, entry_type, best_move, current_age, eval),
+-            );
+-        }
++        let slots: [Packed; WAYS] = std::array::from_fn(|i| bucket[i].load());
++        let Some(i) = slot_for_result(&slots, hash, depth, current_age) else {
++            return;
++        };
++        let existing = slots[i];
++        let same = existing.hash == hash;
++        let best_move = match pack_move(best_move) {
++            0 if same => existing.move_bits(),
++            packed => packed,
++        };
++        let eval = existing.keep_eval(hash, eval);
++        bucket[i].save(
++            hash,
++            pack_data(score, depth, entry_type, best_move, current_age, eval),
++        );
+     }
+ 
+     /// Quiescence counterpart of [`TranspositionTable::store_qs`].
+     #[inline(never)]
+     pub fn store_qs(&self, hash: u64, score: i32, entry_type: EntryType, eval: Option<i32>) {
+-        let slot = &self.entries[self.index(hash)];
++        let bucket = &self.entries[self.index(hash)];
+         let current_age = self.age.load(Ordering::Relaxed);
+-        let existing = slot.load();
+-        let should_replace =
+-            existing.is_empty() || existing.age() != current_age || existing.depth() == 0;
+-        if should_replace {
+-            let best_move = if existing.hash == hash {
+-                existing.move_bits()
+-            } else {
+-                0
+-            };
+-            let eval = existing.keep_eval(hash, eval);
+-            slot.save(
+-                hash,
+-                pack_data(score, 0, entry_type, best_move, current_age, eval),
+-            );
+-        }
++        let slots: [Packed; WAYS] = std::array::from_fn(|i| bucket[i].load());
++        let Some(i) = slot_for_qs(&slots, hash, current_age) else {
++            return;
++        };
++        let existing = slots[i];
++        let best_move = if existing.hash == hash {
++            existing.move_bits()
++        } else {
++            0
++        };
++        let eval = existing.keep_eval(hash, eval);
++        bucket[i].save(
++            hash,
++            pack_data(score, 0, entry_type, best_move, current_age, eval),
++        );
+     }
+ 
+     /// Get the hash table usage permille (0-1000), sampling the first
+     /// 1000 entries like [`TranspositionTable::hashfull`].
+     pub fn hashfull(&self) -> u16 {
+         let current_age = self.age.load(Ordering::Relaxed);
+-        let sample_size = 1000.min(self.entries.len());
+-        let filled = self.entries[..sample_size]
++        let sample_size = 1000.min(self.len());
++        let filled = self
++            .entries
+             .iter()
++            .flatten()
++            .take(sample_size)
+             .filter(|e| {
+                 let entry = e.load();
+                 !entry.is_empty() && entry.age() == current_age
+@@ -836,14 +894,14 @@ impl SharedTT {
+         ((filled * 1000) / sample_size) as u16
+     }
+ 
+-    /// Get the number of entries in the table.
++    /// Get the number of entries (slots) in the table.
+     pub fn len(&self) -> usize {
+-        self.entries.len()
++        self.entries.len() * WAYS
+     }
+ 
+     /// Check if the table is empty (no entries stored).
+     pub fn is_empty(&self) -> bool {
+-        self.entries.iter().all(|e| e.load().is_empty())
++        self.entries.iter().flatten().all(|e| e.load().is_empty())
+     }
+ 
+     /// Get the current age counter (modulo `1 << AGE_BITS`).
+@@ -884,7 +942,7 @@ mod tests {
+     fn test_table_creation() {
+         let tt = TranspositionTable::new(1);
+         assert!(tt.len() >= MIN_TABLE_SIZE);
+-        assert!(tt.len().is_power_of_two());
++        assert!(tt.len().is_multiple_of(WAYS));
+         assert!(tt.is_empty());
+     }
+ 
+@@ -893,21 +951,27 @@ mod tests {
+         assert_eq!(floor_power_of_two(1), 1);
+         assert_eq!(floor_power_of_two(4096), 4096);
+         assert_eq!(floor_power_of_two(4097), 4096);
+-        // 16-byte shared slots: a power-of-two Hash is used in full.
+-        assert_eq!(SharedTT::new(64).len(), 64 * 1024 * 1024 / 16);
++        // 16-byte shared slots: a power-of-two Hash is used in full, in whole buckets.
++        assert_eq!(
++            SharedTT::new(64).len(),
++            bucket_count(64 * 1024 * 1024 / 16) * WAYS
++        );
+         // 24-byte private entries: the largest power of two that fits (as before).
+-        assert_eq!(TranspositionTable::new(64).len(), 2 * 1024 * 1024);
++        assert_eq!(
++            TranspositionTable::new(64).len(),
++            bucket_count(2 * 1024 * 1024) * WAYS
++        );
+     }
+ 
+     #[test]
+     fn test_table_size_power_of_two() {
+         for size_mb in [1, 2, 4, 8, 16, 32, 64] {
+             let tt = TranspositionTable::new(size_mb);
+-            assert!(
+-                tt.len().is_power_of_two(),
+-                "Size {} should be power of 2",
+-                tt.len()
+-            );
++            let slots = tt.mask + 1;
++            assert!(slots.is_power_of_two(), "{slots} should be a power of 2");
++            assert!((slots..slots + WAYS).contains(&tt.len()), "{}", tt.len());
++            // Every hash lands in a bucket of the table.
++            assert_eq!(tt.index(u64::MAX) + 1, tt.entries.len());
+         }
+     }
+ 
+@@ -993,38 +1057,87 @@ mod tests {
+         assert_eq!(entry.score, 100);
+     }
+ 
++    /// Positions of one bucket: the index looks only at the low bits of the hash.
++    fn neighbour(k: u64) -> u64 {
++        0x1234_5678_9ABC_DEF0 ^ (k << 40)
++    }
++
+     #[test]
+     fn test_store_qs_does_not_evict_deeper_entries() {
+         let mut tt = TranspositionTable::new(1);
+-        let deep: u64 = 0x1234_5678_9ABC_DEF0;
+-        // Same slot (the mask only looks at the low bits), different position.
+-        let other: u64 = deep ^ ((tt.len() as u64) << 8);
+-        assert_eq!(tt.index(deep), tt.index(other));
++        assert_eq!(tt.index(neighbour(0)), tt.index(neighbour(3)));
++        for k in 0..3 {
++            tt.store(
++                neighbour(k),
++                100 + k as i32,
++                6,
++                EntryType::Exact,
++                None,
++                None,
++            );
++        }
+ 
+-        tt.store(deep, 100, 6, EntryType::Exact, None, None);
+-        tt.store_qs(other, 7, EntryType::Exact, None);
+-        let kept = tt
+-            .probe(deep, &START)
+-            .expect("deep entry must survive a quiescence store");
+-        assert_eq!((kept.score, kept.depth), (100, 6));
+-        assert!(tt.probe(other, &START).is_none());
++        tt.store_qs(neighbour(3), 7, EntryType::Exact, None);
++
++        for k in 0..3 {
++            let kept = tt
++                .probe(neighbour(k), &START)
++                .expect("deep entries must survive a quiescence store");
++            assert_eq!((kept.score, kept.depth), (100 + k as i32, 6));
++        }
++        assert!(tt.probe(neighbour(3), &START).is_none());
+     }
+ 
+     #[test]
+     fn test_store_qs_replaces_empty_stale_and_shallow_slots() {
+         let mut tt = TranspositionTable::new(1);
+-        let a: u64 = 0x1234_5678_9ABC_DEF0;
+-        let b: u64 = a ^ ((tt.len() as u64) << 8);
++        for k in 0..3 {
++            tt.store_qs(neighbour(k), 5, EntryType::Exact, None); // empty slots
++        }
++        tt.store_qs(neighbour(3), 9, EntryType::UpperBound, None); // all hold depth 0
++        assert_eq!(tt.probe(neighbour(3), &START).unwrap().score, 9);
+ 
+-        tt.store_qs(a, 5, EntryType::Exact, None); // empty slot
+-        assert_eq!(tt.probe(a, &START).unwrap().depth, 0);
+-        tt.store_qs(b, 9, EntryType::UpperBound, None); // slot holds a depth-0 entry
+-        assert_eq!(tt.probe(b, &START).unwrap().score, 9);
++        for k in 0..3 {
++            tt.store(neighbour(k), 100, 6, EntryType::Exact, None, None);
++        }
++        tt.new_search();
++        tt.store_qs(neighbour(4), 11, EntryType::Exact, None); // stale entries may be taken
++        assert_eq!(tt.probe(neighbour(4), &START).unwrap().score, 11);
++    }
+ 
+-        tt.store(a, 100, 6, EntryType::Exact, None, None); // deep entry, then a new search starts
++    #[test]
++    fn a_full_bucket_evicts_the_entry_worth_least() {
++        let mut tt = TranspositionTable::new(1);
++        let shared = SharedTT::new(1);
++        let mut store = |k: u64, depth: u8| {
++            tt.store(neighbour(k), 1, depth, EntryType::Exact, None, None);
++            shared.store(neighbour(k), 1, depth, EntryType::Exact, None, None);
++        };
++        store(0, 9);
++        store(1, 3);
++        store(2, 7);
++        store(3, 1); // a search result always goes in: over the shallowest
++        for k in [0, 2, 3] {
++            assert!(tt.probe(neighbour(k), &START).is_some(), "private {k}");
++            assert!(shared.probe(neighbour(k), &START).is_some(), "shared {k}");
++        }
++        assert!(tt.probe(neighbour(1), &START).is_none());
++        assert!(shared.probe(neighbour(1), &START).is_none());
++    }
++
++    #[test]
++    fn age_counts_against_a_deep_entry() {
++        let mut tt = TranspositionTable::new(1);
++        tt.store(neighbour(0), 1, 12, EntryType::Exact, None, None);
+         tt.new_search();
+-        tt.store_qs(b, 11, EntryType::Exact, None); // stale entries may be taken over
+-        assert_eq!(tt.probe(b, &START).unwrap().score, 11);
++        tt.new_search(); // worth 12 - 2 * 8 = -4 now
++        tt.store(neighbour(1), 1, 2, EntryType::Exact, None, None);
++        tt.store(neighbour(2), 1, 2, EntryType::Exact, None, None);
++        tt.store(neighbour(3), 1, 2, EntryType::Exact, None, None);
++        assert!(tt.probe(neighbour(0), &START).is_none());
++        for k in 1..4 {
++            assert!(tt.probe(neighbour(k), &START).is_some(), "{k}");
++        }
+     }
+ 
+     #[test]
+@@ -1229,7 +1342,7 @@ mod tests {
+     }
+ 
+     /// Stress test for torn entries. Threads store and probe a handful of positions that all
+-    /// share two slots, each store being one of eight variants whose every field is derived from
++    /// share one bucket, each store being one of eight variants whose every field is derived from
+     /// (position, variant). A probe that returns an entry mixing two stores (another position's
+     /// fields, or another variant's) fails the consistency check below.
+     #[test]
+@@ -1242,7 +1355,7 @@ mod tests {
+         let (threads, iters) = if cfg!(miri) { (3, 300) } else { (8, 200_000) };
+ 
+         let shared = Arc::new(SharedTT::new(1));
+-        // Same two slots (low bits), distinct positions (high bits).
++        // One bucket (low bits), more distinct positions (high bits) than it has slots.
+         let hash = |k: u64| (k + 1) << 40 | 0x5A00 | (k & 1);
+         let moves: Vec<Move> = START
+             .generate_legal_moves()
+@@ -1508,20 +1621,22 @@ mod tests {
+         assert_eq!(tt.probe(h, &START).unwrap().static_eval(), Some(-57));
+         assert_eq!(shared.probe(h, &START).unwrap().static_eval(), Some(-57));
+ 
+-        // Another position taking the slot does not inherit it.
++        // Another position in the same bucket does not inherit it.
+         tt.store(other, 0, 9, EntryType::Exact, None, None);
+         shared.store(other, 0, 9, EntryType::Exact, None, None);
+         assert_eq!(tt.probe(other, &START).unwrap().static_eval(), None);
+         assert_eq!(shared.probe(other, &START).unwrap().static_eval(), None);
+ 
+-        // Values outside i16 are not stored rather than truncated.
+-        tt.store(h, 0, 9, EntryType::Exact, None, Some(40_000));
+-        assert_eq!(tt.probe(h, &START).unwrap().static_eval(), None);
+-        tt.store(h, 0, 9, EntryType::Exact, None, Some(i16::MIN as i32));
+-        assert_eq!(tt.probe(h, &START).unwrap().static_eval(), None);
+-        tt.store(h, 0, 9, EntryType::Exact, None, Some(i16::MAX as i32));
++        // Values outside i16 are not stored rather than truncated (on a position with no eval to
++        // keep: `h` still has its own slot and eval).
++        let fresh = h + (2 << 40);
++        tt.store(fresh, 0, 9, EntryType::Exact, None, Some(40_000));
++        assert_eq!(tt.probe(fresh, &START).unwrap().static_eval(), None);
++        tt.store(fresh, 0, 9, EntryType::Exact, None, Some(i16::MIN as i32));
++        assert_eq!(tt.probe(fresh, &START).unwrap().static_eval(), None);
++        tt.store(fresh, 0, 9, EntryType::Exact, None, Some(i16::MAX as i32));
+         assert_eq!(
+-            tt.probe(h, &START).unwrap().static_eval(),
++            tt.probe(fresh, &START).unwrap().static_eval(),
+             Some(i16::MAX as i32)
+         );
+     }
